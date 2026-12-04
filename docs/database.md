@@ -6,7 +6,7 @@
 | ------------------ | ---------------- | --------------------------------------- |
 | `id` | UUID (PK) | Unique record identifier |
 | `strategy` | String(50) | Strategy name that generated the signal |
-| `signal_uxid` | String(16) (Nullable) | Cycle correlator — 16-char lowercase-hex short uuid shared by every signal of one trade (entry + TPs + SL + FLAT). Ties a signal to its `broadcast_messages` row — together with the row's `symbol` and `strategy`, the cycle key — so the trade renders as one edited-in-place Telegram message, even while other trades run on the same symbol and strategy. |
+| `signal_uxid` | String(16) (Nullable) | Cycle correlator — 16-char uppercase-hex short uuid shared by every signal of one trade (entry + TPs + SL + FLAT). Ties a signal to its `broadcast_messages` row — together with the row's `symbol` and `strategy`, the cycle key — so the trade renders as one edited-in-place Telegram message, even while other trades run on the same symbol and strategy. |
 | `symbol` | String(50) | Trading symbol (e.g., XAUUSD) |
 | `timeframe` | String(20) | Chart timeframe (e.g., M15) |
 | `timestamp` | DateTime | Signal generation time from TradingView |
@@ -292,7 +292,7 @@ one message per action.
 | ------- | ------------ | --------------------------------------- |
 | `id` | UUID (PK) | Unique record identifier |
 | `strategy` | String(50) | Strategy the cycle belongs to |
-| `signal_uxid` | String(16) | 16-char lowercase-hex cycle correlator (matches `signals.signal_uxid`) |
+| `signal_uxid` | String(16) | 16-char uppercase-hex cycle correlator (matches `signals.signal_uxid`) |
 | `symbol` | String(50) | Symbol carried on the entry signal |
 | `timeframe` | String(20) (Nullable) | Chart timeframe carried on the entry signal |
 | `status` | Enum | `RUNNING` on the entry, `TP1` once the partial take-profit fills, `CLOSED` when a closing action arrives (TP2, R_SL, SL, FLAT). Never moves backwards — see [The three header states](telegram.md#the-three-header-states) |
