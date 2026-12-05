@@ -93,7 +93,7 @@ def recorder(monkeypatch) -> Recorder:
   monkeypatch.setattr(
     app_module,
     "make_broadcast_dispatcher",
-    lambda repo: _service_class(recorder, "broadcast_dispatcher")(),
+    lambda repo, **_: _service_class(recorder, "broadcast_dispatcher")(),
   )
   for name in (
     "TradeCardService",
@@ -101,6 +101,7 @@ def recorder(monkeypatch) -> Recorder:
     "TradeEventConsumer",
     "SystemEventConsumer",
     "DemoSignalConsumer",
+    "PositionChartConsumer",
     "SignalWorker",
     "SignalRetryJob",
   ):

@@ -39,6 +39,9 @@ Thumbs.db
 logs/
 *.log
 
+# ====== Position charts (CHART_DIR): PNGs and their photo-id index ======
+data/charts/
+
 # ====== Build & Distribution ======
 build/
 dist/

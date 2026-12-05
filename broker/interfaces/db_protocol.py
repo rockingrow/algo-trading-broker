@@ -279,6 +279,10 @@ class BroadcastMessageRepository(Protocol):
     self, broadcast_message_id: uuid.UUID
   ) -> BroadcastCycleView | None: ...
 
+  async def find_cycle_id(
+    self, *, symbol: str, strategy: str, signal_uxid: str
+  ) -> uuid.UUID | None: ...
+
   async def upsert_chat(
     self,
     broadcast_message_id: uuid.UUID,

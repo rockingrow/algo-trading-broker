@@ -62,6 +62,14 @@ BROKER_CLIENT_NAME = "algo-trading-broker"
 DEMO_SIGNAL_SUBJECT_PREFIX = "SIGNALS_DEMO"
 DEMO_SIGNAL_SUBJECT_FILTER = "SIGNALS_DEMO.>"
 
+# Core-NATS namespace QTE publishes its position charts on — see
+# ``broker/services/chart_service.py``. One PNG per entry and per close of a
+# cycle, replied under that cycle's broadcast message. Its own first token, so
+# it is in no JetStream stream and no worker subscribes to it: a chart
+# commands nothing.
+CHART_SUBJECT_PREFIX = "CHARTS"
+CHART_SUBJECT_FILTER = "CHARTS.>"
+
 # Window (seconds) in which JetStream rejects a second message carrying a
 # ``Nats-Msg-Id`` it has already stored. The webhook path retries an enqueue whose
 # PubAck did not arrive in time, and that ack may simply have been slow rather

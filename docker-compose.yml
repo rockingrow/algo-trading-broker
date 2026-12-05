@@ -165,6 +165,9 @@ services:
     volumes:
       - .env:/app/.env
       - ./logs:/app/logs
+      # QTE's position charts (CHART_DIR), kept across recreates: the exit
+      # chart replaces the entry photo whose id is stored beside the PNGs.
+      - ./data/charts:/app/data/charts
     networks:
       - trading_net
 

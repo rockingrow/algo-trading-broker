@@ -30,6 +30,7 @@ from broker.providers import (
 )
 from broker.router import get_core_router
 from broker.security.redaction import redact_secrets
+from broker.services.chart_service import ChartStore, PositionChartConsumer
 from broker.services.demo_signal_service import DemoSignalConsumer
 from broker.services.nats_service import (
   NatsPublisher,
@@ -114,7 +115,10 @@ async def lifespan(app: FastAPI):
     # LISTEN/NOTIFY listener wakes the dispatcher which then edits the Telegram
     # message. Keeping them separate takes Telegram off the signal path entirely.
     signal_broadcaster = make_signal_broadcaster()
-    broadcast_dispatcher = make_broadcast_dispatcher(setting_repo)
+    # One chart folder, shared: the consumer writes QTE's pictures into it and
+    # the dispatcher — the only writer of a broadcast message — attaches them.
+    chart_store = ChartStore(settings.chart.DIR)
+    broadcast_dispatcher = make_broadcast_dispatcher(setting_repo, charts=chart_store)
     # Signal notifications go out through a queue: the JetStream worker handles
     # envelopes one at a time, so awaiting a Telegram send that a throttled
     # network will hold for the full HTTP timeout would delay the *next*
@@ -165,6 +169,14 @@ async def lifespan(app: FastAPI):
       DemoSignalConsumer(
         broadcaster=signal_broadcaster,
         notifier=demo_notifier,
+        connection=nats_client,
+      ),
+      # QTE's position charts: stored, then attached to the cycle's broadcast
+      # message by the dispatcher. No publisher, no signal repository — a
+      # chart can command nothing. See broker/services/chart_service.py.
+      PositionChartConsumer(
+        attacher=broadcast_dispatcher,
+        store=chart_store,
         connection=nats_client,
       ),
       SignalWorker(service=signal_service, connection=nats_client),
