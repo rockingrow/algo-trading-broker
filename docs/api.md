@@ -152,15 +152,31 @@ The wait for that ack is capped at `WEBHOOK_ENQUEUE_TIMEOUT`: past it the respon
 
 **Supported Actions:** `LONG`, `SHORT`, `TP1`, `TP2`, `R_SL`, `SL`, `FLAT`.
 
-**`signal_uxid` (required):** a 16-character lowercase-hex short uuid the
+**`signal_uxid` (optional, and worth sending):** a 16-character hex short uuid the
 TradingView strategy generates once per *trade cycle* and reuses across
 every action of that cycle — the `LONG` entry, its `TP1`, `TP2`, `SL`, and
 the closing `FLAT` all carry the same `signal_uxid`. That is what ties the
 whole trade to one edited-in-place Telegram broadcast message (each new
 action also replying a two-line notice under it — see
 [Broadcast update notices](telegram.md#broadcast-update-notices-the-reply-under-an-edited-message)).
-A payload
-that omits it or sends any other shape is rejected with `422`. The
+A payload that omits it — or sends `null`, `""` or whitespace, which a
+TradingView template interpolating an empty placeholder does — gets a fresh id
+per alert, which degrades to one Telegram message per signal rather than one per
+cycle. Anything present but malformed is rejected with `422` instead of being
+accepted, because an id that collides against a real cycle would merge two
+unrelated trades into one message.
+
+**Case:** `[0-9A-F]{16}` is the shape on the wire and in the database. Input is
+upper-cased before it is validated, so `9f2c4b7e18a3d605` and
+`9F2C4B7E18A3D605` are the same id and both are accepted — but the broker
+stores, publishes and prints the **uppercase** form, so that is what a worker
+sees and what a log line or a Telegram message quotes. A letter past `F` is not
+accepted in either case: a uxid is a slice of a UUID4's hex, so one never occurs
+in a real id, and a producer that mints its own outside that alphabet (NATS
+publishers do mint their own) has its signal rejected at ingress. On the HTTP
+path that rejection is a `422` the caller sees; a producer publishing straight
+onto `SIGNALS.<strategy>` only sees the envelope terminated, so it should mint
+ids in this shape rather than discover the constraint at delivery time. The
 per-signal `signal_id` the broker mints on persist is still unique per
 alert (workers keep deduping on it) — the two ids serve different jobs and
 both travel on every downstream NATS payload.

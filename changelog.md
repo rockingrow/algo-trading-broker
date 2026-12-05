@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Three statements about the signal contract corrected in the docs.** No
+  behaviour changed; what was written did not match the code. (1) The JetStream
+  pipeline note said `_fanout` publishes a `FLAT` on `ADMIN`. It publishes it on
+  the `{strategy}` subject like every other signal — `publish_flat` names that
+  subject, and the subject table above it already said so, so the page
+  contradicted itself. `ADMIN` carries the operator's own close and the
+  signal-block toggles. (2) `signal_uxid` was documented as lowercase hex, and
+  as required with a `422` when omitted. The validator upper-cases before it
+  matches, so the stored, published and printed form is **uppercase**, and an
+  omitted, `null` or blank value mints a fresh id instead of being rejected —
+  only a value present and malformed is a `422`. The database tables said
+  lowercase for stored columns too. (3) The accepted alphabet is now stated:
+  `[0-9A-F]{16}`, a letter past `F` rejected, which matters to a producer
+  publishing straight onto `SIGNALS.<strategy>` because it sees no `422`, only a
+  terminated envelope.
 - **One alert can no longer open two positions.** Every de-duplication guard
   on the signal path was about *transport*: `Nats-Msg-Id` covered one publish
   inside the stream's 120s duplicate window, and `delivery_key` covered one
