@@ -44,6 +44,7 @@ from __future__ import annotations
 import abc
 import asyncio
 import html
+import json
 import logging
 import re
 import time
@@ -296,6 +297,12 @@ class EditOutcome(Enum):
   MISSING = "MISSING"
   #: Transient failure — keep the message id and retry on the next signal.
   FAILED = "FAILED"
+  #: ``editMessageText`` on a message that is a photo now (its chart was
+  #: attached): edit the caption instead. Only the broadcast dispatcher, which
+  #: attaches charts, ever sees it.
+  NOT_TEXT = "NOT_TEXT"
+  #: ``editMessageCaption`` on a message that is text: edit the text instead.
+  NOT_CAPTION = "NOT_CAPTION"
 
 
 class SendOutcome(Enum):
@@ -343,6 +350,11 @@ _MESSAGE_GONE_MARKERS = (
   "message can't be edited",
   "message_id_invalid",
 )
+
+#: What ``editMessageText`` answers when the message carries media instead.
+_NOT_TEXT_MARKER = "there is no text in the message to edit"
+#: What ``editMessageCaption`` answers when the message is text.
+_NOT_CAPTION_MARKER = "there is no caption in the message to edit"
 
 
 class BroadcastNotifier:
@@ -555,6 +567,8 @@ class BroadcastNotifier:
       body = (response.text or "").lower()
       if "message is not modified" in body:
         return EditOutcome.OK
+      if _NOT_TEXT_MARKER in body:
+        return EditOutcome.NOT_TEXT
       logger.error(
         "Telegram editMessageText failed chat_id=%s message_id=%s: %s",
         target.label,
@@ -572,6 +586,169 @@ class BroadcastNotifier:
         exc,
       )
       return EditOutcome.FAILED
+
+  # ── Photos (position charts) ───────────────────────────────────────
+
+  def _media_fields(self, target: ChatTarget) -> dict[str, Any]:
+    """Form fields for a multipart upload: every value is a string there."""
+    fields: dict[str, Any] = {"chat_id": target.chat_id}
+    if target.message_thread_id is not None:
+      fields["message_thread_id"] = str(target.message_thread_id)
+    return fields
+
+  async def send_photo(
+    self,
+    target: ChatTarget,
+    image_png: bytes,
+    caption: str,
+    *,
+    reply_to_message_id: str | None = None,
+  ) -> SendResult:
+    """Upload a PNG to *target*, optionally as a reply.
+
+    The broadcast dispatcher posts a cycle whose chart is already in hand as a
+    photo, its body as the caption (see ``broker/services/chart_service.py``).
+    ``allow_sending_without_reply`` keeps a reply whose parent was deleted
+    from being lost to a 400.
+    The outcome is a :class:`SendOutcome` for the reason that class exists: a
+    timed-out upload is probably in the chat and must not be sent twice.
+    """
+    if not self._ready(target):
+      return SendResult(SendOutcome.FAILED, None)
+    fields = self._media_fields(target)
+    fields["caption"] = self.format_text(caption)
+    fields["parse_mode"] = "HTML"
+    if reply_to_message_id:
+      fields["reply_parameters"] = json.dumps(
+        {"message_id": int(reply_to_message_id), "allow_sending_without_reply": True}
+      )
+    try:
+      async with httpx.AsyncClient(timeout=_telegram_timeout()) as client:
+        response = await client.post(
+          self._api_url("sendPhoto"),
+          data=fields,
+          files={"photo": ("chart.png", image_png, "image/png")},
+        )
+    except _UNKNOWN_SEND_ERRORS as exc:
+      logger.error(
+        "Telegram sendPhoto chat_id=%s did not answer (%s: %s) — "
+        "the chart may be in the chat, not re-sending",
+        target.label,
+        type(exc).__name__,
+        exc,
+      )
+      return SendResult(SendOutcome.UNKNOWN, None)
+    except Exception as exc:
+      logger.exception(
+        "Exception on Telegram sendPhoto chat_id=%s: %s", target.label, exc
+      )
+      return SendResult(SendOutcome.FAILED, None)
+    if response.status_code != 200:
+      logger.error(
+        "Telegram sendPhoto failed chat_id=%s: %s", target.label, response.text
+      )
+      return SendResult(SendOutcome.FAILED, None)
+    message_id = _safe_json(response).get("message_id")
+    if message_id is None:
+      return SendResult(SendOutcome.UNKNOWN, None)
+    return SendResult(SendOutcome.OK, str(message_id))
+
+  async def edit_caption(
+    self, target: ChatTarget, message_id: str, caption: str
+  ) -> EditOutcome:
+    """Rewrite the caption of a broadcast message that carries its chart.
+
+    Once a chart is attached the message is a photo, and ``editMessageText``
+    no longer applies to it. Same outcomes as :meth:`edit_message`: an
+    unchanged caption is OK, a deleted message is MISSING.
+    """
+    if not self._ready(target):
+      return EditOutcome.FAILED
+    payload: dict[str, Any] = {
+      "chat_id": target.chat_id,
+      "message_id": message_id,
+      "caption": self.format_text(caption),
+      "parse_mode": "HTML",
+    }
+    try:
+      async with httpx.AsyncClient(timeout=_telegram_timeout()) as client:
+        response = await client.post(self._api_url("editMessageCaption"), json=payload)
+    except Exception as exc:
+      logger.error(
+        "Telegram editMessageCaption chat_id=%s message_id=%s raised: %s",
+        target.label,
+        message_id,
+        exc,
+      )
+      return EditOutcome.FAILED
+    if response.status_code == 200:
+      return EditOutcome.OK
+    body = (response.text or "").lower()
+    if "message is not modified" in body:
+      return EditOutcome.OK
+    if _NOT_CAPTION_MARKER in body:
+      return EditOutcome.NOT_CAPTION
+    logger.error(
+      "Telegram editMessageCaption failed chat_id=%s message_id=%s: %s",
+      target.label,
+      message_id,
+      response.text,
+    )
+    if any(marker in body for marker in self.gone_markers):
+      return EditOutcome.MISSING
+    return EditOutcome.FAILED
+
+  async def edit_photo(
+    self, target: ChatTarget, message_id: str, image_png: bytes, caption: str
+  ) -> EditOutcome:
+    """Replace the picture (and caption) of a photo this bot posted.
+
+    ``editMessageMedia`` with a fresh multipart upload — allowed on any
+    non-inline message, with no time limit on a bot editing its own. The
+    caption is always sent: what the API does with an omitted one is not
+    documented.
+    """
+    if not self._ready(target):
+      return EditOutcome.FAILED
+    fields = self._media_fields(target)
+    fields["message_id"] = message_id
+    fields["media"] = json.dumps(
+      {
+        "type": "photo",
+        "media": "attach://chart",
+        "caption": self.format_text(caption),
+        "parse_mode": "HTML",
+      }
+    )
+    try:
+      async with httpx.AsyncClient(timeout=_telegram_timeout()) as client:
+        response = await client.post(
+          self._api_url("editMessageMedia"),
+          data=fields,
+          files={"chart": ("chart.png", image_png, "image/png")},
+        )
+    except Exception as exc:
+      logger.error(
+        "Telegram editMessageMedia chat_id=%s message_id=%s raised: %s",
+        target.label,
+        message_id,
+        exc,
+      )
+      return EditOutcome.FAILED
+    if response.status_code == 200:
+      return EditOutcome.OK
+    body = (response.text or "").lower()
+    if "message is not modified" in body:
+      return EditOutcome.OK
+    logger.error(
+      "Telegram editMessageMedia failed chat_id=%s message_id=%s: %s",
+      target.label,
+      message_id,
+      response.text,
+    )
+    if any(marker in body for marker in self.gone_markers):
+      return EditOutcome.MISSING
+    return EditOutcome.FAILED
 
 
 #: On top of the shared markers, a *direct message* can also become

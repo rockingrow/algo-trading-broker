@@ -35,6 +35,7 @@ from broker.services.broadcast_service import (
   BroadcastDispatcher,
   SignalBroadcastService,
 )
+from broker.services.chart_service import ChartStore
 from broker.services.notification_service import TelegramNotification
 from broker.services.signal_processing_service import (
   DeferredEnqueuer,
@@ -95,15 +96,18 @@ def get_signal_broadcaster() -> SignalBroadcaster:
 
 def make_broadcast_dispatcher(
   setting_repository: SettingRepository,
+  charts: ChartStore | None = None,
 ) -> BroadcastDispatcher:
   """CDC dispatcher that turns write-log entries into Telegram edits.
 
   One per process, started and stopped with the app: it owns a Postgres
   LISTEN connection plus a sweeper task that re-reads the log on a timer.
+  *charts* is the position-chart folder it attaches pictures from.
   """
   return BroadcastDispatcher(
     repository=get_broadcast_message_repository(),
     setting_repository=setting_repository,
+    charts=charts,
   )
 
 

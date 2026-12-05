@@ -496,6 +496,30 @@ class SqlAlchemyBroadcastMessageRepository:
       )
       return None
 
+  async def find_cycle_id(
+    self, *, symbol: str, strategy: str, signal_uxid: str
+  ) -> uuid.UUID | None:
+    """The id of the cycle a position chart belongs to; None when unrecorded.
+
+    A chart may arrive before its signal is recorded. It is kept on disk, and
+    the cycle's first dispatch posts it, so None here is not an error.
+    """
+    try:
+      async with _session.get_session() as session:
+        result = await session.execute(
+          select(BroadcastMessage.id).where(
+            BroadcastMessage.symbol == symbol,
+            BroadcastMessage.strategy == strategy,
+            BroadcastMessage.signal_uxid == signal_uxid,
+          )
+        )
+        return result.scalars().first()
+    except Exception as exc:
+      log.error(
+        "Failed to look up cycle %s %s %s: %s", symbol, strategy, signal_uxid, exc
+      )
+      return None
+
   async def upsert_chat(
     self,
     broadcast_message_id: uuid.UUID,

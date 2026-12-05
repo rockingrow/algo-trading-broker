@@ -255,3 +255,45 @@ the path that checks tokens.
 | Message | Example |
 | ------- | ------- |
 | Demo envelope | [`signals_demo.envelope.json`](signals_demo.envelope.json) |
+
+## `CHARTS.<strategy>` — position charts (core NATS)
+
+Not exchanged with workers either. QTE draws a candlestick picture of each
+cycle — the setup with its entry, stop and targets at the **entry**, the whole
+trade at the **close** — and publishes each as a JSON envelope carrying the
+PNG in base64 and the cycle key (`symbol` + `strategy` + `signal_uxid`).
+`PositionChartConsumer` (`broker/services/chart_service.py`):
+
+- validates the envelope (`broker/schemas/chart_schema.py`): `schema_version`
+  `1`, a 16-hex `signal_uxid`, a `symbol`/`timeframe` safe to put in a file
+  name, a real PNG under `CHART_MAX_IMAGE_BYTES`;
+- writes the PNG to `CHART_DIR` as
+  `<symbol>_<timeframe>_<signal_uxid>_<timestamp>.png` — disk, never Postgres;
+- hands it to `BroadcastDispatcher.attach_chart`, which puts it **into** the
+  cycle's broadcast message in every PRIVATE and PUBLIC chat: the text message
+  becomes a photo (`editMessageMedia`) whose caption is the cycle's body, and
+  at the close the exit picture replaces the entry one. Later bodies edit the
+  caption (`editMessageCaption`). What each chat's message carries is kept in
+  `<symbol>_<strategy>_<signal_uxid>.json` beside the PNGs.
+
+QTE publishes the chart right behind the signal, so it normally arrives before
+the dispatcher has posted the broadcast message. Nothing waits for it: the
+cycle's first send finds the chart on disk and posts the message as a photo.
+The dispatcher is the only writer of a message, so a picture edit always
+carries the current body and never puts back an older one.
+
+A caption holds **1024** characters (after entity parsing), not the 4096 of a
+text message, and a photo cannot become text again. Every body a photo
+receives is cut to fit (`CHART_CAPTION_LIMIT`): the raw dump goes first, then
+the worker table, the settings line and the oldest actions.
+
+A separate first token, so it is captured by no stream; the consumer holds no
+publisher and no signal repository. The envelope's `caption` is not shown by
+the broker (the cycle's body is the caption); QTE uses it for its own chats.
+QTE publishes only cycles the broker accepted (delivery `sent`), and
+`make demo-chart` publishes a drill with `"demo": true`.
+
+| Message | Example |
+| ------- | ------- |
+| Entry chart | [`chart_entry.json`](chart_entry.json) |
+| Exit chart | [`chart_exit.json`](chart_exit.json) |
