@@ -16,6 +16,8 @@ render numbers through :func:`format_number`.
 
 from __future__ import annotations
 
+import html
+import re
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
@@ -69,6 +71,8 @@ _STATUS_ICONS = {
 }
 
 _BROADCAST_DIVIDER = "-----------"
+#: Any HTML tag, for counting what a reader sees.
+_TAG = re.compile(r"<[^>]+>")
 
 #: Actions that open a position, and are therefore the only ones whose SL/TP
 #: levels are worth rendering.
@@ -224,7 +228,16 @@ def format_broadcast_message(
   timezone_offset: str | None = None,
   include_raw: bool = False,
   include_meta: bool = False,
+  include_flags: bool = True,
+  include_workers: bool = True,
+  max_actions: int | None = None,
 ) -> str:
+  """The cycle's broadcast body, re-rendered whole from its stored events.
+
+  ``include_flags``, ``include_workers`` and ``max_actions`` exist for
+  :func:`format_broadcast_caption`, which sheds parts of the body to fit a
+  photo caption; their defaults render the full body.
+  """
   events = [event for event in (record.events or []) if isinstance(event, dict)]
   status = record.status
   try:
@@ -276,10 +289,16 @@ def format_broadcast_message(
   actions_box = ""
   if action_events:
     actions_lines = ["Actions:", _BROADCAST_DIVIDER]
+    if max_actions is not None and len(action_events) > max_actions:
+      # Newest win: the latest action is what a reader of the card needs.
+      hidden = len(action_events) - max_actions
+      action_events = action_events[hidden:]
+      actions_lines.append(f"… {hidden} earlier action(s) not shown")
     action_blocks = []
     for event in action_events:
       action_blocks.append(_format_action_block(event, timezone_offset=timezone_offset))
-    actions_lines.append("\n\n".join(action_blocks))
+    if action_blocks:
+      actions_lines.append("\n\n".join(action_blocks))
     actions_lines.append(_BROADCAST_DIVIDER)
     actions_box = "\n</pre>\n<pre>" + "\n".join(actions_lines)
 
@@ -291,7 +310,7 @@ def format_broadcast_message(
     settings_lines.append(f"Signal: {record.signal_uxid}")
     settings_lines.append(_BROADCAST_DIVIDER)
 
-    flags = _broadcast_flags_line(entry_event) if entry_event else ""
+    flags = _broadcast_flags_line(entry_event) if entry_event and include_flags else ""
     if flags:
       settings_lines.append(f"{em.BAR_CHART}Settings:")
       settings_lines.append(_BROADCAST_DIVIDER)
@@ -308,12 +327,74 @@ def format_broadcast_message(
 
   # Box 4: Workers (Private)
   workers_box = ""
-  if include_meta:
+  if include_meta and include_workers:
     executions = _format_worker_table(workers)
     if executions:
       workers_box = "\n</pre>\n<pre>" + executions
 
   return f"{position_box}{actions_box}{settings_box}{workers_box}"
+
+
+#: Telegram's limit on a photo caption, in characters after entity parsing.
+TELEGRAM_CAPTION_LIMIT = 1024
+#: The smallest caption budget honoured: room for the position box, which is
+#: never shed. A lower ``CHART_CAPTION_LIMIT`` is raised to this.
+CAPTION_LIMIT_FLOOR = 300
+
+
+def visible_length(body: str) -> int:
+  """How long Telegram counts *body*: tags stripped, entities unescaped.
+
+  Counted in UTF-16 code units, the unit Telegram measures text in, so an
+  emoji outside the BMP counts twice — erring on the side of fitting.
+  """
+  visible = html.unescape(_TAG.sub("", body))
+  return len(visible.encode("utf-16-le")) // 2
+
+
+def format_broadcast_caption(
+  record,
+  *,
+  workers=None,
+  timezone_offset: str | None = None,
+  include_raw: bool = False,
+  include_meta: bool = False,
+  limit: int = TELEGRAM_CAPTION_LIMIT,
+) -> str:
+  """The broadcast body cut down to fit a photo caption.
+
+  A message that carries its chart is a photo, and a photo caption holds 1024
+  characters where a text message holds 4096 — and a photo can never become
+  text again, so every later edit has to fit as well. Parts are shed in order
+  of how little a channel reader loses: the raw dump, the worker table, the
+  settings line, then the oldest actions (the newest stay). Each step drops
+  whole ``<pre>`` boxes or whole blocks, so the HTML stays valid.
+  """
+  # Floored at what the position box alone needs, so the last resort fits.
+  limit = max(CAPTION_LIMIT_FLOOR, min(limit, TELEGRAM_CAPTION_LIMIT))
+  events = [event for event in (record.events or []) if isinstance(event, dict)]
+  action_count = max(len(events) - 1, 0)
+
+  shed = dict(include_raw=False, include_workers=False, include_flags=False)
+  attempts: list[dict] = [
+    dict(include_raw=include_raw, include_meta=include_meta),
+    dict(include_raw=False, include_meta=include_meta),
+    dict(include_raw=False, include_meta=include_meta, include_workers=False),
+    dict(shed, include_meta=include_meta),
+  ]
+  for kept in range(action_count - 1, -1, -1):
+    attempts.append(dict(shed, include_meta=include_meta, max_actions=kept))
+  # Last resort: the position box alone, with a count of what is not shown.
+  attempts.append(dict(shed, include_meta=False, max_actions=0))
+
+  body = ""
+  for options in attempts:
+    body = format_broadcast_message(
+      record, workers=workers, timezone_offset=timezone_offset, **options
+    )
+    if visible_length(body) <= limit:
+      return body
+  return body
 
 
 def _status_through(events, index: int, fallback: BroadcastStatusEnum):

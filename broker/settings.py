@@ -223,6 +223,29 @@ class JetStreamSettings(BaseSettings):
   FETCH_TIMEOUT_SECONDS: float = 1.0
 
 
+class ChartSettings(BaseSettings):
+  """Position charts from QTE (env prefix ``CHART_``).
+
+  See ``broker/services/chart_service.py``. Images are kept on disk, never in
+  Postgres: ``DIR`` is git-ignored and mounted as a volume in Docker.
+  """
+
+  model_config = _config("CHART_")
+
+  ENABLED: bool = True
+  DIR: str = "data/charts"
+  # How long attaching a chart keeps retrying after Telegram refused the edit.
+  # A chart that arrives before its broadcast message needs no retry: the
+  # dispatcher posts that message as a photo once the chart is on disk.
+  REPLY_RETRY_SECONDS: float = 600.0
+  # Visible characters a photo message's caption may hold. Telegram's hard
+  # limit is 1024; a higher value is clamped to it, a value under 300 (the
+  # position box, never shed) is raised to 300.
+  CAPTION_LIMIT: int = 1024
+  # A chart is ~100 KB; anything far past that is not one.
+  MAX_IMAGE_BYTES: int = 2_000_000
+
+
 class Settings(BaseSettings):
   """Application-wide configuration, grouped into nested ``*Settings`` models."""
 
@@ -242,6 +265,7 @@ class Settings(BaseSettings):
   notification: NotificationSettings = Field(default_factory=NotificationSettings)
   signal: SignalSettings = Field(default_factory=SignalSettings)
   jetstream: JetStreamSettings = Field(default_factory=JetStreamSettings)
+  chart: ChartSettings = Field(default_factory=ChartSettings)
 
   # ── Cross-group convenience properties (kept flat for existing callers) ──
 

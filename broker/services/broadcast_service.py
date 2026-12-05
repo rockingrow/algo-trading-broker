@@ -46,11 +46,22 @@ the bot). ``PUBLIC`` gets the bare price/level/timeline body; ``PRIVATE``
 additionally carries the strategy name, signal id, the worker/status table and
 (when enabled) the raw indicator/input dump — each chat stores the exact text
 it holds, so the two can diverge further without a schema change.
+
+**A cycle's message carries QTE's position chart.** When a chart is in the
+:class:`~broker.services.chart_service.ChartStore`, the message is a photo
+whose caption is the body: posted as one if the chart came first, turned into
+one (``editMessageMedia``) if the text went out first, and its picture swapped
+for the exit chart at the close. The dispatcher is the only writer of a
+message, charts included, because a media edit replaces the caption too and
+must carry the current body. A caption holds 1024 characters, not 4096, and a
+photo never becomes text again, so every body a photo receives goes through
+``format_broadcast_caption``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 from dataclasses import dataclass, field
 from typing import Optional
@@ -67,6 +78,7 @@ from broker.db.listener import BROADCAST_LOG_CHANNEL, PostgresChangeListener
 from broker.db.models import BroadcastMessageChat, Trade
 from broker.domain.trade_status import TradeStatusPolicy
 from broker.helpers.message_formatter import (
+  format_broadcast_caption,
   format_broadcast_message,
   format_broadcast_update_notice,
 )
@@ -81,6 +93,7 @@ from broker.schemas.account_schema import MarketTypeEnum, compose_worker_id
 from broker.schemas.core import BroadcastAudienceEnum
 from broker.schemas.trade_event_schema import PositionEvent
 from broker.schemas.webhook_schema import WebhookPayload
+from broker.services.chart_service import UNKNOWN_ATTACHMENT, ChartImage, ChartStore
 from broker.services.notification_service import (
   BroadcastNotifier,
   ChatTarget,
@@ -332,8 +345,11 @@ class BroadcastDispatcher:
     max_attempts: int = 5,
     sweep_interval_seconds: float = 30.0,
     stale_after_seconds: int = 60,
+    charts: ChartStore | None = None,
   ) -> None:
     self._repository = repository
+    # None, or CHART_ENABLED=false: messages stay text, exactly as before.
+    self._charts = charts
     self._settings = setting_repository
     self._notifier = notifier or BroadcastNotifier()
     self._listener = listener or PostgresChangeListener(
@@ -428,8 +444,9 @@ class BroadcastDispatcher:
 
   # ── delivery ───────────────────────────────────────────────────────
 
-  async def dispatch(self, cycle_id: uuid.UUID) -> None:
-    """Claim a cycle's pending changes and push the cycle to every chat."""
+  @contextlib.asynccontextmanager
+  async def _cycle_lock(self, cycle_id: uuid.UUID):
+    """Hold the cycle's lock: one writer per cycle, dispatch or chart."""
     key = str(cycle_id)
     entry = self._locks.get(key)
     if entry is None:
@@ -437,13 +454,173 @@ class BroadcastDispatcher:
     entry.users += 1
     try:
       async with entry.lock:
-        await self._dispatch_locked(cycle_id)
+        yield
     finally:
       # Drop the entry once no dispatch holds or awaits it, so a long-running
       # broker does not accumulate one lock per trade it ever broadcast.
       entry.users -= 1
       if entry.users == 0:
         del self._locks[key]
+
+  async def dispatch(self, cycle_id: uuid.UUID) -> None:
+    """Claim a cycle's pending changes and push the cycle to every chat."""
+    async with self._cycle_lock(cycle_id):
+      await self._dispatch_locked(cycle_id)
+
+  async def _load_settings(self) -> dict[str, str]:
+    return await self._settings.get_many(
+      [
+        SILENT_SIGNAL,
+        NOTIFICATION_TIMEZONE_KEY,
+        NOTIFICATION_INCLUDE_SIGNAL_RAW,
+        PUBLIC_BROADCAST_CHAT_IDS_KEY,
+        PRIVATE_REPLY_NOTIFY_KEY,
+        PUBLIC_REPLY_NOTIFY_KEY,
+      ]
+    )
+
+  def _charts_on(self) -> bool:
+    return self._charts is not None and settings.chart.ENABLED
+
+  async def _chart_state(
+    self, view: BroadcastCycleView
+  ) -> tuple[ChartImage | None, dict[str, str]]:
+    """The cycle's latest chart, and what each chat's message carries."""
+    if not self._charts_on():
+      return None, {}
+    message = view.message
+    image = await asyncio.to_thread(
+      self._charts.latest, message.symbol, message.strategy, message.signal_uxid
+    )
+    attached = await asyncio.to_thread(
+      self._charts.attached, message.symbol, message.strategy, message.signal_uxid
+    )
+    return image, attached
+
+  async def _mark_attached(
+    self, view: BroadcastCycleView, chat_id: str, name: str
+  ) -> None:
+    message = view.message
+    try:
+      await asyncio.to_thread(
+        self._charts.mark_attached,
+        message.symbol,
+        message.strategy,
+        message.signal_uxid,
+        chat_id,
+        name,
+      )
+    except OSError as exc:
+      log.error("Could not record the chart of chat_id=%s: %s", chat_id, exc)
+
+  def _render(
+    self,
+    view: BroadcastCycleView,
+    settings_values: dict[str, str],
+    *,
+    caption: bool,
+  ) -> dict[BroadcastAudienceEnum, str]:
+    """The body per audience — cut to a photo caption when *caption*."""
+    timezone_offset = settings_values.get(NOTIFICATION_TIMEZONE_KEY)
+    include_raw = settings_values.get(NOTIFICATION_INCLUDE_SIGNAL_RAW) == "1"
+    if caption:
+      limit = settings.chart.CAPTION_LIMIT
+      return {
+        BroadcastAudienceEnum.PRIVATE: format_broadcast_caption(
+          view.message,
+          workers=view.workers,
+          timezone_offset=timezone_offset,
+          include_raw=include_raw,
+          include_meta=True,
+          limit=limit,
+        ),
+        BroadcastAudienceEnum.PUBLIC: format_broadcast_caption(
+          view.message, timezone_offset=timezone_offset, limit=limit
+        ),
+      }
+    return {
+      # Private is the operator-facing copy: strategy name, signal id, the
+      # worker/status table, and (when the setting asks for it) the raw
+      # indicator/input dump.
+      BroadcastAudienceEnum.PRIVATE: format_broadcast_message(
+        view.message,
+        workers=view.workers,
+        timezone_offset=timezone_offset,
+        include_raw=include_raw,
+        include_meta=True,
+      ),
+      # Public gets the bare price/level/timeline body — no strategy internals,
+      # no worker execution table.
+      BroadcastAudienceEnum.PUBLIC: format_broadcast_message(
+        view.message, timezone_offset=timezone_offset
+      ),
+    }
+
+  async def attach_chart(self, *, symbol: str, strategy: str, signal_uxid: str) -> bool:
+    """Put the cycle's latest chart into every message that lacks it.
+
+    Called by ``PositionChartConsumer`` when a chart arrives. True when there
+    is nothing left to do — including when the cycle or a chat's message does
+    not exist yet, because the cycle's first send posts the photo itself. False
+    only when Telegram refused an edit, so the consumer retries.
+
+    Takes the cycle's lock, like :meth:`dispatch`: the media edit replaces the
+    caption, so it must carry the body as it stands, not race a body edit.
+    Touches neither the write log nor ``delivered_seq`` — the body is not newer,
+    only its picture is.
+    """
+    if not self._charts_on():
+      return True
+    cycle_id = await self._repository.find_cycle_id(
+      symbol=symbol, strategy=strategy, signal_uxid=signal_uxid
+    )
+    if cycle_id is None:
+      return True
+    async with self._cycle_lock(cycle_id):
+      view = await self._repository.load_cycle(cycle_id)
+      if view is None:
+        return True
+      image, attached = await self._chart_state(view)
+      if image is None:
+        return True
+      settings_values = await self._load_settings()
+      if settings_values.get(SILENT_SIGNAL) == "1":
+        # The parked edit of the next pass attaches it once switched back on.
+        return True
+      chats = {chat.chat_id: chat for chat in view.chats}
+      captions: dict[BroadcastAudienceEnum, str] | None = None
+      done = True
+      for audience, chat in self._targets(
+        settings_values.get(PUBLIC_BROADCAST_CHAT_IDS_KEY)
+      ):
+        stored_chat_id = _raw_id(chat)
+        existing = chats.get(stored_chat_id)
+        message_id = getattr(existing, "message_id", None)
+        if not message_id or attached.get(stored_chat_id) == image.name:
+          continue
+        if captions is None:
+          captions = self._render(view, settings_values, caption=True)
+        caption = captions[audience]
+        outcome = await self._notifier.edit_photo(chat, message_id, image.png, caption)
+        if outcome is EditOutcome.OK:
+          await self._mark_attached(view, stored_chat_id, image.name)
+          await self._repository.upsert_chat(
+            view.message.id,
+            audience=audience,
+            chat_id=stored_chat_id,
+            message_id=None,
+            message=caption,
+          )
+        elif outcome is EditOutcome.MISSING:
+          # Deleted from the chat: the next pass re-sends the cycle, as a photo.
+          log.warning(
+            "Chart not attached chat_id=%s message_id=%s — message is gone",
+            chat.label,
+            message_id,
+          )
+        else:
+          done = False
+      return done
 
   async def _dispatch_locked(self, cycle_id: uuid.UUID) -> None:
     """Everything after the per-cycle lock is taken."""
@@ -461,16 +638,7 @@ class BroadcastDispatcher:
       await self._repository.finish_logs(log_ids, delivered=True)
       return
 
-    settings_values = await self._settings.get_many(
-      [
-        SILENT_SIGNAL,
-        NOTIFICATION_TIMEZONE_KEY,
-        NOTIFICATION_INCLUDE_SIGNAL_RAW,
-        PUBLIC_BROADCAST_CHAT_IDS_KEY,
-        PRIVATE_REPLY_NOTIFY_KEY,
-        PUBLIC_REPLY_NOTIFY_KEY,
-      ]
-    )
+    settings_values = await self._load_settings()
     if settings_values.get(SILENT_SIGNAL) == "1":
       log.debug("SILENT_SIGNAL is enabled; skipping broadcast delivery.")
       await self._park(view, log_ids, reason="silenced")
@@ -597,27 +765,16 @@ class BroadcastDispatcher:
   ) -> bool:
     """Render per audience and push to every chat. True when all chats are up
     to date (including chats that were already at this sequence)."""
-    timezone_offset = settings_values.get(NOTIFICATION_TIMEZONE_KEY)
-    include_raw = settings_values.get(NOTIFICATION_INCLUDE_SIGNAL_RAW) == "1"
     seq = view.message.last_seq or 0
 
-    bodies = {
-      # Private is the operator-facing copy: strategy name, signal id, the
-      # worker/status table, and (when the setting asks for it) the raw
-      # indicator/input dump.
-      BroadcastAudienceEnum.PRIVATE: format_broadcast_message(
-        view.message,
-        workers=view.workers,
-        timezone_offset=timezone_offset,
-        include_raw=include_raw,
-        include_meta=True,
-      ),
-      # Public gets the bare price/level/timeline body — no strategy internals,
-      # no worker execution table.
-      BroadcastAudienceEnum.PUBLIC: format_broadcast_message(
-        view.message, timezone_offset=timezone_offset
-      ),
-    }
+    bodies = self._render(view, settings_values, caption=False)
+    image, attached = await self._chart_state(view)
+    # A photo's caption: for a message that carries a chart or is about to.
+    # Rendered whenever charts are on, because a message may turn out to be a
+    # photo the index forgot (see ``EditOutcome.NOT_TEXT``).
+    captions = (
+      self._render(view, settings_values, caption=True) if self._charts_on() else {}
+    )
     chats = {chat.chat_id: chat for chat in view.chats}
 
     # One notice per event of the cycle, same for both audiences: an edit is
@@ -646,6 +803,10 @@ class BroadcastDispatcher:
           notices=notices,
           existing=chats.get(_raw_id(chat)),
           notify_enabled=reply_enabled[audience],
+          view=view,
+          caption=captions.get(audience),
+          image=image,
+          attached=attached.get(_raw_id(chat)),
         )
       )
     return all(results)
@@ -676,8 +837,18 @@ class BroadcastDispatcher:
     notices: list[str | None],
     existing,
     notify_enabled: bool = True,
+    view: BroadcastCycleView | None = None,
+    caption: str | None = None,
+    image: ChartImage | None = None,
+    attached: str | None = None,
   ) -> bool:
     """Edit this chat's message, or send it a new one when there is none.
+
+    With a chart (*image*) the message is a photo and *caption* its body: a
+    new message is posted as one, a text message is turned into one, and a
+    photo carrying an older chart has its picture swapped. A photo is edited
+    with ``editMessageCaption`` from then on. *attached* is the chart this
+    chat's message carries already, None for a text message.
 
     Only an edit that reports the message as *gone* (deleted from the channel)
     falls back to a fresh send — a cycle that can no longer be updated is worth
@@ -708,7 +879,11 @@ class BroadcastDispatcher:
     message_id = getattr(existing, "message_id", None)
 
     if message_id:
-      outcome = await self._notifier.edit_message(chat, message_id, text)
+      outcome, text, now_carries = await self._edit(
+        chat, message_id, text, caption=caption, image=image, attached=attached
+      )
+      if outcome is EditOutcome.OK and now_carries is not None and view is not None:
+        await self._mark_attached(view, stored_chat_id, now_carries)
       if outcome is EditOutcome.OK:
         notified = await self._notify_updates(
           chat=chat,
@@ -750,7 +925,27 @@ class BroadcastDispatcher:
         message_id,
       )
 
-    outcome, new_message_id = await self._send(chat, text)
+    sent_photo = False
+    if image is not None and caption is not None:
+      outcome, new_message_id = await self._notifier.send_photo(
+        chat, image.png, caption
+      )
+      sent_photo = outcome is not SendOutcome.FAILED
+      if outcome is SendOutcome.FAILED:
+        # The cycle matters more than its picture: post the text, and let the
+        # next attach turn it into a photo.
+        log.warning("Broadcast photo refused chat_id=%s — posting text", chat.label)
+      else:
+        text = caption
+    if not sent_photo:
+      outcome, new_message_id = await self._send(chat, text)
+    if outcome is SendOutcome.OK and new_message_id and view is not None:
+      if sent_photo:
+        await self._mark_attached(view, stored_chat_id, image.name)
+      elif attached:
+        # A fresh text message replaced a photo that was deleted: it carries
+        # nothing yet, so its edits go back to editMessageText.
+        await self._mark_attached(view, stored_chat_id, "")
     if outcome is SendOutcome.UNKNOWN:
       # Telegram never answered, so there is no message id — but the message
       # is very likely in the chat already. Sending this body again would post
@@ -797,6 +992,60 @@ class BroadcastDispatcher:
       notified_event_count=len(notices),
     )
     return True
+
+  async def _edit(
+    self,
+    chat: ChatTarget,
+    message_id: str,
+    text: str,
+    *,
+    caption: str | None,
+    image: ChartImage | None,
+    attached: str | None,
+  ) -> tuple[EditOutcome, str, str | None]:
+    """One edit of an existing message.
+
+    Returns the outcome, the body sent, and the attachment to record for the
+    chat when the edit changed what its message carries (else None; ``""``
+    records that it carries nothing).
+
+    Text message, no chart → ``editMessageText`` (the path before charts).
+    A chart it does not carry yet → ``editMessageMedia``, picture and caption
+    in one call. A photo already carrying the latest chart → the caption only.
+    A text edit Telegram answers with "no text" means the message is a photo
+    the chart index forgot: the caption is edited instead, so the cycle keeps
+    updating, and the message is recorded as a photo — and the other way
+    round for a caption edit answered with "no caption". A refused picture
+    still lets the body through.
+    """
+    if caption is not None and image is not None and attached != image.name:
+      outcome = await self._notifier.edit_photo(chat, message_id, image.png, caption)
+      if outcome is EditOutcome.OK:
+        return outcome, caption, image.name
+      if outcome is EditOutcome.MISSING:
+        return outcome, caption, None
+      # The picture was refused, not the cycle: the body still goes out below,
+      # and ``attach_chart`` (or the next pass) tries the picture again.
+      log.warning(
+        "Chart refused chat_id=%s message_id=%s — updating the body only",
+        chat.label,
+        message_id,
+      )
+    if caption is not None and attached:
+      outcome = await self._notifier.edit_caption(chat, message_id, caption)
+      if outcome is not EditOutcome.NOT_CAPTION:
+        return outcome, caption, None
+      # The index says photo but the message is text: edit it as text, and
+      # record that it carries nothing.
+      outcome = await self._notifier.edit_message(chat, message_id, text)
+      return outcome, text, ""
+    outcome = await self._notifier.edit_message(chat, message_id, text)
+    if outcome is EditOutcome.NOT_TEXT:
+      if caption is None:
+        return EditOutcome.FAILED, text, None
+      outcome = await self._notifier.edit_caption(chat, message_id, caption)
+      return outcome, caption, UNKNOWN_ATTACHMENT
+    return outcome, text, None
 
   async def _notify_updates(
     self,

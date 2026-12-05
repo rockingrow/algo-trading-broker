@@ -5,7 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.3.0] - 2026-12-06
+
+### Added
+
+- **Position charts inside the broadcast message.** QTE now publishes a
+  candlestick picture of each cycle on core NATS `CHARTS.<strategy>` — the
+  setup with entry, stop and targets at the entry, the whole trade at the
+  close. `PositionChartConsumer` validates the envelope and writes the PNG to
+  `CHART_DIR` (`<symbol>_<timeframe>_<signal_uxid>_<timestamp>.png`, git-ignored,
+  a volume in Docker; nothing goes into Postgres). `BroadcastDispatcher`, the
+  only writer of a broadcast message, then puts the picture into the cycle's
+  message in every PRIVATE and PUBLIC chat: posted as a photo when the chart
+  came first, turned from text into a photo (`editMessageMedia`) when the text
+  went out first, its picture swapped for the exit chart at the close, and its
+  later bodies edited with `editMessageCaption`. A caption holds 1024
+  characters, so a photo's body sheds the raw dump, the worker table, the
+  settings line and then the oldest actions to fit (`CHART_CAPTION_LIMIT`).
+  Reply notices are unchanged. The consumer holds no publisher. New settings
+  `CHART_ENABLED`, `CHART_DIR`, `CHART_REPLY_RETRY_SECONDS`,
+  `CHART_MAX_IMAGE_BYTES`, `CHART_CAPTION_LIMIT`; samples in
+  `examples/nats/chart_*.json`.
 
 ### Fixed
 
@@ -1804,7 +1824,8 @@ First stable release of **Algo Trading Broker** — a high-performance, decentra
 - NATS token-based authentication shared between broker and workers.
 - `DOCS_ENABLED` toggle to hide Swagger UI / ReDoc / OpenAPI schema in production (default `false`).
 
-[Unreleased]: https://github.com/rockingrow/algo-trading-broker/compare/v1.1.2...HEAD
+[Unreleased]: https://github.com/rockingrow/algo-trading-broker/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/rockingrow/algo-trading-broker/compare/v1.3.0...v1.2.1
 [1.1.2]: https://github.com/rockingrow/algo-trading-broker/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/rockingrow/algo-trading-broker/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/rockingrow/algo-trading-broker/compare/v1.0.7...v1.1.0
