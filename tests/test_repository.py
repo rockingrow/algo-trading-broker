@@ -1968,6 +1968,80 @@ async def test_record_worker_execution_ignores_an_unchanged_status(monkeypatch):
   assert _added_logs(session) == []
 
 
+async def test_record_worker_execution_ignores_a_redelivered_older_report(monkeypatch):
+  """A TRADE report NAK-ed and redelivered after a later one landed must not
+  take the account's row back to a live status: the row holds current state,
+  and the Workers table reads it as "is this account still in the trade?"."""
+  cycle = _cycle()
+  worker = BroadcastMessageWorker(
+    id=uuid.uuid4(),
+    broadcast_message_id=cycle.id,
+    worker_id="FOREX-MT5-12345678",
+    account_id="12345678",
+    latest_status=TradeStatusEnum.CLOSED,
+    latest_action="SL",
+  )
+  session = FakeSession(results=[[cycle], [worker]])
+  row = await _record_worker(
+    monkeypatch,
+    session,
+    latest_status=TradeStatusEnum.PARTIALLY_CLOSED,
+    latest_action="TP1",
+  )
+
+  assert row is cycle
+  assert worker.latest_status == TradeStatusEnum.CLOSED
+  assert worker.latest_action == "SL"
+  assert cycle.last_seq == 1  # not bumped
+  assert _added_logs(session) == []
+
+
+async def test_record_worker_execution_ignores_a_late_rejection(monkeypatch):
+  """REJECTED ranks below every live status. Applied to an account that has
+  already taken the cycle, it would deny it ever held the position and drop it
+  out of an operator FLAT's scope (``close_open_cycles``)."""
+  cycle = _cycle()
+  worker = BroadcastMessageWorker(
+    id=uuid.uuid4(),
+    broadcast_message_id=cycle.id,
+    worker_id="FOREX-MT5-12345678",
+    account_id="12345678",
+    latest_status=TradeStatusEnum.OPENED,
+    latest_action="OPENED",
+  )
+  session = FakeSession(results=[[cycle], [worker]])
+  await _record_worker(
+    monkeypatch,
+    session,
+    latest_status=TradeStatusEnum.REJECTED,
+    latest_action="REJECTED",
+    reject_reason="MAX ORDER limit reached",
+  )
+
+  assert worker.latest_status == TradeStatusEnum.OPENED
+  assert worker.reject_reason is None
+  assert _added_logs(session) == []
+
+
+async def test_record_worker_execution_records_a_first_rejection(monkeypatch):
+  """The guard is for an existing row only — a worker whose first report is a
+  refusal still gets its REJECTED line in the table."""
+  cycle = _cycle()
+  session = FakeSession(results=[[cycle], []])
+  await _record_worker(
+    monkeypatch,
+    session,
+    latest_status=TradeStatusEnum.REJECTED,
+    latest_action="REJECTED",
+    reject_reason="MAX ORDER limit reached",
+  )
+
+  worker = [r for r in session.added if isinstance(r, BroadcastMessageWorker)][0]
+  assert worker.latest_status == TradeStatusEnum.REJECTED
+  assert worker.reject_reason == "MAX ORDER limit reached"
+  assert len(_added_logs(session)) == 1
+
+
 async def test_record_worker_execution_without_a_cycle_is_a_noop(monkeypatch):
   """A worker can report a trade for a signal that was never broadcast."""
   session = FakeSession(results=[[]])

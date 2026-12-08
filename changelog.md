@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The broadcast's Workers table now says *how* each account left the trade.**
+  Its one `Status` column carried the worker's broker-side status
+  (`OPENED` / `PARTIALLY_CLOSED` / `CLOSED` / `FLAT` / `REJECTED`), so five
+  different ways of ending a position all read as the same word and a reader
+  could see that an account was out but never how it got out. The table is now
+  three columns: `Status` answers only whether the account is still in the
+  trade — `OPENED` (the worker's `OPENED` and `TP1`, since a partial
+  take-profit leaves the rest live), `CLOSED`, or `REJECTED` for a worker that
+  refused the entry and therefore never held the position — and a new `Last`
+  column names the action behind it: `TP1`, `TP2`, `SL`, `R_SL`, `FLAT`
+  (`FLATTED`), `MANUAL` (`FORCED_CLOSED` — the worker force-closed it for an
+  opposing entry, an unplaceable SL or a liquidation) and `TERMINATED`
+  (`TERMINAL_CLOSED` — the broker or exchange closed it first, including a
+  close by hand in the terminal). `Last` is blank for a worker that has only
+  opened and for a rejection, which the `Status` column already names. Both
+  columns are relabelled in `broker/domain/trade_status.py` at render time
+  while `broadcast_message_workers` keeps the worker's own status raw, so rows
+  written before this read the same way as the ones written after and no
+  migration is involved. `trades.last_action` and the owner's trade card are
+  untouched.
+
 - **Every list in the Telegram bot is paginated to fit an iPhone 14 Pro.** The
   pickers of `/admin_flat` (strategy, market, gateway, account), `/admin_trades`,
   `/admin_rotate`, `/admin_linkaccount` and `/admin_invite_url` grew one button
@@ -20,6 +41,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (10 → 6) and `/admin_accounts` (50 → 11).
 
 ### Fixed
+
+- **A redelivered worker report could advertise a closed position as live
+  again.** `record_worker_execution` overwrote `broadcast_message_workers`
+  with whatever TRADE event arrived last, with none of the forward-only
+  guards its neighbours have — `merge_status` on the cycle header,
+  `TradeStatusPolicy.is_downgrade` on the trade row. A report NAK-ed and
+  redelivered after a later one landed (a `TP1` write that failed, retried
+  once the `SL` was already stored) took the row back to
+  `PARTIALLY_CLOSED` / `TP1`, so the Workers table read `OPENED` for an
+  account that was out while the header above it said `CLOSED`. A rejection
+  arriving after the account had taken the cycle did worse: it denied the
+  account ever held the position and dropped it out of an operator FLAT's
+  scope (`close_open_cycles` skips a `REJECTED` row). The row now ignores any
+  report that would move it backwards, logged at `debug`; a worker whose
+  *first* report is a refusal is still recorded as `REJECTED`.
 
 - **An operator FLAT now closes the broadcast message.** `POST /admin/flat`,
   the bot's `/flat` and a trade card's Exit only published the directive to the

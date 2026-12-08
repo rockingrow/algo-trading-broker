@@ -23,6 +23,7 @@ from decimal import Decimal, InvalidOperation
 
 from broker.constants import SIGNAL_BLOCKED
 from broker.domain.broadcast_status import merge_status, status_for_action
+from broker.domain.trade_status import worker_table_action, worker_table_status
 from broker.helpers import emoji_constants as em
 from broker.helpers.signal_helper import action_to_emoji
 from broker.helpers.timeframe_helper import format_timeframe
@@ -203,7 +204,16 @@ def worker_label(worker) -> str:
 
 
 def _format_worker_table(workers) -> str:
-  """Two-column ``worker | latest status`` table of who executed the cycle.
+  """Three-column ``worker | status | last action`` table of who executed the
+  cycle.
+
+  ``Status`` answers only whether the account is still in the trade
+  (``OPENED`` / ``CLOSED``, plus ``REJECTED`` for a worker that never took
+  it), and ``Last`` names the action that put it there — ``TP1`` / ``TP2`` /
+  ``SL`` / ``R_SL`` / ``FLAT`` / ``MANUAL`` / ``TERMINATED``. Split in two
+  because one column could not say both: five different ways of ending a trade
+  used to collapse onto the one word the column had room for, so the table
+  said a position was over without ever saying how.
 
   Columns line up because the whole broadcast body is sent inside a single
   ``<pre>`` box (see ``BroadcastNotifier``) — this does not open its own, since
@@ -211,13 +221,25 @@ def _format_worker_table(workers) -> str:
   same table is re-rendered on every update, which is what makes the message
   readable as it fills in.
   """
-  rows = [(worker_label(w), _enum_value(w.latest_status)) for w in workers or []]
+  rows = [
+    (
+      worker_label(worker),
+      worker_table_status(worker.latest_status),
+      html.escape(worker_table_action(worker.latest_action)),
+    )
+    for worker in workers or []
+  ]
   if not rows:
     return ""
-  width = max(len(name) for name, _ in rows)
-  width = max(width, len("ID"))
-  header = f"{'Name'.ljust(width)}  Status"
-  lines = "\n".join(f"{name.ljust(width)}  {status}" for name, status in rows)
+  name_width = max(len("Name"), *(len(name) for name, _, _ in rows))
+  status_width = max(len("Status"), *(len(status) for _, status, _ in rows))
+  header = f"{'Name'.ljust(name_width)}  {'Status'.ljust(status_width)}  Last"
+  # Right-padded then stripped: a row whose Last is blank must not trail
+  # spaces inside the <pre> box.
+  lines = "\n".join(
+    f"{name.ljust(name_width)}  {status.ljust(status_width)}  {action}".rstrip()
+    for name, status, action in rows
+  )
   return f"Workers ({len(rows)})\n{header}\n{lines}"
 
 

@@ -200,7 +200,48 @@ over while another account is still in it.
 
 Worker reports never move the header. A position the worker closes on its own
 (`TERMINAL_CLOSED`, `FORCED_CLOSED`, a broker-side TP/SL) shows up in the
-private body's Workers table, while the header keeps the strategy's view until
-one of the two sources above closes it. Failing to record the operator FLAT is
-logged and does not fail the request: the directive already reached the
-workers.
+private body's [Workers table](#the-workers-table), while the header keeps the
+strategy's view until one of the two sources above closes it. Failing to
+record the operator FLAT is logged and does not fail the request: the
+directive already reached the workers.
+
+## The Workers table
+
+The private body ends with one row per worker that acted on the cycle, read
+from `broadcast_message_workers` and re-rendered on every update:
+
+```
+Workers (3)
+Name              Status    Last
+MT5 ****5678      OPENED    TP1
+MT5 ****4321      CLOSED    TERMINATED
+BINANCE ****9087  REJECTED
+```
+
+**`Status`** answers one question — is this account still in the trade?
+
+| `Status` | Worker position status behind it |
+| --- | --- |
+| `OPENED` | `OPENED`, `TP1` — a partial take-profit leaves the rest of the position live |
+| `CLOSED` | `TP2`, `SL`, `R_SL`, `FLATTED`, `TERMINAL_CLOSED`, `FORCED_CLOSED` |
+| `REJECTED` | `REJECTED` — the worker refused the entry (e.g. its MAX ORDER cap), so it never held the position and "closed" would claim a trade it never took |
+
+**`Last`** names the action that put it there, so the five ways of ending a
+trade no longer collapse onto the one word `CLOSED`:
+
+| `Last` | Worker position status | Meaning |
+| --- | --- | --- |
+| `TP1` / `TP2` / `SL` / `R_SL` | same | the strategy's own levels |
+| `FLAT` | `FLATTED` | an operator FLAT landed back |
+| `MANUAL` | `FORCED_CLOSED` | the worker force-closed the position — an opposing or same-direction entry arrived, a protective SL could not be placed, or a crypto liquidation |
+| `TERMINATED` | `TERMINAL_CLOSED` | the broker/exchange closed it before any signal arrived — a server-side SL/TP, a stop-out, a close by hand in the terminal, or a position the reconciler found gone |
+| *(blank)* | `OPENED`, `REJECTED` | nothing but the entry yet, or no entry at all: the header already carries the `LONG` / `SHORT`, and a refusal is the `Status` column's own word |
+
+Both columns are relabelled at **render** time —
+`worker_table_status` / `worker_table_action` in
+`broker/domain/trade_status.py` — while `broadcast_message_workers` keeps the
+worker's own status raw. So a row written before these labels existed reads
+the same way as one written after, and renaming a label is never a migration.
+The `trades.last_action` column and the owner's trade card are a separate
+vocabulary (`TradeStatusPolicy.to_last_action`) and still spell
+`TERMINAL_CLOSED` / `FORCED_CLOSED` in full.

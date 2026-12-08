@@ -1,4 +1,9 @@
-from broker.domain.trade_status import TradeStatusPolicy
+from broker.domain.trade_status import (
+  _WORKER_TABLE_STATUS,
+  TradeStatusPolicy,
+  worker_table_action,
+  worker_table_status,
+)
 from broker.schemas.trade_schema import TradeStatusEnum
 
 
@@ -109,3 +114,65 @@ def test_rejected_is_lowest_rank():
   # downgrade, while leaving REJECTED for a live status is progression.
   assert policy.is_downgrade(TradeStatusEnum.REJECTED, TradeStatusEnum.OPENED) is True
   assert policy.is_downgrade(TradeStatusEnum.OPENED, TradeStatusEnum.REJECTED) is False
+
+
+# ── Workers table labels ───────────────────────────────────────────────
+
+
+def test_worker_table_status_collapses_every_close_onto_closed():
+  assert worker_table_status(TradeStatusEnum.OPENED) == "OPENED"
+  # A partial take-profit leaves the rest of the position live.
+  assert worker_table_status(TradeStatusEnum.PARTIALLY_CLOSED) == "OPENED"
+  assert worker_table_status(TradeStatusEnum.CLOSED) == "CLOSED"
+  assert worker_table_status(TradeStatusEnum.FLAT) == "CLOSED"
+  # A worker that refused the entry never held the position, so it is not
+  # "closed" — it is apart from the two states a position has.
+  assert worker_table_status(TradeStatusEnum.REJECTED) == "REJECTED"
+
+
+def test_worker_table_status_accepts_a_bare_string():
+  assert worker_table_status("PARTIALLY_CLOSED") == "OPENED"
+  assert worker_table_status("CLOSED") == "CLOSED"
+
+
+def test_worker_table_status_claims_the_least_for_an_unknown_value():
+  """Shown as closed, a row would say the account is out when it may be in."""
+  assert worker_table_status("NOPE") == "OPENED"
+  assert worker_table_status(None) == "OPENED"
+
+
+def test_worker_table_status_shows_an_unmapped_member_as_itself(monkeypatch):
+  """A trade status added to the enum later and never mapped here has to stand
+  out: read as OPENED it would advertise an ended position as live."""
+  monkeypatch.delitem(_WORKER_TABLE_STATUS, TradeStatusEnum.FLAT)
+  assert worker_table_status(TradeStatusEnum.FLAT) == "FLAT"
+
+
+def test_worker_table_action_labels_every_worker_status():
+  expected = {
+    "TP1": "TP1",
+    "TP2": "TP2",
+    "SL": "SL",
+    "R_SL": "R_SL",
+    "FLATTED": "FLAT",
+    # The worker names these two after its own internals; an operator reads
+    # what happened to the position.
+    "FORCED_CLOSED": "MANUAL",
+    "TERMINAL_CLOSED": "TERMINATED",
+  }
+  for worker_status, label in expected.items():
+    assert worker_table_action(worker_status) == label
+
+
+def test_worker_table_action_is_blank_when_there_is_no_action_yet():
+  # The entry is the position itself, and a refusal is the Status column's
+  # own word: neither is repeated under Last.
+  assert worker_table_action("OPENED") == ""
+  assert worker_table_action("REJECTED") == ""
+  assert worker_table_action(None) == ""
+  assert worker_table_action("") == ""
+
+
+def test_worker_table_action_keeps_an_unknown_status_as_it_came():
+  """A status this broker has no label for is still worth reading."""
+  assert worker_table_action("NOPE") == "NOPE"
