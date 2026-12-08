@@ -171,6 +171,10 @@ Do not scan `.venv/`, `uv.lock`, `__pycache__/`, `.pytest_cache/` or `logs/`.
   `DemoSignalConsumer` accepts neither a publisher nor a signal repository, so
   a demo can reach a worker neither directly nor through the handshake's
   `retry_signals` replay. Keep all three true, or the drill becomes a trade.
+- **Every list the bot shows is paged through `PagedList`.** Table or buttons,
+  it is declared in `bot/app/paged_lists.py`; its page size comes from the
+  screen layout there, never from a number picked in a handler. See
+  `bot/README.md`, "Pagination".
 - **Schema changes go through the single Alembic chain** under
   `alembic/versions/` (`make db-revision m="..."`). No ad-hoc DDL, and a model
   change without a migration is an unfinished change.
