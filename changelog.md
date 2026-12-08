@@ -42,6 +42,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A redelivered worker report could advertise a closed position as live
+  again.** `record_worker_execution` overwrote `broadcast_message_workers`
+  with whatever TRADE event arrived last, with none of the forward-only
+  guards its neighbours have — `merge_status` on the cycle header,
+  `TradeStatusPolicy.is_downgrade` on the trade row. A report NAK-ed and
+  redelivered after a later one landed (a `TP1` write that failed, retried
+  once the `SL` was already stored) took the row back to
+  `PARTIALLY_CLOSED` / `TP1`, so the Workers table read `OPENED` for an
+  account that was out while the header above it said `CLOSED`. A rejection
+  arriving after the account had taken the cycle did worse: it denied the
+  account ever held the position and dropped it out of an operator FLAT's
+  scope (`close_open_cycles` skips a `REJECTED` row). The row now ignores any
+  report that would move it backwards, logged at `debug`; a worker whose
+  *first* report is a refusal is still recorded as `REJECTED`.
+
 - **An operator FLAT now closes the broadcast message.** `POST /admin/flat`,
   the bot's `/flat` and a trade card's Exit only published the directive to the
   workers, so the cycle's Telegram message kept reading `[⏳RUNNING]` until the

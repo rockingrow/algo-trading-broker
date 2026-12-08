@@ -130,16 +130,21 @@ def worker_table_status(latest_status) -> str:
   """``OPENED`` / ``CLOSED`` / ``REJECTED`` for one worker row.
 
   Accepts the enum member a row hands back as well as the bare string a fake
-  or a partially loaded row can carry; anything unrecognised reads ``OPENED``,
-  the state that claims the least — a row wrongly shown as closed would tell
-  a reader the account is out when it may still be in.
+  or a partially loaded row can carry. A value that is no trade status at all
+  reads ``OPENED``, the state that claims the least — a row wrongly shown as
+  closed would tell a reader the account is out when it may still be in.
+
+  A status the enum *does* know but this table has no label for prints its own
+  name instead: a member added later and not mapped here has to stand out,
+  where falling back to ``OPENED`` would quietly advertise an ended position
+  as live and no test would fail.
   """
   raw = getattr(latest_status, "value", latest_status)
   try:
     status = TradeStatusEnum(raw)
   except ValueError:
     return "OPENED"
-  return _WORKER_TABLE_STATUS.get(status, "OPENED")
+  return _WORKER_TABLE_STATUS.get(status, status.value)
 
 
 def worker_table_action(latest_action) -> str:

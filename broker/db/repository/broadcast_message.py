@@ -21,6 +21,7 @@ from broker.db.models import (
   BroadcastMessageWorker,
 )
 from broker.domain.broadcast_status import merge_status, status_for_action
+from broker.domain.trade_status import TradeStatusPolicy
 from broker.db.repository import _session
 from broker.logger import get_logger
 from broker.schemas.account_schema import MarketTypeEnum
@@ -35,6 +36,11 @@ from broker.schemas.core import (
 from broker.schemas.trade_schema import TradeStatusEnum
 
 log = get_logger(__name__)
+
+#: Stateless lifecycle rules, shared the way ``merge_status`` above is: the
+#: worker rows this module writes must rank statuses exactly as the trade rows
+#: and the cycle header do, or the three disagree about one position.
+_STATUS_POLICY = TradeStatusPolicy()
 
 
 class SqlAlchemyBroadcastMessageRepository:
@@ -294,7 +300,10 @@ class SqlAlchemyBroadcastMessageRepository:
 
     A repeat of the status a worker already showed is dropped without touching
     ``last_seq``: TRADE events are chatty, and re-rendering an identical table
-    would spend a Telegram edit per event for no visible change.
+    would spend a Telegram edit per event for no visible change. So is a
+    report that would move the row *backwards* through the trade lifecycle —
+    the row holds current state, and a redelivered older report must not
+    advertise a closed position as live again.
     """
     try:
       async with _session.get_session() as session:
@@ -317,6 +326,26 @@ class SqlAlchemyBroadcastMessageRepository:
             and worker.latest_action == latest_action
           )
           if unchanged:
+            return row
+          # The row's lifecycle only runs forward, the way the cycle's own
+          # header does (``merge_status``) and the way the trade row does
+          # (``TradeRepository.upsert_by_position_event``). A TRADE report
+          # NAK-ed and redelivered after a later one landed would otherwise
+          # take the account's Status column back to OPENED while the trade is
+          # out, and a rejection arriving after the account took the cycle
+          # would both deny it ever held the position and drop it out of an
+          # operator FLAT's scope (``close_open_cycles``).
+          if _STATUS_POLICY.is_downgrade(latest_status, worker.latest_status):
+            log.debug(
+              "broadcast worker report ignored as a downgrade symbol=%s "
+              "strategy=%s signal_uxid=%s worker_id=%s %s -> %s",
+              symbol,
+              strategy,
+              signal_uxid,
+              worker_id,
+              worker.latest_status,
+              latest_status,
+            )
             return row
           worker.latest_status = latest_status
           worker.latest_action = latest_action

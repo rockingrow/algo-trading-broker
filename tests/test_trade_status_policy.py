@@ -1,4 +1,5 @@
 from broker.domain.trade_status import (
+  _WORKER_TABLE_STATUS,
   TradeStatusPolicy,
   worker_table_action,
   worker_table_status,
@@ -138,6 +139,13 @@ def test_worker_table_status_claims_the_least_for_an_unknown_value():
   """Shown as closed, a row would say the account is out when it may be in."""
   assert worker_table_status("NOPE") == "OPENED"
   assert worker_table_status(None) == "OPENED"
+
+
+def test_worker_table_status_shows_an_unmapped_member_as_itself(monkeypatch):
+  """A trade status added to the enum later and never mapped here has to stand
+  out: read as OPENED it would advertise an ended position as live."""
+  monkeypatch.delitem(_WORKER_TABLE_STATUS, TradeStatusEnum.FLAT)
+  assert worker_table_status(TradeStatusEnum.FLAT) == "FLAT"
 
 
 def test_worker_table_action_labels_every_worker_status():
