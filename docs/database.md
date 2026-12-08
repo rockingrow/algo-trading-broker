@@ -334,12 +334,14 @@ public copy is the bare price/level/timeline body only).
 
 ## `broadcast_message_workers` table
 
-Rows appended by the TRADE consumer for the *public* broadcast's execution
+Rows appended by the TRADE consumer for the *private* broadcast's Workers
 table (one line per worker per cycle, updated in place as the worker
 progresses through the trade). Account ids are stored verbatim; the
 formatter masks them to their last four characters when rendering
-(`MT5 ****5678`) so the public channel never publishes anyone's full
-account number.
+(`MT5 ****5678`) so a channel never publishes anyone's full account number.
+Both status columns are stored as the worker reported them and relabelled at
+render time — see [the Workers table](telegram.md#the-workers-table) for the
+two columns it shows.
 
 | Column | Type | Description |
 | ------- | ------------ | --------------------------------------- |
@@ -349,8 +351,8 @@ account number.
 | `account_id` | String(50) | Worker's raw account id (masked at render time) |
 | `market` | Enum (Nullable) | `FOREX` / `CRYPTO`, copied from the TRADE event or the persisted account |
 | `gateway` | String(50) (Nullable) | Exchange the account trades through |
-| `latest_status` | Enum | Last trade status seen from this worker for this cycle: `OPENED`, `PARTIALLY_CLOSED`, `CLOSED`, `FLAT`, `REJECTED` |
-| `latest_action` | String(20) (Nullable) | Last raw action label the worker reported (e.g. `TP1`, `SL`, `R_SL`) |
+| `latest_status` | Enum | Last trade status seen from this worker for this cycle: `OPENED`, `PARTIALLY_CLOSED`, `CLOSED`, `FLAT`, `REJECTED`. Rendered as the table's `Status` column, collapsed to `OPENED` / `CLOSED` / `REJECTED` |
+| `latest_action` | String(20) (Nullable) | The worker's own position status as it reported it (`OPENED`, `TP1`, `SL`, `TERMINAL_CLOSED`, …). Rendered as the table's `Last` column, relabelled to the action an operator reads (`TERMINATED`, `MANUAL`, `FLAT`) |
 | `reject_reason` | String(255) (Nullable) | Reason if the last event was a rejection |
 | `createdAt` / `updatedAt` | DateTime | Record insertion / last-update times |
 

@@ -317,14 +317,28 @@ def test_raw_section_uses_only_the_latest_event():
 # ── Execution table (public audience) ──────────────────────────────
 
 
-def _worker(account_id="12345678", gateway="MT5", status=TradeStatusEnum.OPENED):
+def _worker(
+  account_id="12345678",
+  gateway="MT5",
+  status=TradeStatusEnum.OPENED,
+  action="OPENED",
+):
   return SimpleNamespace(
     account_id=account_id,
     gateway=gateway,
     market=MarketTypeEnum.FOREX,
     latest_status=status,
+    latest_action=action,
     worker_id=f"FOREX-{gateway}-{account_id}",
   )
+
+
+def _worker_rows(message: str) -> list[str]:
+  """The Workers table's rows, header excluded."""
+  lines = message.splitlines()
+  # The box this table opens carries the <pre> that closes the previous one.
+  start = next(index for index, line in enumerate(lines) if "Workers (" in line)
+  return lines[start + 2 :]
 
 
 def test_no_execution_table_without_workers():
@@ -339,10 +353,13 @@ def test_no_execution_table_without_include_meta():
   assert "Workers" not in msg
 
 
-def test_execution_table_lists_worker_and_status():
+def test_execution_table_lists_worker_status_and_last_action():
   msg = format_broadcast_message(
     _record(),
-    workers=[_worker(), _worker("87654321", status=TradeStatusEnum.CLOSED)],
+    workers=[
+      _worker(),
+      _worker("87654321", status=TradeStatusEnum.CLOSED, action="SL"),
+    ],
     include_meta=True,
   )
   assert "Workers (2)" in msg
@@ -354,7 +371,85 @@ def test_execution_table_lists_worker_and_status():
   # section closes that box before opening its own, because Telegram
   # disallows a <pre> nested inside another.
   assert "<pre>" not in msg.replace("</pre>\n<pre>", "")
-  assert "Name".ljust(len("MT5 ****5678")) + "  Status" in msg
+  name_column = "Name".ljust(len("MT5 ****5678"))
+  assert f"{name_column}  Status  Last" in msg
+  assert _worker_rows(msg) == [
+    f"{'MT5 ****5678'.ljust(len(name_column))}  OPENED",
+    f"{'MT5 ****4321'.ljust(len(name_column))}  CLOSED  SL",
+  ]
+
+
+def test_execution_table_status_is_only_open_closed_or_rejected():
+  """Five ways of ending a trade, one question the column answers: is this
+  account still in it? A partial take-profit leaves it in."""
+  msg = format_broadcast_message(
+    _record(),
+    workers=[
+      _worker("11111111", status=TradeStatusEnum.PARTIALLY_CLOSED, action="TP1"),
+      _worker("22222222", status=TradeStatusEnum.FLAT, action="FLATTED"),
+      _worker("33333333", status=TradeStatusEnum.REJECTED, action="REJECTED"),
+    ],
+    include_meta=True,
+  )
+  statuses = [row.split()[2] for row in _worker_rows(msg)]
+  assert statuses == ["OPENED", "CLOSED", "REJECTED"]
+  assert "PARTIALLY_CLOSED" not in msg
+
+
+def test_execution_table_renames_the_worker_s_own_close_statuses():
+  """``FORCED_CLOSED`` / ``TERMINAL_CLOSED`` name the worker's internals; the
+  table says what happened to the position instead."""
+  msg = format_broadcast_message(
+    _record(),
+    workers=[
+      _worker("11111111", status=TradeStatusEnum.CLOSED, action="FORCED_CLOSED"),
+      _worker("22222222", status=TradeStatusEnum.CLOSED, action="TERMINAL_CLOSED"),
+      _worker("33333333", status=TradeStatusEnum.FLAT, action="FLATTED"),
+    ],
+    include_meta=True,
+  )
+  assert [row.split()[-1] for row in _worker_rows(msg)] == [
+    "MANUAL",
+    "TERMINATED",
+    "FLAT",
+  ]
+  assert "FORCED_CLOSED" not in msg
+  assert "TERMINAL_CLOSED" not in msg
+
+
+def test_execution_table_leaves_last_blank_before_any_action():
+  """An entry is the position itself and a refusal is the Status column's
+  word, so neither repeats itself under ``Last`` — and a blank cell leaves no
+  trailing space inside the <pre> box."""
+  msg = format_broadcast_message(
+    _record(),
+    workers=[
+      _worker("11111111"),
+      _worker("22222222", status=TradeStatusEnum.REJECTED, action="REJECTED"),
+      _worker("33333333", status=TradeStatusEnum.CLOSED, action=None),
+    ],
+    include_meta=True,
+  )
+  rows = _worker_rows(msg)
+  assert [row.split()[-1] for row in rows] == ["OPENED", "REJECTED", "CLOSED"]
+  assert not any(row.endswith(" ") for row in rows)
+
+
+def test_execution_table_columns_line_up_on_the_widest_cell():
+  msg = format_broadcast_message(
+    _record(),
+    workers=[
+      _worker("42", status=TradeStatusEnum.REJECTED, action="REJECTED"),
+      _worker("1234567890123", status=TradeStatusEnum.CLOSED, action="R_SL"),
+    ],
+    include_meta=True,
+  )
+  rows = _worker_rows(msg)
+  name_width = len("MT5 1234****0123")
+  assert rows == [
+    f"{'MT5 42'.ljust(name_width)}  REJECTED",
+    f"{'MT5 1234****0123'}  {'CLOSED'.ljust(len('REJECTED'))}  R_SL",
+  ]
 
 
 def test_worker_label_masks_the_account_id():

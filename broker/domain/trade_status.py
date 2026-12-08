@@ -80,3 +80,76 @@ class TradeStatusPolicy:
     return self._STATUS_ORDER.get(new_status, 0) < self._STATUS_ORDER.get(
       current_status, 0
     )
+
+
+# ── Workers table labels ───────────────────────────────────────────────
+#
+# How a worker row reads in the broadcast's Workers table
+# (``broker/helpers/message_formatter.py``). Module-level rather than methods
+# on the policy above: the formatter is a pure render module that holds no
+# policy instance, and these are display labels, not lifecycle rules. They
+# deliberately do not touch ``to_last_action``, which feeds the persisted
+# ``trades.last_action`` column and the trade card built from it.
+
+#: What the ``Status`` column shows, per broker trade status. A reader of the
+#: table asks one question — is this account still in the trade? — so every
+#: way of ending it collapses onto ``CLOSED``, a partial take-profit included
+#: in ``OPENED`` because the rest of the position is still live. ``REJECTED``
+#: stands apart: that worker never held the position, and calling it closed
+#: would claim a trade it never took.
+_WORKER_TABLE_STATUS: dict[TradeStatusEnum, str] = {
+  TradeStatusEnum.OPENED: "OPENED",
+  TradeStatusEnum.PARTIALLY_CLOSED: "OPENED",
+  TradeStatusEnum.CLOSED: "CLOSED",
+  TradeStatusEnum.FLAT: "CLOSED",
+  TradeStatusEnum.REJECTED: "REJECTED",
+}
+
+#: What the ``Last`` column shows, per worker position status: the action an
+#: operator recognises. TP1/TP2/SL/R_SL already are their own word; the three
+#: closes the worker names after its own internals are renamed to what
+#: happened to the position — an operator reads ``MANUAL`` and ``TERMINATED``,
+#: not ``FORCED_CLOSED`` and ``TERMINAL_CLOSED``.
+_WORKER_TABLE_ACTIONS: dict[str, str] = {
+  "TP1": "TP1",
+  "TP2": "TP2",
+  "SL": "SL",
+  "R_SL": "R_SL",
+  "FLATTED": "FLAT",
+  "FORCED_CLOSED": "MANUAL",
+  "TERMINAL_CLOSED": "TERMINATED",
+}
+
+#: Statuses that name no action of their own, so the ``Last`` column stays
+#: blank for them: an entry is the position itself (the body's header already
+#: carries its LONG/SHORT), and a refusal is read off the ``Status`` column.
+_WORKER_TABLE_ACTIONLESS = frozenset({"OPENED", "REJECTED"})
+
+
+def worker_table_status(latest_status) -> str:
+  """``OPENED`` / ``CLOSED`` / ``REJECTED`` for one worker row.
+
+  Accepts the enum member a row hands back as well as the bare string a fake
+  or a partially loaded row can carry; anything unrecognised reads ``OPENED``,
+  the state that claims the least — a row wrongly shown as closed would tell
+  a reader the account is out when it may still be in.
+  """
+  raw = getattr(latest_status, "value", latest_status)
+  try:
+    status = TradeStatusEnum(raw)
+  except ValueError:
+    return "OPENED"
+  return _WORKER_TABLE_STATUS.get(status, "OPENED")
+
+
+def worker_table_action(latest_action) -> str:
+  """The ``Last`` column for one worker row, blank when there is none yet.
+
+  *latest_action* is the worker's own position status as it reported it, kept
+  raw on the row so it is relabelled here at render time — rows written before
+  these labels existed read the same way as the ones written after.
+  """
+  raw = str(getattr(latest_action, "value", latest_action) or "")
+  if not raw or raw in _WORKER_TABLE_ACTIONLESS:
+    return ""
+  return _WORKER_TABLE_ACTIONS.get(raw, raw)

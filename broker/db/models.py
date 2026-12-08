@@ -607,10 +607,10 @@ class BroadcastMessageWorker(Base):
 
   Fed from the NATS ``TRADE`` events a worker publishes: the event carries the
   ``signal_id`` the broker handed out, which resolves to the signal's
-  ``signal_uxid`` and therefore to its cycle. The public broadcast message
-  renders these rows as a worker/status table that keeps updating as the trade
-  runs, so a reader sees not just the signal but who actually executed it and
-  where each of them stands.
+  ``signal_uxid`` and therefore to its cycle. The private broadcast body
+  renders these rows as a worker / status / last-action table that keeps
+  updating as the trade runs, so a reader sees not just the signal but who
+  actually executed it, where each of them stands and how they got there.
 
   Rows are upserted, never appended: the table shows *current* state per
   worker, and the full history of a trade already lives in ``trades``.
@@ -642,8 +642,12 @@ class BroadcastMessageWorker(Base):
   gateway: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
   # Broker-side trade status (OPENED / PARTIALLY_CLOSED / CLOSED / REJECTED /
-  # FLAT) mapped from the worker's position status, plus the raw worker action
-  # for context. ``latest_status`` is what the public table shows.
+  # FLAT) mapped from the worker's position status, plus the worker's own
+  # position status as it reported it. Both are rendered, relabelled at read
+  # time (``worker_table_status`` / ``worker_table_action``): the table's
+  # ``Status`` column collapses this one to OPENED/CLOSED/REJECTED and its
+  # ``Last`` column names the action from ``latest_action``. Kept raw on the
+  # row so a relabelling is a render change, never a migration.
   latest_status: Mapped[TradeStatusEnum] = mapped_column(
     Enum(TradeStatusEnum), nullable=False
   )

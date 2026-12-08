@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The broadcast's Workers table now says *how* each account left the trade.**
+  Its one `Status` column carried the worker's broker-side status
+  (`OPENED` / `PARTIALLY_CLOSED` / `CLOSED` / `FLAT` / `REJECTED`), so five
+  different ways of ending a position all read as the same word and a reader
+  could see that an account was out but never how it got out. The table is now
+  three columns: `Status` answers only whether the account is still in the
+  trade — `OPENED` (the worker's `OPENED` and `TP1`, since a partial
+  take-profit leaves the rest live), `CLOSED`, or `REJECTED` for a worker that
+  refused the entry and therefore never held the position — and a new `Last`
+  column names the action behind it: `TP1`, `TP2`, `SL`, `R_SL`, `FLAT`
+  (`FLATTED`), `MANUAL` (`FORCED_CLOSED` — the worker force-closed it for an
+  opposing entry, an unplaceable SL or a liquidation) and `TERMINATED`
+  (`TERMINAL_CLOSED` — the broker or exchange closed it first, including a
+  close by hand in the terminal). `Last` is blank for a worker that has only
+  opened and for a rejection, which the `Status` column already names. Both
+  columns are relabelled in `broker/domain/trade_status.py` at render time
+  while `broadcast_message_workers` keeps the worker's own status raw, so rows
+  written before this read the same way as the ones written after and no
+  migration is involved. `trades.last_action` and the owner's trade card are
+  untouched.
+
 - **Every list in the Telegram bot is paginated to fit an iPhone 14 Pro.** The
   pickers of `/admin_flat` (strategy, market, gateway, account), `/admin_trades`,
   `/admin_rotate`, `/admin_linkaccount` and `/admin_invite_url` grew one button
