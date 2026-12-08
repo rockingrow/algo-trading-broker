@@ -61,6 +61,12 @@ FastAPI, NATS, PostgreSQL. The `bot/` directory is a separate uv project.
    with commits of your own, move them to a prefixed branch
    (`git branch <prefix>/<name>`), restore the protected branch to its remote
    state and push the prefixed branch instead. Extends rule 7.
+10. **Always propose a code review before a pull request.** In every session,
+    once a task has changed the repository, end the hand-back by proposing a
+    code review of the diff — before a PR is created or offered. Every kind of
+    change counts, documentation included; propose a new review whenever the diff
+    has changed since the last one. It is a proposal: the user decides whether
+    the review runs and whether the PR is opened.
 
 ## Working approach
 

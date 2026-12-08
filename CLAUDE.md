@@ -14,11 +14,12 @@ other.
 
 ## Before handing work back
 
-- `/code-review` on the diff before the branch is proposed for a PR into `dev`.
+- Propose `/code-review` as the review AGENTS.md rule 10 asks for; run it only
+  when the user says so.
 - `/security-review` when the change touches the webhook, the API-key guard,
   `.env` handling, Telegram tokens, or anything published to NATS.
-- Push to the working branch and report the commands you ran, including the
-  test baseline comparison AGENTS.md asks for.
+- Report the commands you ran, including the test baseline comparison AGENTS.md
+  asks for. Push to the working branch only after a commit the user asked for.
 
 ## Where to slow down
 
