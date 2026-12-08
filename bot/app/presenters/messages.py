@@ -10,7 +10,8 @@ from __future__ import annotations
 import html
 from typing import Any, Optional
 
-from app import emojis
+from app import emojis, paged_lists
+from app.utils.pagination import Page
 from app.utils.table import ACTIVE_MARK, render_table
 from app.utils.timezone import SHORT_TIME_FMT, format_local_time, format_utc_label
 
@@ -56,17 +57,6 @@ def _fmt_pnl(balance: Any, balance_init: Any) -> str:
     return "—"
   sign = "+" if pnl >= 0 else ""
   return f"{sign}{pnl:,.2f}"
-
-
-def _page_range(page: dict[str, Any], shown: int) -> str:
-  """``"1–8 / 23"`` — which slice of a paged list this message is showing.
-
-  Every table header carries one, so a user looking at page 3 can tell that
-  the rows above aren't the whole story.
-  """
-  offset = int(page.get("offset", 0))
-  total = int(page.get("total", shown))
-  return f"{offset + 1}–{offset + shown} / {total}"
 
 
 def _trade_row(trade: dict[str, Any], tz_offset_hours: float) -> tuple[str, ...]:
@@ -258,20 +248,18 @@ class UserMessages:
 
   @staticmethod
   def format_accounts_list(
-    accounts: list[dict[str, Any]],
-    page: dict[str, Any],
+    page: Page[dict[str, Any]],
     with_switch_hint: bool = True,
   ) -> str:
     """One table row per linked account, starring the currently active one.
 
-    *accounts* is one page's worth of rows and *page* the metadata describing
-    it (see ``utils.pagination``) — the header states the range so a starred
-    account on another page isn't mistaken for missing.
+    The header states the page's range so a starred account on another page
+    isn't mistaken for missing.
 
     ``with_switch_hint`` appends the "tap to switch" line, relevant only when
     the message is paired with the /switch inline picker keyboard.
     """
-    if not accounts:
+    if not page.items:
       return f"{emojis.EMPTY_MAILBOX} No linked accounts."
     table = render_table(
       headers=(ACTIVE_MARK, "MARKET", "GATEWAY", "ACCOUNT"),
@@ -282,14 +270,14 @@ class UserMessages:
           a.get("gateway") or "?",
           a.get("account_id"),
         )
-        for a in accounts
+        for a in page.items
       ],
       # ACCOUNT is capped because ids can be long (an email, say) — the rest
       # are short enums that size themselves.
       max_widths=(1, None, None, 24),
     )
     lines = [
-      f"<b>{emojis.FOLDER} Your accounts</b> ({_page_range(page, len(accounts))})",
+      f"<b>{emojis.FOLDER} Your accounts</b> ({page.range_label})",
       "",
       table,
     ]
@@ -299,15 +287,15 @@ class UserMessages:
 
   @staticmethod
   def format_trades(payload: dict[str, Any], tz_offset_hours: float) -> str:
-    data = payload.get("data") or []
-    page = payload.get("page") or {}
+    page = paged_lists.TRADES.page_from_payload(payload)
+    data = page.items
 
     if not data:
       return f"{emojis.EMPTY_MAILBOX} No trades yet."
 
     # The zone is stated once here rather than repeated on every row.
     header = (
-      f"<b>{emojis.CHART} Trades</b> ({_page_range(page, len(data))}) · "
+      f"<b>{emojis.CHART} Trades</b> ({page.range_label}) · "
       f"times in {format_utc_label(tz_offset_hours)}"
     )
     return header + "\n\n" + _trades_table(data, tz_offset_hours)
@@ -317,6 +305,7 @@ class UserMessages:
     account: dict[str, Any],
     positions: Optional[dict[str, Any]],
     tz_offset_hours: float,
+    page: Optional[Page[dict[str, Any]]] = None,
   ) -> str:
     """``/status``: the account block plus an open-positions count line, and —
     when at least one position is open — the same table ``/trades`` renders,
@@ -324,6 +313,9 @@ class UserMessages:
 
     ``positions`` is None when the broker call failed; the count line then
     says so instead of showing a wrong number.
+
+    The table shows one *page* of the positions (the first when not given); the
+    count line stays the total.
     """
     if positions is None:
       count_line = f"• Open positions: {emojis.WARNING} failed to load"
@@ -334,10 +326,11 @@ class UserMessages:
 
     blocks = [UserMessages.format_account(account) + "\n" + count_line]
     if data:
+      page = page or paged_lists.STATUS_POSITIONS.page(data)
       blocks.append(
-        f"<b>{emojis.CHART} Open positions</b> · times in "
+        f"<b>{emojis.CHART} Open positions</b> ({page.range_label}) · times in "
         f"{format_utc_label(tz_offset_hours)}\n\n"
-        + _trades_table(data, tz_offset_hours)
+        + _trades_table(page.items, tz_offset_hours)
       )
     return "\n\n".join(blocks)
 
@@ -357,11 +350,9 @@ class AdminMessages:
   }
 
   @staticmethod
-  def format_accounts_admin(
-    accounts: list[dict[str, Any]], page: dict[str, Any]
-  ) -> str:
-    """One page of the full account table (see ``utils.pagination``)."""
-    if not accounts:
+  def format_accounts_admin(page: Page[dict[str, Any]]) -> str:
+    """One page of the full account table."""
+    if not page.items:
       return f"{emojis.EMPTY_MAILBOX} No accounts yet."
     table = render_table(
       headers=("MARKET", "GATEWAY", "ACCOUNT", "NAME", "BALANCE", "USERS"),
@@ -376,13 +367,13 @@ class AdminMessages:
           # rather than a yes/no mark.
           len(a.get("linked_user_ids") or []),
         )
-        for a in accounts
+        for a in page.items
       ],
       aligns=("l", "l", "l", "l", "r", "r"),
       max_widths=(None, None, 24, 20, None, None),
     )
     lines = [
-      f"<b>{emojis.FOLDER} Accounts</b> ({_page_range(page, len(accounts))})",
+      f"<b>{emojis.FOLDER} Accounts</b> ({page.range_label})",
       "",
       table,
     ]
@@ -399,8 +390,8 @@ class AdminMessages:
     )
 
   @staticmethod
-  def format_settings(states: list[dict[str, Any]]) -> str:
-    if not states:
+  def format_settings(page: Page[dict[str, Any]]) -> str:
+    if not page.items:
       return f"{emojis.EMPTY_MAILBOX} No settings found."
     table = render_table(
       headers=("STATE", "SETTING"),
@@ -411,12 +402,26 @@ class AdminMessages:
             str(s.get("setting")), (str(s.get("setting")), "")
           )[0],
         )
-        for s in states
+        for s in page.items
       ],
     )
     return (
-      f"<b>{emojis.GEAR} Broker settings</b>\n\n{table}\n\n"
+      f"<b>{emojis.GEAR} Broker settings</b> ({page.range_label})\n\n{table}\n\n"
       "<i>Tap a button below to toggle.</i>"
+    )
+
+  @staticmethod
+  def format_new_account_prompt(
+    market: str, gateway: str, page: Page[dict[str, Any]]
+  ) -> str:
+    """Ask for the new account_id, listing one page of the ids already taken."""
+    text = f"Market: <b>{_esc(market)}</b> · Gateway: <b>{_esc(gateway)}</b>\n\n"
+    if page.items:
+      ids = "\n".join(f"• <code>{_esc(a.get('account_id'))}</code>" for a in page.items)
+      text += f"Existing account_id(s) for this pair ({page.range_label}):\n{ids}\n\n"
+    return text + (
+      "Send the account_id to register (no market/gateway prefix — just the "
+      "raw id, no ':' or spaces):"
     )
 
   @staticmethod

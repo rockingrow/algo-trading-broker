@@ -11,7 +11,7 @@ from typing import Any, Optional
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from app import emojis
+from app import emojis, paged_lists
 from app.constants import (
   CB_TRADE_DETAIL,
   CB_TRADE_EXIT,
@@ -22,7 +22,7 @@ from app.constants import (
   MARKETS,
 )
 from app.presenters.messages import AdminMessages
-from app.utils.pagination import build_pagination_keyboard, build_pagination_row
+from app.utils.pagination import Page
 
 
 def confirm_keyboard(action: str) -> InlineKeyboardMarkup:
@@ -41,41 +41,22 @@ def confirm_keyboard(action: str) -> InlineKeyboardMarkup:
   )
 
 
-def linked_accounts_picker(
-  accounts: list[dict[str, Any]], page: dict
-) -> InlineKeyboardMarkup:
+def linked_accounts_picker(page: Page) -> Optional[InlineKeyboardMarkup]:
   """One button per account linked to the caller → callback ``swacc:{id}``
   (the account's row id — a UUID, well under the 64-byte callback-data limit,
   so unlike ``aflat_candidates_picker`` no FSM-index indirection is needed).
   The active account is marked with a star.
 
-  *accounts* is one page of the list; a Prev/Next row (``swpg:{offset}``) sits
-  below the buttons so the picker pages in step with the table above it."""
-  rows = [
-    [
-      InlineKeyboardButton(
-        text=f"{emojis.STAR + ' ' if a.get('is_active') else ''}"
-        f"{a.get('market')}-{a.get('gateway') or '?'}-{a.get('account_id')}",
-        callback_data=f"swacc:{a.get('id')}",
-      )
-    ]
-    for a in accounts
-  ]
-  nav = build_pagination_row(page, lambda offset: f"swpg:{offset}")
-  if nav:
-    rows.append(nav)
-  return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def trades_pagination(page: dict) -> Optional[InlineKeyboardMarkup]:
-  """Prev/Next buttons derived from the trades page metadata, or None when a
-  single page covers everything."""
-  return build_pagination_keyboard(page, lambda offset: f"trades:{offset}")
-
-
-def accounts_pagination(page: dict) -> Optional[InlineKeyboardMarkup]:
-  """Prev/Next for /myaccounts → callback ``myacc:{offset}``."""
-  return build_pagination_keyboard(page, lambda offset: f"myacc:{offset}")
+  *page* is the same page the table above is rendered from, so the two move
+  together."""
+  return paged_lists.SWITCH_ACCOUNTS.keyboard(
+    page,
+    button=lambda a, _: InlineKeyboardButton(
+      text=f"{emojis.STAR + ' ' if a.get('is_active') else ''}"
+      f"{a.get('market')}-{a.get('gateway') or '?'}-{a.get('account_id')}",
+      callback_data=f"swacc:{a.get('id')}",
+    ),
+  )
 
 
 # ── Live trade card ─────────────────────────────────────────────────
@@ -84,7 +65,9 @@ def accounts_pagination(page: dict) -> Optional[InlineKeyboardMarkup]:
 # with aiogram types when the bot re-renders the card after a button tap.
 
 
-def trade_card(trade_id: str, *, detailed: bool, closed: bool) -> Optional[InlineKeyboardMarkup]:
+def trade_card(
+  trade_id: str, *, detailed: bool, closed: bool
+) -> Optional[InlineKeyboardMarkup]:
   """Detail/Summary + Exit for a live card, or None once the trade is over.
 
   Returning None is what strips the buttons: aiogram sends no ``reply_markup``,
@@ -105,7 +88,8 @@ def trade_card(trade_id: str, *, detailed: bool, closed: bool) -> Optional[Inlin
       [
         toggle,
         InlineKeyboardButton(
-          text=f"{emojis.CYCLE_CLOSED} Close", callback_data=f"{CB_TRADE_EXIT}:{trade_id}"
+          text=f"{emojis.CYCLE_CLOSED} Close",
+          callback_data=f"{CB_TRADE_EXIT}:{trade_id}",
         ),
       ]
     ]
@@ -134,58 +118,54 @@ def trade_exit_confirm(trade_id: str) -> InlineKeyboardMarkup:
 
 
 def accounts_picker(
-  accounts: list[dict[str, Any]], action_prefix: str
-) -> InlineKeyboardMarkup:
+  accounts: list[dict[str, Any]], action_prefix: str, offset: int = 0
+) -> Optional[InlineKeyboardMarkup]:
   """One button per account → callback ``{action_prefix}:{account_id}``."""
-  rows = [
-    [
-      InlineKeyboardButton(
-        text=f"{a.get('account_name') or a.get('account_id')} · {a.get('account_id')}",
-        callback_data=f"{action_prefix}:{a.get('account_id')}",
-      )
-    ]
-    for a in accounts
-  ]
-  return InlineKeyboardMarkup(inline_keyboard=rows)
+  paged = paged_lists.ACCOUNT_PICKERS[action_prefix]
+  return paged.keyboard(
+    paged.page(accounts, offset),
+    button=lambda a, _: InlineKeyboardButton(
+      text=f"{a.get('account_name') or a.get('account_id')} · {a.get('account_id')}",
+      callback_data=f"{action_prefix}:{a.get('account_id')}",
+    ),
+  )
 
 
 def accounts_uuid_picker(
-  accounts: list[dict[str, Any]], action_prefix: str
-) -> InlineKeyboardMarkup:
+  accounts: list[dict[str, Any]], action_prefix: str, offset: int = 0
+) -> Optional[InlineKeyboardMarkup]:
   """One button per account → callback ``{action_prefix}:{account_uuid}``.
 
   Uses the account's row UUID (``id``) rather than the bare ``account_id`` so
   the target is unambiguous when an id is reused across gateways — used by the
   admin link-account flow. The UUID (36 chars) plus a short prefix stays well
   under Telegram's 64-byte callback-data limit."""
-  rows = [
-    [
-      InlineKeyboardButton(
-        text=f"{a.get('market')}/{a.get('gateway') or '?'} · "
-        f"{a.get('account_name') or a.get('account_id')} · {a.get('account_id')}",
-        callback_data=f"{action_prefix}:{a.get('id')}",
-      )
-    ]
-    for a in accounts
-  ]
-  return InlineKeyboardMarkup(inline_keyboard=rows)
+  paged = paged_lists.ACCOUNT_PICKERS[action_prefix]
+  return paged.keyboard(
+    paged.page(accounts, offset),
+    button=lambda a, _: InlineKeyboardButton(
+      text=f"{a.get('market')}/{a.get('gateway') or '?'} · "
+      f"{a.get('account_name') or a.get('account_id')} · {a.get('account_id')}",
+      callback_data=f"{action_prefix}:{a.get('id')}",
+    ),
+  )
 
 
-def aflat_candidates_picker(accounts: list[dict[str, Any]]) -> InlineKeyboardMarkup:
+def aflat_candidates_picker(
+  accounts: list[dict[str, Any]], offset: int = 0
+) -> Optional[InlineKeyboardMarkup]:
   """One button per account sharing a colliding account_id → callback
   ``aflatc:{index}`` (the account itself is resolved from FSM data by index,
   not from callback_data — see admin.py's /aflat docstring)."""
-  rows = [
-    [
-      InlineKeyboardButton(
-        text=f"{a.get('market')}/{a.get('gateway')} · "
-        f"{a.get('account_name') or a.get('account_id')}",
-        callback_data=f"aflatc:{i}",
-      )
-    ]
-    for i, a in enumerate(accounts)
-  ]
-  return InlineKeyboardMarkup(inline_keyboard=rows)
+  paged = paged_lists.AFLAT_CANDIDATES
+  return paged.keyboard(
+    paged.page(accounts, offset),
+    button=lambda a, i: InlineKeyboardButton(
+      text=f"{a.get('market')}/{a.get('gateway')} · "
+      f"{a.get('account_name') or a.get('account_id')}",
+      callback_data=f"aflatc:{i}",
+    ),
+  )
 
 
 # "All" sentinel travelling in aflm:/aflg:/afls: callbacks. One byte, keeps
@@ -194,32 +174,43 @@ def aflat_candidates_picker(accounts: list[dict[str, Any]]) -> InlineKeyboardMar
 AFLAT_ALL = "a"
 
 
-def aflat_strategy_picker(strategies: list[str]) -> InlineKeyboardMarkup:
-  """One button per known strategy (plus an "All" row at the top) → callback
-  ``afls:{index}`` where ``index`` addresses the strategies list held in FSM
-  data. Strategy names are user-supplied and up to 50 chars — dropping them
-  into callback_data risks the 64-byte limit and echoes user text back
-  through Telegram, so the index indirection stays for them too."""
-  rows: list[list[InlineKeyboardButton]] = [
-    [InlineKeyboardButton(text="All strategies", callback_data=f"afls:{AFLAT_ALL}")]
-  ]
-  for i, name in enumerate(strategies):
-    rows.append([InlineKeyboardButton(text=name, callback_data=f"afls:{i}")])
-  return InlineKeyboardMarkup(inline_keyboard=rows)
+def aflat_strategy_picker(
+  strategies: list[str], offset: int = 0
+) -> Optional[InlineKeyboardMarkup]:
+  """One button per known strategy (plus an "All" row on every page) →
+  callback ``afls:{index}`` where ``index`` addresses the strategies list held
+  in FSM data, whichever page the button is on. Strategy names are
+  user-supplied and up to 50 chars — dropping them into callback_data risks the
+  64-byte limit and echoes user text back through Telegram, so the index
+  indirection stays for them too."""
+  paged = paged_lists.AFLAT_STRATEGIES
+  return paged.keyboard(
+    paged.page(strategies, offset),
+    pinned=[
+      InlineKeyboardButton(text="All strategies", callback_data=f"afls:{AFLAT_ALL}")
+    ],
+    button=lambda name, i: InlineKeyboardButton(text=name, callback_data=f"afls:{i}"),
+  )
 
 
-def aflat_market_picker() -> InlineKeyboardMarkup:
+def aflat_market_picker(offset: int = 0) -> Optional[InlineKeyboardMarkup]:
   """One button per market (plus an "All" row) → callback ``aflm:{market}``
   or ``aflm:a`` for All."""
-  rows: list[list[InlineKeyboardButton]] = [
-    [InlineKeyboardButton(text="All markets", callback_data=f"aflm:{AFLAT_ALL}")]
-  ]
-  for market in MARKETS:
-    rows.append([InlineKeyboardButton(text=market, callback_data=f"aflm:{market}")])
-  return InlineKeyboardMarkup(inline_keyboard=rows)
+  paged = paged_lists.AFLAT_MARKETS
+  return paged.keyboard(
+    paged.page(MARKETS, offset),
+    pinned=[
+      InlineKeyboardButton(text="All markets", callback_data=f"aflm:{AFLAT_ALL}")
+    ],
+    button=lambda market, _: InlineKeyboardButton(
+      text=market, callback_data=f"aflm:{market}"
+    ),
+  )
 
 
-def aflat_gateway_picker(market: Optional[str]) -> InlineKeyboardMarkup:
+def aflat_gateway_picker(
+  market: Optional[str], offset: int = 0
+) -> Optional[InlineKeyboardMarkup]:
   """One button per gateway valid for *market* (plus an "All" row) → callback
   ``aflg:{gateway}`` or ``aflg:a`` for All. When *market* is None (the user
   picked "All markets") the union of every configured gateway is offered so
@@ -233,65 +224,57 @@ def aflat_gateway_picker(market: Optional[str]) -> InlineKeyboardMarkup:
   else:
     gateways = list(GATEWAYS_BY_MARKET.get(market, []))
 
-  rows: list[list[InlineKeyboardButton]] = [
-    [InlineKeyboardButton(text="All gateways", callback_data=f"aflg:{AFLAT_ALL}")]
-  ]
-  for gw in gateways:
-    rows.append([InlineKeyboardButton(text=gw, callback_data=f"aflg:{gw}")])
-  return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def admin_accounts_pagination(page: dict) -> Optional[InlineKeyboardMarkup]:
-  """Prev/Next for /admin_accounts → callback ``aacc:{offset}``."""
-  return build_pagination_keyboard(page, lambda offset: f"aacc:{offset}")
-
-
-def admin_trades_pagination(
-  account_id: str, page: dict
-) -> Optional[InlineKeyboardMarkup]:
-  """Prev/Next for admin trade browsing → callback ``atr:{account_id}:{offset}``."""
-  return build_pagination_keyboard(page, lambda offset: f"atr:{account_id}:{offset}")
-
-
-def settings_keyboard(states: list[dict[str, Any]]) -> InlineKeyboardMarkup:
-  """A toggle button per setting → callback ``aset:{slug}``."""
-  rows = []
-  for s in states:
-    key = str(s.get("setting"))
-    label, slug = AdminMessages.SETTING_META.get(key, (key, key))
-    on = str(s.get("state")) == "ENABLED"
-    dot = emojis.GREEN_CIRCLE if on else emojis.WHITE_CIRCLE
-    rows.append(
-      [
-        InlineKeyboardButton(
-          text=f"{dot} {label}",
-          callback_data=f"aset:{slug}",
-        )
-      ]
-    )
-  return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def market_picker() -> InlineKeyboardMarkup:
-  """One button per market → callback ``nacc:m:{market}``."""
-  return InlineKeyboardMarkup(
-    inline_keyboard=[
-      [
-        InlineKeyboardButton(text=market, callback_data=f"nacc:m:{market}")
-        for market in MARKETS
-      ]
-    ]
+  paged = paged_lists.AFLAT_GATEWAYS
+  return paged.keyboard(
+    paged.page(gateways, offset),
+    pinned=[
+      InlineKeyboardButton(text="All gateways", callback_data=f"aflg:{AFLAT_ALL}")
+    ],
+    button=lambda gw, _: InlineKeyboardButton(text=gw, callback_data=f"aflg:{gw}"),
   )
 
 
-def gateway_picker(market: str) -> InlineKeyboardMarkup:
+def setting_slug(state: dict[str, Any]) -> str:
+  """The toggle endpoint slug of one setting row from the broker."""
+  key = str(state.get("setting"))
+  return AdminMessages.SETTING_META.get(key, (key, key))[1]
+
+
+def settings_keyboard(page: Page) -> Optional[InlineKeyboardMarkup]:
+  """A toggle button per setting on this page → callback ``aset:{slug}``."""
+
+  def _toggle(state: dict[str, Any], _: int) -> InlineKeyboardButton:
+    key = str(state.get("setting"))
+    label = AdminMessages.SETTING_META.get(key, (key, key))[0]
+    on = str(state.get("state")) == "ENABLED"
+    dot = emojis.GREEN_CIRCLE if on else emojis.WHITE_CIRCLE
+    return InlineKeyboardButton(
+      text=f"{dot} {label}", callback_data=f"aset:{setting_slug(state)}"
+    )
+
+  return paged_lists.SETTINGS.keyboard(page, button=_toggle)
+
+
+def market_picker(offset: int = 0) -> Optional[InlineKeyboardMarkup]:
+  """One button per market → callback ``nacc:m:{market}``."""
+  paged = paged_lists.NEW_ACCOUNT_MARKETS
+  return paged.keyboard(
+    paged.page(MARKETS, offset),
+    button=lambda market, _: InlineKeyboardButton(
+      text=market, callback_data=f"nacc:m:{market}"
+    ),
+  )
+
+
+def gateway_picker(market: str, offset: int = 0) -> Optional[InlineKeyboardMarkup]:
   """One button per gateway valid for *market* → callback ``nacc:g:{market}:{gateway}``."""
-  gateways = GATEWAYS_BY_MARKET.get(market, [])
-  return InlineKeyboardMarkup(
-    inline_keyboard=[
-      [InlineKeyboardButton(text=gateway, callback_data=f"nacc:g:{market}:{gateway}")]
-      for gateway in gateways
-    ]
+  paged = paged_lists.NEW_ACCOUNT_GATEWAYS
+  return paged.keyboard(
+    paged.page(GATEWAYS_BY_MARKET.get(market, []), offset),
+    args=(market,),
+    button=lambda gateway, _: InlineKeyboardButton(
+      text=gateway, callback_data=f"nacc:g:{market}:{gateway}"
+    ),
   )
 
 

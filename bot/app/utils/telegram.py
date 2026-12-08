@@ -22,3 +22,15 @@ async def safe_edit_text(
   except TelegramBadRequest as exc:
     if "message is not modified" not in str(exc).lower():
       raise
+
+
+async def safe_edit_reply_markup(
+  message: Message, reply_markup: Optional[InlineKeyboardMarkup]
+) -> None:
+  """Swap only a message's buttons, with the same tolerance as
+  ``safe_edit_text``."""
+  try:
+    await message.edit_reply_markup(reply_markup=reply_markup)
+  except TelegramBadRequest as exc:
+    if "message is not modified" not in str(exc).lower():
+      raise

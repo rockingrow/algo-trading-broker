@@ -246,6 +246,37 @@ abbreviated (`OPEN`, `PARTIAL`, `REJECT`, `CLOSED`, `FLAT`) rather than the
 colour-coded circle. Inline keyboard buttons are not monospace and keep the
 emoji.
 
+### Pagination
+
+Every list the bot shows, table or column of buttons, goes through one pattern:
+`PagedList` in `app/utils/pagination.py`. Each list is declared once in
+`app/paged_lists.py`, and nothing else slices a list or builds Prev/Next
+buttons.
+
+The page size is computed, not chosen: a `ScreenLayout` says how many text lines
+and button rows the message and each item take, and the page holds as many items
+as fit on an **iPhone 14 Pro** screen beside the nav row. At the time of writing:
+
+| List | Items per page |
+| ---- | -------------- |
+| Account pickers, `/admin_flat` account picker | 10 |
+| `/admin_flat` strategy, market and gateway pickers (plus **All** on every page) | 9 |
+| `/switch`, `/admin_settings` (table row plus button) | 6 |
+| `/trades`, `/admin_accounts` | 11 |
+| `/admin_trades` | 10 |
+| `/status` open positions | 7 |
+| `/myaccounts` | 23 |
+| Existing ids in `/admin_newaccount` | 21 |
+
+The screen measurements are estimates of Telegram iOS at the default text size.
+If a page scrolls on the device, tune the constants at the top of
+`app/utils/pagination.py`; every list follows.
+
+**Adding a list:** declare a `PagedList` in `app/paged_lists.py`, render
+`paged.page(items, offset)` (or `page_from_payload` for a page the broker cut)
+with `paged.keyboard(...)`, and handle its nav callback — a button picker only
+needs an entry in `_PICKER_PAGES` in `app/handlers/admin.py`.
+
 **Timezone.** Every displayed timestamp is converted to the broker's
 `notification_timezone` setting — the same offset used for broker-sent
 notifications — and the zone is always named, once in the table header
@@ -262,6 +293,7 @@ app/
 ├── commands.py        # START-only/USER/ADMIN command lists + menu_for()
 ├── config.py          # BotSettings (pydantic-settings; admin_ids)
 ├── constants.py       # markets + gateways valid per market
+├── paged_lists.py     # every list the bot shows + its page layout
 ├── emojis.py          # named emoji constants (no raw glyphs in source)
 ├── logger.py          # console + daily rolling file
 ├── states.py          # FSM: LinkAccount, CreateAccount
@@ -290,10 +322,8 @@ app/
 | `BOT_LOG_LEVEL` | `DEBUG` | Log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`). |
 | `BOT_REQUEST_TIMEOUT` | `10.0` | HTTP timeout (seconds). |
 
-Page sizes are not env vars. Every command that renders a table paginates, and
-how many rows fit follows from how wide that table is — so they live as code
-constants (`TRADES_PER_PAGE`, `ACCOUNTS_PER_PAGE`, `ADMIN_ACCOUNTS_PER_PAGE`)
-in [`app/constants.py`](app/constants.py).
+Page sizes are not env vars: they follow from the layout of each list, not
+from the deployment — see [Pagination](#pagination).
 
 ## Run
 

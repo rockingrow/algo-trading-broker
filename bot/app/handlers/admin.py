@@ -7,6 +7,10 @@ only the IsAdmin filter. Everything maps to existing broker management endpoints
 Callback-data scheme (all well under Telegram's 64-byte limit; account_id is
 String(50) and never contains ':'):
 - aacc:{offset}                /admin_accounts pagination
+- asetpg:{offset}              /admin_settings pagination
+- naccids:{market}:{gateway}:{offset}  /admin_newaccount existing ids pagination
+- pg:{picker}[:{arg}]:{offset} Prev/Next under any button picker (see
+                                cb_picker_page and app/paged_lists.py)
 - atrp:{account_id}            picker → show trades
 - atr:{account_id}:{offset}    trades pagination
 - aflat:confirm|cancel         target resolved server-side, kept in FSM data
@@ -41,13 +45,8 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from aiogram.utils.deep_linking import create_start_link
 
-from app import emojis
-from app.constants import (
-  ADMIN_ACCOUNTS_PER_PAGE,
-  GATEWAYS_BY_MARKET,
-  MARKETS,
-  TRADES_PER_PAGE,
-)
+from app import emojis, paged_lists
+from app.constants import GATEWAYS_BY_MARKET, MARKETS
 from app.filters.is_admin import IsAdmin
 from app.presenters import messages
 from app.services.menu import CommandMenu
@@ -61,8 +60,8 @@ from app.states import (
   SetStrategyMagicMap,
 )
 from app.utils.invite import to_payload
-from app.utils.pagination import paginate
-from app.utils.telegram import safe_edit_text
+from app.utils.pagination import PagedList
+from app.utils.telegram import safe_edit_reply_markup, safe_edit_text
 from app.utils.timezone import offset_hours_from_payload
 from app.keyboards import inline
 from app.services.broker_client import BrokerClientAdmin
@@ -74,7 +73,7 @@ router.callback_query.filter(IsAdmin())
 
 # ── /accounts ───────────────────────────────────────────────────────
 # /v1/accounts returns every account in one response, so the page is sliced
-# here rather than requested — see utils.pagination.paginate.
+# here rather than requested.
 
 
 async def _accounts_view(
@@ -83,10 +82,10 @@ async def _accounts_view(
   accounts = await broker_admin.admin_list_accounts()
   if accounts is None:
     return None, None
-  rows, page = paginate(accounts, ADMIN_ACCOUNTS_PER_PAGE, offset)
+  page = paged_lists.ADMIN_ACCOUNTS.page(accounts, offset)
   return (
-    messages.AdminMessages.format_accounts_admin(rows, page),
-    inline.admin_accounts_pagination(page),
+    messages.AdminMessages.format_accounts_admin(page),
+    paged_lists.ADMIN_ACCOUNTS.keyboard(page),
   )
 
 
@@ -121,15 +120,16 @@ async def cb_accounts_page(
 async def _atrades_view(
   broker_admin: BrokerClientAdmin, account_id: str, offset: int
 ) -> tuple[Optional[str], Optional[InlineKeyboardMarkup]]:
+  paged = paged_lists.ADMIN_TRADES
   payload = await broker_admin.admin_list_trades(
-    account_id, limit=TRADES_PER_PAGE, offset=offset
+    account_id, limit=paged.page_size, offset=offset
   )
   if payload is None:
     return None, None
   tz_offset = offset_hours_from_payload(await broker_admin.get_notification_timezone())
   return (
     messages.AdminMessages.format_admin_trades(account_id, payload, tz_offset),
-    inline.admin_trades_pagination(account_id, payload.get("page", {})),
+    paged.keyboard(paged.page_from_payload(payload), args=(account_id,)),
   )
 
 
@@ -178,6 +178,121 @@ async def cb_atrades_page(call: CallbackQuery, broker_admin: BrokerClientAdmin) 
     await call.answer("Failed to load data", show_alert=True)
     return
   await safe_edit_text(call.message, text, kb)
+  await call.answer()
+
+
+# ── Picker pages ────────────────────────────────────────────────────
+# Turning the page of a button picker changes only its buttons, so one handler
+# serves them all. Each entry rebuilds its keyboard at the requested offset, or
+# returns None when what it listed is gone.
+
+PickerBuilder = Callable[
+  [FSMContext, BrokerClientAdmin, list[str], int],
+  Awaitable[Optional[InlineKeyboardMarkup]],
+]
+
+
+async def _aflat_strategies_page(
+  state: FSMContext, _: BrokerClientAdmin, args: list[str], offset: int
+) -> Optional[InlineKeyboardMarkup]:
+  # From FSM data, never re-fetched: the buttons address this list by index.
+  strategies = (await state.get_data()).get("aflat_strategies")
+  if strategies is None:
+    return None
+  return inline.aflat_strategy_picker(strategies, offset)
+
+
+async def _aflat_candidates_page(
+  state: FSMContext, _: BrokerClientAdmin, args: list[str], offset: int
+) -> Optional[InlineKeyboardMarkup]:
+  candidates = (await state.get_data()).get("aflat_candidates")
+  if not candidates:
+    return None
+  return inline.aflat_candidates_picker(candidates, offset)
+
+
+async def _aflat_markets_page(
+  state: FSMContext, _: BrokerClientAdmin, args: list[str], offset: int
+) -> Optional[InlineKeyboardMarkup]:
+  if (await state.get_data()).get("aflat_scope") is None:
+    return None
+  return inline.aflat_market_picker(offset)
+
+
+async def _aflat_gateways_page(
+  state: FSMContext, _: BrokerClientAdmin, args: list[str], offset: int
+) -> Optional[InlineKeyboardMarkup]:
+  scope = (await state.get_data()).get("aflat_scope")
+  if scope is None:
+    return None
+  return inline.aflat_gateway_picker(scope.get("market"), offset)
+
+
+async def _new_account_markets_page(
+  state: FSMContext, _: BrokerClientAdmin, args: list[str], offset: int
+) -> Optional[InlineKeyboardMarkup]:
+  return inline.market_picker(offset)
+
+
+async def _new_account_gateways_page(
+  state: FSMContext, _: BrokerClientAdmin, args: list[str], offset: int
+) -> Optional[InlineKeyboardMarkup]:
+  if len(args) != 1 or args[0] not in MARKETS:
+    return None
+  return inline.gateway_picker(args[0], offset)
+
+
+def _account_picker_page(action_prefix: str) -> PickerBuilder:
+  # The link and invite pickers address an account by row UUID, the others by
+  # account_id — see the two builders in keyboards/inline.py.
+  build = (
+    inline.accounts_uuid_picker
+    if action_prefix in ("alink", "ainv")
+    else inline.accounts_picker
+  )
+
+  async def _page(
+    state: FSMContext, broker_admin: BrokerClientAdmin, args: list[str], offset: int
+  ) -> Optional[InlineKeyboardMarkup]:
+    accounts = await broker_admin.admin_list_accounts()
+    if not accounts:
+      return None
+    return build(accounts, action_prefix, offset)
+
+  return _page
+
+
+_PICKER_PAGES: dict[PagedList, PickerBuilder] = {
+  paged_lists.AFLAT_STRATEGIES: _aflat_strategies_page,
+  paged_lists.AFLAT_CANDIDATES: _aflat_candidates_page,
+  paged_lists.AFLAT_MARKETS: _aflat_markets_page,
+  paged_lists.AFLAT_GATEWAYS: _aflat_gateways_page,
+  paged_lists.NEW_ACCOUNT_MARKETS: _new_account_markets_page,
+  paged_lists.NEW_ACCOUNT_GATEWAYS: _new_account_gateways_page,
+  **{
+    paged: _account_picker_page(prefix)
+    for prefix, paged in paged_lists.ACCOUNT_PICKERS.items()
+  },
+}
+
+
+@router.callback_query(F.data.startswith("pg:"))
+async def cb_picker_page(
+  call: CallbackQuery, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  for paged, build in _PICKER_PAGES.items():
+    parsed = paged.parse(call.data)
+    if parsed is None:
+      continue
+    args, offset = parsed
+    keyboard = await build(state, broker_admin, args, offset)
+    if keyboard is None:
+      await call.answer(
+        f"{emojis.WARNING} Expired — run the command again.", show_alert=True
+      )
+      return
+    await safe_edit_reply_markup(call.message, keyboard)
+    break
   await call.answer()
 
 
@@ -688,25 +803,53 @@ async def cb_newaccount_gateway(
     await call.answer()
     return
 
-  accounts = await broker_admin.admin_list_accounts() or []
-  existing = [
-    a for a in accounts if a.get("market") == market and a.get("gateway") == gateway
-  ]
-
   await state.update_data(market=market, gateway=gateway)
   await state.set_state(CreateAccount.waiting_for_account_id)
 
-  text = f"Market: <b>{market}</b> · Gateway: <b>{gateway}</b>\n\n"
-  if existing:
-    ids = ", ".join(
-      f"<code>{html.escape(str(a.get('account_id')))}</code>" for a in existing
-    )
-    text += f"Existing account_id(s) for this pair: {ids}\n\n"
-  text += (
-    "Send the account_id to register (no market/gateway prefix — just the "
-    "raw id, no ':' or spaces):"
+  text, kb = await _new_account_prompt(broker_admin, market, gateway, 0)
+  await safe_edit_text(call.message, text, kb)
+  await call.answer()
+
+
+async def _new_account_prompt(
+  broker_admin: BrokerClientAdmin, market: str, gateway: str, offset: int
+) -> tuple[str, Optional[InlineKeyboardMarkup]]:
+  """The account_id prompt with one page of the ids already registered."""
+  accounts = await broker_admin.admin_list_accounts() or []
+  paged = paged_lists.EXISTING_ACCOUNT_IDS
+  page = paged.page(
+    [a for a in accounts if a.get("market") == market and a.get("gateway") == gateway],
+    offset,
   )
-  await safe_edit_text(call.message, text, None)
+  return (
+    messages.AdminMessages.format_new_account_prompt(market, gateway, page),
+    paged.keyboard(page, args=(market, gateway)),
+  )
+
+
+@router.callback_query(F.data.startswith("naccids:"))
+async def cb_newaccount_ids_page(
+  call: CallbackQuery, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  parsed = paged_lists.EXISTING_ACCOUNT_IDS.parse(call.data)
+  if parsed is None or len(parsed[0]) != 2:
+    await call.answer()
+    return
+  (market, gateway), offset = parsed
+  data = await state.get_data()
+  # Only while the bot is still waiting for an id for this pair: otherwise the
+  # edit would bring back a prompt whose answer goes nowhere.
+  if (
+    await state.get_state() != CreateAccount.waiting_for_account_id.state
+    or data.get("market") != market
+    or data.get("gateway") != gateway
+  ):
+    await call.answer(
+      f"{emojis.WARNING} Expired — run /newaccount again.", show_alert=True
+    )
+    return
+  text, kb = await _new_account_prompt(broker_admin, market, gateway, offset)
+  await safe_edit_text(call.message, text, kb)
   await call.answer()
 
 
@@ -749,14 +892,21 @@ async def prompt_new_account_id_text(message: Message) -> None:
 
 
 async def _render_settings(
-  broker_admin: BrokerClientAdmin,
+  broker_admin: BrokerClientAdmin, offset: int = 0, slug: Optional[str] = None
 ) -> tuple[Optional[str], Optional[InlineKeyboardMarkup]]:
+  """One page of settings: the one at *offset*, or the one holding *slug* so a
+  toggle doesn't throw the admin back to page one."""
   states = await broker_admin.admin_get_settings()
   if states is None:
     return None, None
-  return messages.AdminMessages.format_settings(states), inline.settings_keyboard(
-    states
-  )
+  paged = paged_lists.SETTINGS
+  if slug is not None:
+    position = next(
+      (i for i, s in enumerate(states) if inline.setting_slug(s) == slug), 0
+    )
+    offset = position - position % paged.page_size
+  page = paged.page(states, offset)
+  return messages.AdminMessages.format_settings(page), inline.settings_keyboard(page)
 
 
 @router.message(Command("admin_settings", "settings"))
@@ -768,13 +918,29 @@ async def cmd_settings(message: Message, broker_admin: BrokerClientAdmin) -> Non
   await message.answer(text, reply_markup=kb)
 
 
+@router.callback_query(F.data.startswith("asetpg:"))
+async def cb_settings_page(
+  call: CallbackQuery, broker_admin: BrokerClientAdmin
+) -> None:
+  parsed = paged_lists.SETTINGS.parse(call.data)
+  if parsed is None:
+    await call.answer()
+    return
+  text, kb = await _render_settings(broker_admin, parsed[1])
+  if text is None:
+    await call.answer("Failed to load data", show_alert=True)
+    return
+  await safe_edit_text(call.message, text, kb)
+  await call.answer()
+
+
 @router.callback_query(F.data.startswith("aset:"))
 async def cb_settings_toggle(
   call: CallbackQuery, broker_admin: BrokerClientAdmin
 ) -> None:
   slug = call.data.split(":", 1)[1]
   await broker_admin.admin_toggle_setting(slug)
-  text, kb = await _render_settings(broker_admin)
+  text, kb = await _render_settings(broker_admin, slug=slug)
   if text is None:
     await call.answer("Error", show_alert=True)
     return

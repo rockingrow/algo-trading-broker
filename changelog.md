@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Every list in the Telegram bot is paginated to fit an iPhone 14 Pro.** The
+  pickers of `/admin_flat` (strategy, market, gateway, account), `/admin_trades`,
+  `/admin_rotate`, `/admin_linkaccount` and `/admin_invite_url` grew one button
+  per item without limit, as did the open positions in `/status` and the
+  existing ids in `/admin_newaccount`. All of them, and the lists that already
+  paged, now go through one `PagedList` pattern whose page size is computed from
+  what a row costs on screen; **All** stays on every `/admin_flat` page. Page
+  sizes change for `/trades` (10 → 11), `/myaccounts` (10 → 23), `/switch`
+  (10 → 6) and `/admin_accounts` (50 → 11).
+
 ### Fixed
 
 - **An operator FLAT now closes the broadcast message.** `POST /admin/flat`,
