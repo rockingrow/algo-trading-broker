@@ -33,6 +33,7 @@ from broker.providers import (
   get_admin_notifier,
   get_publisher,
   get_setting_repository,
+  get_signal_broadcaster,
   get_signal_service,
   get_trade_repository,
 )
@@ -89,6 +90,20 @@ class FakeNotifier:
 
   async def send_message(self, message_text):
     self.messages.append(message_text)
+
+
+class FakeBroadcaster:
+  """Records the operator FLATs an endpoint hands to the broadcast writer."""
+
+  def __init__(self):
+    self.admin_flats = []
+
+  async def broadcast(self, payload, **kwargs):
+    raise AssertionError("an endpoint never broadcasts a signal")
+
+  async def record_admin_flat(self, **kwargs):
+    self.admin_flats.append(kwargs)
+    return 1
 
 
 class FakePublisher:
@@ -250,11 +265,14 @@ def ctx():
   app.dependency_overrides[get_publisher] = lambda: publisher
   app.dependency_overrides[get_account_repository] = lambda: account_repo
   app.dependency_overrides[get_trade_repository] = lambda: trade_repo
+  broadcaster = FakeBroadcaster()
+  app.dependency_overrides[get_signal_broadcaster] = lambda: broadcaster
   app.dependency_overrides[ensure_api_key] = lambda: None
 
   client = TestClient(app)
   return {
     "client": client,
+    "broadcaster": broadcaster,
     "signal_service": signal_service,
     "setting_repo": setting_repo,
     "notifier": notifier,
@@ -1145,6 +1163,8 @@ def test_flat_all_scope(ctx):
   assert body["action"] == "FLAT"
   assert body["scope"] == "ALL"
   assert len(ctx["publisher"].admin_signals) == 1
+  flat = ctx["broadcaster"].admin_flats[-1]
+  assert (flat["strategy"], flat["symbol"], flat["account_id"]) == (None, None, None)
 
 
 def test_flat_scoped(ctx):
@@ -1159,6 +1179,8 @@ def test_flat_scoped(ctx):
   published = ctx["publisher"].admin_signals[0]
   assert published["strategy"] == "s"
   assert published["symbol"] == "XAUUSD"
+  flat = ctx["broadcaster"].admin_flats[-1]
+  assert (flat["strategy"], flat["symbol"]) == ("s", "XAUUSD")
 
 
 def test_flat_scoped_by_market_and_gateway(ctx):

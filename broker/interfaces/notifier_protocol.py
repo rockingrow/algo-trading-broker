@@ -3,6 +3,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:  # pragma: no cover — import only for type checkers
+  from datetime import datetime
+
+  from broker.schemas.account_schema import MarketTypeEnum
   from broker.schemas.webhook_schema import WebhookPayload
 
 
@@ -30,3 +33,15 @@ class SignalBroadcaster(Protocol):
     attempt_number: int | None = None,
     signal_id: str | None = None,
   ) -> None: ...
+
+  async def record_admin_flat(
+    self,
+    *,
+    timestamp: "datetime",
+    strategy: str | None = None,
+    symbol: str | None = None,
+    account_id: str | None = None,
+    market: "MarketTypeEnum | None" = None,
+    gateway: str | None = None,
+    single_cycle: bool = False,
+  ) -> int: ...

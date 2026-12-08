@@ -238,6 +238,18 @@ class BroadcastMessageRepository(Protocol):
     event: dict,
   ) -> BroadcastMessage | None: ...
 
+  async def close_open_cycles(
+    self,
+    *,
+    event: dict,
+    strategy: str | None = None,
+    symbol: str | None = None,
+    account_id: str | None = None,
+    market: MarketTypeEnum | None = None,
+    gateway: str | None = None,
+    single_cycle: bool = False,
+  ) -> list[BroadcastMessage]: ...
+
   async def record_worker_execution(
     self,
     *,

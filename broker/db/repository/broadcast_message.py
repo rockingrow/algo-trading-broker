@@ -29,6 +29,7 @@ from broker.schemas.core import (
   BroadcastAudienceEnum,
   BroadcastLogKindEnum,
   BroadcastLogStatusEnum,
+  BroadcastStatusEnum,
   SignalActionEnum,
 )
 from broker.schemas.trade_schema import TradeStatusEnum
@@ -86,7 +87,6 @@ class SqlAlchemyBroadcastMessageRepository:
       try:
         async with _session.get_session() as session:
           row = await self._locked_cycle(session, symbol, strategy, signal_uxid)
-          incoming_status = status_for_action(action)
 
           if row is None:
             row = BroadcastMessage(
@@ -97,7 +97,7 @@ class SqlAlchemyBroadcastMessageRepository:
               timeframe=timeframe,
               actions=action.value,
               latest_action=action,
-              status=incoming_status,
+              status=status_for_action(action),
               events=[event],
               last_seq=1,
             )
@@ -130,20 +130,7 @@ class SqlAlchemyBroadcastMessageRepository:
             )
             return row
 
-          # Reassign rather than append: SQLAlchemy does not track in-place
-          # mutation of a JSONB list, so an ``.append`` would never be flushed.
-          row.events = list(row.events or []) + [event]
-          row.actions = ",".join(
-            [part for part in (row.actions or "").split(",") if part] + [action.value]
-          )
-          row.latest_action = action
-          row.status = merge_status(row.status, incoming_status)
-          row.last_seq = (row.last_seq or 0) + 1
-          session.add(
-            _log_entry(
-              row, seq=row.last_seq, kind=BroadcastLogKindEnum.SIGNAL, payload=event
-            )
-          )
+          _append_event(session, row, action, event)
           await session.flush()
           await session.refresh(row)
           log.debug(
@@ -183,6 +170,105 @@ class SqlAlchemyBroadcastMessageRepository:
         )
         return None
     return None
+
+  async def close_open_cycles(
+    self,
+    *,
+    event: dict,
+    strategy: str | None = None,
+    symbol: str | None = None,
+    account_id: str | None = None,
+    market: MarketTypeEnum | None = None,
+    gateway: str | None = None,
+    single_cycle: bool = False,
+  ) -> list[BroadcastMessage]:
+    """Append a FLAT *event* to every cycle still open in the given scope.
+
+    This is how an operator's FLAT (admin API, Telegram ``/flat``, a trade
+    card's Exit) reaches the broadcast: the directive itself only goes to the
+    workers, so without it the header kept reading RUNNING until the strategy
+    happened to send its own exit — which it never does for a position the
+    operator closed. Writing a real event, through the same append the signal
+    path uses, keeps the body rebuildable from ``events`` and lets the
+    dispatcher announce the close like any other.
+
+    Only ``RUNNING`` / ``TP1`` cycles are touched, so a repeated FLAT adds no
+    second line. The worker rows are the only link between an account and a
+    cycle, so an account-scoped FLAT (*account_id*, with *market* / *gateway*
+    when known — an account id alone is not unique across gateways) uses them
+    to pick its cycles, under two guards that keep one account's close from
+    rewriting a header everyone reads:
+
+    * the account must have *taken* the cycle — a worker row that only
+      ``REJECTED`` the entry never held the position;
+    * no *other* account may still hold it open (``OPENED`` /
+      ``PARTIALLY_CLOSED``) — the trade is not over for them.
+
+    *single_cycle* is for a FLAT aimed at one position (a trade card's Exit):
+    the scope can match several concurrent cycles of one strategy + symbol and
+    a trade row does not say which one is its own, so when more than one
+    matches, none is closed rather than the wrong ones.
+
+    Returns the closed cycles; an empty list on failure (logged).
+    """
+    try:
+      async with _session.get_session() as session:
+        query = select(BroadcastMessage).where(
+          BroadcastMessage.status.in_(_OPEN_STATUSES)
+        )
+        if strategy:
+          query = query.where(BroadcastMessage.strategy == strategy)
+        if symbol:
+          query = query.where(BroadcastMessage.symbol == symbol)
+        if account_id:
+          own_worker = and_(
+            BroadcastMessageWorker.broadcast_message_id == BroadcastMessage.id,
+            _same_account(account_id, market, gateway),
+          )
+          query = query.where(
+            select(BroadcastMessageWorker.id)
+            .where(
+              own_worker,
+              BroadcastMessageWorker.latest_status != TradeStatusEnum.REJECTED,
+            )
+            .exists(),
+            ~select(BroadcastMessageWorker.id)
+            .where(
+              BroadcastMessageWorker.broadcast_message_id == BroadcastMessage.id,
+              ~_same_account(account_id, market, gateway),
+              BroadcastMessageWorker.latest_status.in_(_HOLDING_STATUSES),
+            )
+            .exists(),
+          )
+        # Same row lock the writers take, in a stable order so two FLATs
+        # overlapping in scope queue instead of deadlocking.
+        result = await session.execute(
+          query.order_by(BroadcastMessage.id).with_for_update()
+        )
+        rows = list(result.scalars().all())
+        if single_cycle and len(rows) > 1:
+          log.warning(
+            "admin FLAT matches %d broadcast cycles strategy=%s symbol=%s "
+            "account_id=%s — none closed, the position's own cycle is ambiguous",
+            len(rows),
+            strategy,
+            symbol,
+            account_id,
+          )
+          return []
+        for row in rows:
+          _append_event(session, row, SignalActionEnum.FLAT, dict(event))
+        await session.flush()
+        return rows
+    except Exception as exc:
+      log.exception(
+        "Failed to close broadcast cycles strategy=%s symbol=%s account_id=%s: %s",
+        strategy,
+        symbol,
+        account_id,
+        exc,
+      )
+      return []
 
   async def record_worker_execution(
     self,
@@ -667,6 +753,54 @@ def _is_duplicate_event(events: list | None, event: dict) -> bool:
   return (last.get("action"), last.get("timestamp")) == (
     event.get("action"),
     event.get("timestamp"),
+  )
+
+
+#: Cycles an operator FLAT can still close. CLOSED is terminal (see
+#: ``merge_status``), so closing it again would only add a duplicate line.
+_OPEN_STATUSES = (BroadcastStatusEnum.RUNNING, BroadcastStatusEnum.TP1)
+
+
+#: Worker statuses meaning that account still holds the position.
+_HOLDING_STATUSES = (TradeStatusEnum.OPENED, TradeStatusEnum.PARTIALLY_CLOSED)
+
+
+def _same_account(account_id: str, market: MarketTypeEnum | None, gateway: str | None):
+  """SQL predicate: a worker row belongs to this account.
+
+  Market and gateway narrow it when the caller knows them, because one account
+  id can exist on more than one gateway.
+  """
+  clauses = [BroadcastMessageWorker.account_id == account_id]
+  if market is not None:
+    clauses.append(BroadcastMessageWorker.market == market)
+  if gateway:
+    clauses.append(BroadcastMessageWorker.gateway == gateway)
+  return and_(*clauses)
+
+
+def _append_event(
+  session: AsyncSession,
+  row: BroadcastMessage,
+  action: SignalActionEnum,
+  event: dict,
+) -> None:
+  """Append *event* to a locked cycle *row* and log the change.
+
+  Shared by the signal path and the operator FLAT so a cycle moves the same
+  way whichever of them closes it. The caller holds the row lock and flushes.
+  """
+  # Reassign rather than append: SQLAlchemy does not track in-place
+  # mutation of a JSONB list, so an ``.append`` would never be flushed.
+  row.events = list(row.events or []) + [event]
+  row.actions = ",".join(
+    [part for part in (row.actions or "").split(",") if part] + [action.value]
+  )
+  row.latest_action = action
+  row.status = merge_status(row.status, status_for_action(action))
+  row.last_seq = (row.last_seq or 0) + 1
+  session.add(
+    _log_entry(row, seq=row.last_seq, kind=BroadcastLogKindEnum.SIGNAL, payload=event)
   )
 
 

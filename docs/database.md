@@ -295,8 +295,8 @@ one message per action.
 | `signal_uxid` | String(16) | 16-char uppercase-hex cycle correlator (matches `signals.signal_uxid`) |
 | `symbol` | String(50) | Symbol carried on the entry signal |
 | `timeframe` | String(20) (Nullable) | Chart timeframe carried on the entry signal |
-| `status` | Enum | `RUNNING` on the entry, `TP1` once the partial take-profit fills, `CLOSED` when a closing action arrives (TP2, R_SL, SL, FLAT). Never moves backwards — see [The three header states](telegram.md#the-three-header-states) |
-| `events` | JSONB | Ordered list of stored action events — action, price/qty/levels, timestamp, attempt number, indicator/input dumps |
+| `status` | Enum | `RUNNING` on the entry, `TP1` once the partial take-profit fills, `CLOSED` when a closing action arrives (TP2, R_SL, SL, FLAT) or an operator FLAT covers the cycle. Never moves backwards — see [The three header states](telegram.md#the-three-header-states) |
+| `events` | JSONB | Ordered list of stored action events — action, price/qty/levels, timestamp, attempt number, indicator/input dumps. An operator FLAT appends `{"action": "FLAT", "source": "ADMIN", "signal_id": null, ...}` with no levels (see [What closes a cycle](telegram.md#what-closes-a-cycle)) |
 | `last_seq` | Integer | Sequence number of the most recent write-log entry against this cycle (see below) |
 | `last_broadcast_at` | DateTime (Nullable) | Timestamp of the last successful dispatcher run for this cycle |
 | `createdAt` / `updatedAt` | DateTime | Record insertion / last-update times |
