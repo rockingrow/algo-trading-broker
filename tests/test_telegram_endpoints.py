@@ -19,6 +19,7 @@ from broker.providers import (
   get_account_repository,
   get_publisher,
   get_setting_repository,
+  get_signal_broadcaster,
   get_trade_broadcast_repository,
   get_trade_repository,
 )
@@ -159,6 +160,20 @@ class FakeSettingRepo:
     return True
 
 
+class FakeBroadcaster:
+  """Records the operator FLATs an endpoint hands to the broadcast writer."""
+
+  def __init__(self):
+    self.admin_flats = []
+
+  async def broadcast(self, payload, **kwargs):
+    raise AssertionError("an endpoint never broadcasts a signal")
+
+  async def record_admin_flat(self, **kwargs):
+    self.admin_flats.append(kwargs)
+    return 1
+
+
 def _make_account() -> Account:
   return Account(
     id=uuid.uuid4(),
@@ -201,17 +216,20 @@ def ctx():
   trade_repo = FakeTradeRepo([_make_trade()], total=1)
   publisher = FakePublisher()
   setting_repo = FakeSettingRepo()
+  broadcaster = FakeBroadcaster()
 
   app.dependency_overrides[get_account_repository] = lambda: account_repo
   app.dependency_overrides[get_trade_repository] = lambda: trade_repo
   app.dependency_overrides[get_publisher] = lambda: publisher
   app.dependency_overrides[get_setting_repository] = lambda: setting_repo
+  app.dependency_overrides[get_signal_broadcaster] = lambda: broadcaster
   app.dependency_overrides[ensure_api_key] = lambda: None
 
   return {
     "client": TestClient(app),
     "account_repo": account_repo,
     "publisher": publisher,
+    "broadcaster": broadcaster,
     "setting_repo": setting_repo,
   }
 
@@ -372,6 +390,13 @@ def test_flat_publishes_scoped_to_account(ctx):
   # disambiguate account_id reused across gateways.
   assert published["market"] == MarketTypeEnum.FOREX
   assert published["gateway"] is None
+  # The same FLAT closes the account's open broadcast cycles.
+  flat = ctx["broadcaster"].admin_flats[-1]
+  assert flat["account_id"] == "acc-1"
+  assert flat["strategy"] is None and flat["symbol"] is None
+  assert flat["timestamp"] == published["timestamp"]
+  assert flat["market"] == MarketTypeEnum.FOREX
+  assert flat.get("single_cycle") is not True
 
 
 def test_prevent_block_publishes_block_signal(ctx):

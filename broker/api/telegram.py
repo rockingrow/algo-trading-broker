@@ -29,6 +29,7 @@ from broker.helpers.trade_card import is_terminal
 from broker.interfaces import (
   AccountRepository,
   SettingRepository,
+  SignalBroadcaster,
   SignalPublisher,
   TradeBroadcastRepository,
   TradeRepository,
@@ -39,6 +40,7 @@ from broker.providers import (
   get_account_repository,
   get_publisher,
   get_setting_repository,
+  get_signal_broadcaster,
   get_trade_broadcast_repository,
   get_trade_repository,
 )
@@ -297,6 +299,7 @@ def get_telegram_router() -> APIRouter:
   async def exit_trade(
     trade: Trade = Depends(get_own_trade),
     publisher: SignalPublisher = Depends(get_publisher),
+    broadcaster: SignalBroadcaster = Depends(get_signal_broadcaster),
   ) -> CommandResultResponse:
     """Publish a FLAT scoped to this trade's strategy and symbol.
 
@@ -318,15 +321,26 @@ def get_telegram_router() -> APIRouter:
         detail="Trade is already closed",
       )
 
+    flatted_at = datetime.now(timezone.utc)
     await publisher.publish_admin_signal(
       action=AdminActionEnum.FLAT,
-      timestamp=datetime.now(timezone.utc),
+      timestamp=flatted_at,
       strategy=trade.strategy,
       symbol=trade.symbol,
       account_id=trade.account_id,
       market=trade.market,
       gateway=trade.gateway,
       ref_id=trade.ref_id,
+    )
+    await broadcaster.record_admin_flat(
+      timestamp=flatted_at,
+      strategy=trade.strategy,
+      symbol=trade.symbol,
+      account_id=trade.account_id,
+      market=trade.market,
+      gateway=trade.gateway,
+      # Exit closes one position: never a sibling cycle on the same scope.
+      single_cycle=True,
     )
     scope = _scope(trade.account_id, strategy=trade.strategy, symbol=trade.symbol)
     log.info(
@@ -347,10 +361,20 @@ def get_telegram_router() -> APIRouter:
     body: FlatCommandRequest,
     account: Account = Depends(get_linked_account),
     publisher: SignalPublisher = Depends(get_publisher),
+    broadcaster: SignalBroadcaster = Depends(get_signal_broadcaster),
   ) -> CommandResultResponse:
+    flatted_at = datetime.now(timezone.utc)
     await publisher.publish_admin_signal(
       action=AdminActionEnum.FLAT,
-      timestamp=datetime.now(timezone.utc),
+      timestamp=flatted_at,
+      strategy=body.strategy,
+      symbol=body.symbol,
+      account_id=account.account_id,
+      market=account.market,
+      gateway=account.gateway,
+    )
+    await broadcaster.record_admin_flat(
+      timestamp=flatted_at,
       strategy=body.strategy,
       symbol=body.symbol,
       account_id=account.account_id,

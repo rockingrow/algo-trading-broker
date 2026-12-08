@@ -80,6 +80,8 @@ class FakeBroadcastRepository:
     self.logs: list[SimpleNamespace] = []
     self.marked: list[uuid.UUID] = []
     self.fail_record = False
+    self.fail_close = False
+    self.close_calls: list[dict] = []
 
   # -- writers --
   def _append_log(self, cycle, kind, payload) -> None:
@@ -182,6 +184,73 @@ class FakeBroadcastRepository:
       },
     )
     return cycle
+
+  async def close_open_cycles(
+    self,
+    *,
+    event,
+    strategy=None,
+    symbol=None,
+    account_id=None,
+    market=None,
+    gateway=None,
+    single_cycle=False,
+  ):
+    self.close_calls.append(
+      dict(
+        event=event,
+        strategy=strategy,
+        symbol=symbol,
+        account_id=account_id,
+        market=market,
+        gateway=gateway,
+        single_cycle=single_cycle,
+      )
+    )
+    if self.fail_close:
+      raise RuntimeError("db down")
+
+    def same_account(worker):
+      return (
+        worker.account_id == account_id
+        and (market is None or worker.market == market)
+        and (not gateway or worker.gateway == gateway)
+      )
+
+    matched = []
+    for cycle in self.cycles.values():
+      if cycle.status not in (BroadcastStatusEnum.RUNNING, BroadcastStatusEnum.TP1):
+        continue
+      if strategy and cycle.strategy != strategy:
+        continue
+      if symbol and cycle.symbol != symbol:
+        continue
+      if account_id:
+        workers = list(self.workers.get(cycle.id, {}).values())
+        took_it = any(
+          same_account(w) and w.latest_status != TradeStatusEnum.REJECTED
+          for w in workers
+        )
+        held_by_other = any(
+          not same_account(w)
+          and w.latest_status
+          in (TradeStatusEnum.OPENED, TradeStatusEnum.PARTIALLY_CLOSED)
+          for w in workers
+        )
+        if not took_it or held_by_other:
+          continue
+      matched.append(cycle)
+    if single_cycle and len(matched) > 1:
+      return []
+    for cycle in matched:
+      cycle.events = list(cycle.events) + [dict(event)]
+      cycle.actions = f"{cycle.actions},FLAT"
+      cycle.latest_action = SignalActionEnum.FLAT
+      cycle.status = merge_status(
+        cycle.status, status_for_action(SignalActionEnum.FLAT)
+      )
+      self._append_log(cycle, BroadcastLogKindEnum.SIGNAL, event)
+    return matched
 
   # -- dispatcher side --
   async def claim_pending_logs(self, broadcast_message_id, *, max_attempts):
@@ -1447,3 +1516,233 @@ def test_an_unrecognised_stored_status_is_read_as_running():
   """A bare string from a fake or a partially loaded row still merges."""
   assert merge_status("MYSTERY", BroadcastStatusEnum.TP1) == BroadcastStatusEnum.TP1
   assert merge_status("TP1", BroadcastStatusEnum.RUNNING) == BroadcastStatusEnum.TP1
+
+
+# ── Writer: operator FLAT ───────────────────────────────────────────
+
+_FLATTED_AT = datetime(2026, 1, 2, 3, 4, tzinfo=timezone.utc)
+
+
+async def _two_cycles_one_executed(writer):
+  """Two open cycles; only the first was executed by account ``12345678``."""
+  await writer.broadcast(_payload(uxid="AAAA000000000001"))
+  await writer.broadcast(_payload(uxid="BBBB000000000002", symbol="US30"))
+  await writer.record_execution(_trade_event())
+
+
+async def test_admin_flat_closes_every_open_cycle_in_scope():
+  writer, repo = _writer(
+    signals=FakeSignalRepository({"sig-1": _signal_row(uxid="AAAA000000000001")})
+  )
+  await _two_cycles_one_executed(writer)
+
+  closed = await writer.record_admin_flat(timestamp=_FLATTED_AT)
+
+  assert closed == 2
+  for cycle in repo.cycles.values():
+    assert cycle.status == BroadcastStatusEnum.CLOSED
+    flat = cycle.events[-1]
+    assert flat["action"] == "FLAT"
+    assert flat["source"] == bs.ADMIN_FLAT_SOURCE
+    assert flat["timestamp"] == _FLATTED_AT.isoformat()
+    assert flat["signal_id"] is None
+
+
+async def test_admin_flat_for_an_account_closes_only_cycles_it_executed():
+  writer, repo = _writer(
+    signals=FakeSignalRepository({"sig-1": _signal_row(uxid="AAAA000000000001")})
+  )
+  await _two_cycles_one_executed(writer)
+
+  closed = await writer.record_admin_flat(timestamp=_FLATTED_AT, account_id="12345678")
+
+  assert closed == 1
+  assert _cycle_of(repo, uxid="AAAA000000000001").status == BroadcastStatusEnum.CLOSED
+  untouched = _cycle_of(repo, uxid="BBBB000000000002", symbol="US30")
+  assert untouched.status == BroadcastStatusEnum.RUNNING
+  assert [e["action"] for e in untouched.events] == ["LONG"]
+
+
+async def test_admin_flat_narrows_by_strategy_and_symbol():
+  writer, repo = _writer()
+  await writer.broadcast(_payload(uxid="AAAA000000000001"))
+  await writer.broadcast(_payload(uxid="BBBB000000000002", symbol="US30"))
+
+  closed = await writer.record_admin_flat(
+    timestamp=_FLATTED_AT, strategy="strat", symbol="US30"
+  )
+
+  assert closed == 1
+  assert repo.close_calls[-1]["strategy"] == "strat"
+  assert repo.close_calls[-1]["symbol"] == "US30"
+  assert _cycle_of(repo, uxid="AAAA000000000001").status == BroadcastStatusEnum.RUNNING
+
+
+async def test_admin_flat_leaves_a_closed_cycle_alone():
+  """A second FLAT, or one after the strategy's own exit, adds no line."""
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  await writer.broadcast(_payload(action=SignalActionEnum.SL))
+  cycle = _cycle_of(repo)
+  events_before = list(cycle.events)
+
+  assert await writer.record_admin_flat(timestamp=_FLATTED_AT) == 0
+  assert cycle.events == events_before
+
+
+async def test_admin_flat_closes_a_cycle_past_tp1():
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  await writer.broadcast(_payload(action=SignalActionEnum.TP1))
+
+  assert await writer.record_admin_flat(timestamp=_FLATTED_AT) == 1
+  assert _cycle_of(repo).status == BroadcastStatusEnum.CLOSED
+
+
+async def test_admin_flat_records_nothing_while_telegram_is_off(monkeypatch):
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  monkeypatch.setattr(bs.settings.telegram, "ENABLED", False)
+
+  assert await writer.record_admin_flat(timestamp=_FLATTED_AT) == 0
+  assert repo.close_calls == []
+
+
+async def test_admin_flat_swallows_a_repository_failure():
+  """The FLAT already reached the workers; the operator must not see a 500."""
+  writer, repo = _writer()
+  repo.fail_close = True
+
+  assert await writer.record_admin_flat(timestamp=_FLATTED_AT) == 0
+
+
+async def test_admin_flat_edits_the_header_and_announces_the_close():
+  writer, repo = _notice_writer()
+  dispatcher, channel = _dispatcher(repo, private=("-100",), public="-300")
+  await writer.broadcast(_payload())
+  cycle = _only_cycle(repo)
+  await dispatcher.dispatch(cycle.id)
+
+  await writer.record_admin_flat(timestamp=_FLATTED_AT)
+  await dispatcher.dispatch(cycle.id)
+
+  # Both audiences: the public header is the same cycle status.
+  assert {chat_id for chat_id, _, _ in channel.edited} == {"-100", "-300"}
+  for _, _, body in channel.edited:
+    assert "CLOSED" in body
+    assert "RUNNING" not in body
+  assert sorted(chat_id for chat_id, _, _ in channel.replied) == ["-100", "-300"]
+  assert all("FLAT" in body for _, _, body in channel.replied)
+
+
+def _uxid_signals(**uxid_by_signal_id):
+  """Signal rows resolving each ``signal_id`` to its own cycle."""
+  return FakeSignalRepository(
+    {
+      signal_id: _signal_row(uxid=uxid, symbol=symbol)
+      for signal_id, (uxid, symbol) in uxid_by_signal_id.items()
+    }
+  )
+
+
+async def test_admin_flat_skips_a_cycle_the_account_only_rejected():
+  """A REJECTED worker never held the position, so its FLAT closes nothing."""
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  await writer.record_execution(_trade_event(status="REJECTED"))
+
+  assert (
+    await writer.record_admin_flat(timestamp=_FLATTED_AT, account_id="12345678") == 0
+  )
+  assert _cycle_of(repo).status == BroadcastStatusEnum.RUNNING
+
+
+async def test_admin_flat_skips_a_cycle_another_account_still_holds():
+  """One subscriber's /flat must not close a header everyone reads."""
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  await writer.record_execution(_trade_event())
+  await writer.record_execution(_trade_event(account_id="87654321", ref_id="r2"))
+
+  assert (
+    await writer.record_admin_flat(timestamp=_FLATTED_AT, account_id="12345678") == 0
+  )
+  assert _cycle_of(repo).status == BroadcastStatusEnum.RUNNING
+
+  # Once the other account is out too, the same FLAT closes it.
+  await writer.record_execution(
+    _trade_event(account_id="87654321", ref_id="r2", status="TERMINAL_CLOSED")
+  )
+  assert (
+    await writer.record_admin_flat(timestamp=_FLATTED_AT, account_id="12345678") == 1
+  )
+
+
+async def test_admin_flat_matches_the_account_on_its_gateway():
+  """An account id reused on another gateway is a different account."""
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  await writer.record_execution(_trade_event())  # FOREX / MT5
+
+  assert (
+    await writer.record_admin_flat(
+      timestamp=_FLATTED_AT,
+      account_id="12345678",
+      market=MarketTypeEnum.CRYPTO,
+      gateway="BINANCE",
+    )
+    == 0
+  )
+  assert (
+    await writer.record_admin_flat(
+      timestamp=_FLATTED_AT,
+      account_id="12345678",
+      market=MarketTypeEnum.FOREX,
+      gateway="MT5",
+    )
+    == 1
+  )
+
+
+async def test_single_cycle_flat_closes_nothing_when_the_cycle_is_ambiguous():
+  """Exit closes one position; with two live cycles it cannot tell which."""
+  writer, repo = _writer(
+    signals=_uxid_signals(
+      **{
+        "sig-1": ("AAAA000000000001", "XAUUSD"),
+        "sig-2": ("BBBB000000000002", "XAUUSD"),
+      }
+    )
+  )
+  await writer.broadcast(_payload(uxid="AAAA000000000001"))
+  await writer.broadcast(_payload(uxid="BBBB000000000002"))
+  await writer.record_execution(_trade_event())
+  await writer.record_execution(_trade_event(signal_id="sig-2", ref_id="r2"))
+
+  closed = await writer.record_admin_flat(
+    timestamp=_FLATTED_AT,
+    strategy="strat",
+    symbol="XAUUSD",
+    account_id="12345678",
+    single_cycle=True,
+  )
+
+  assert closed == 0
+  assert all(c.status == BroadcastStatusEnum.RUNNING for c in repo.cycles.values())
+
+
+async def test_single_cycle_flat_closes_the_only_matching_cycle():
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  await writer.record_execution(_trade_event())
+
+  closed = await writer.record_admin_flat(
+    timestamp=_FLATTED_AT,
+    strategy="strat",
+    symbol="XAUUSD",
+    account_id="12345678",
+    single_cycle=True,
+  )
+
+  assert closed == 1
+  assert repo.close_calls[-1]["single_cycle"] is True

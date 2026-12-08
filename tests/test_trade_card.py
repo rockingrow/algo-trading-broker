@@ -31,6 +31,7 @@ from broker.helpers.trade_card import (
 from broker.providers import (
   get_account_repository,
   get_publisher,
+  get_signal_broadcaster,
   get_trade_repository,
 )
 from broker.router import get_core_router
@@ -726,6 +727,20 @@ def test_running_trades_keep_their_keyboard(status):
 # ── Per-trade endpoints ──────────────────────────────────────────────
 
 
+class FakeBroadcaster:
+  """Records the operator FLATs an endpoint hands to the broadcast writer."""
+
+  def __init__(self):
+    self.admin_flats = []
+
+  async def broadcast(self, payload, **kwargs):
+    raise AssertionError("an endpoint never broadcasts a signal")
+
+  async def record_admin_flat(self, **kwargs):
+    self.admin_flats.append(kwargs)
+    return 1
+
+
 @pytest.fixture
 def trade_ctx():
   trade = _make_trade(TradeStatusEnum.OPENED)
@@ -735,12 +750,15 @@ def trade_ctx():
   app.include_router(get_core_router())
   app.dependency_overrides[get_trade_repository] = lambda: repo
   app.dependency_overrides[get_publisher] = lambda: publisher
+  broadcaster = FakeBroadcaster()
+  app.dependency_overrides[get_signal_broadcaster] = lambda: broadcaster
   app.dependency_overrides[ensure_api_key] = lambda: None
   return {
     "client": TestClient(app),
     "trade": trade,
     "repo": repo,
     "publisher": publisher,
+    "broadcaster": broadcaster,
     "headers": {"X-API-KEY": API_KEY},
   }
 
@@ -784,6 +802,15 @@ def test_exit_publishes_a_flat_scoped_to_the_trade(trade_ctx):
   # The trade's own ref_id rides along so a worker can scope the FLAT to this
   # exact position instead of matching every open position on the scope.
   assert published[0]["ref_id"] == "ref-1"
+  # The trade's broadcast cycle is closed on the same scope.
+  flat = trade_ctx["broadcaster"].admin_flats[-1]
+  assert (flat["strategy"], flat["symbol"], flat["account_id"]) == (
+    "BTC-M15",
+    "BTCUSDT",
+    "acc-1",
+  )
+  assert flat["gateway"] == "MT5"
+  assert flat["single_cycle"] is True
 
 
 def test_exit_404s_for_another_users_trade(trade_ctx):
@@ -793,6 +820,7 @@ def test_exit_404s_for_another_users_trade(trade_ctx):
   )
   assert r.status_code == 404
   assert trade_ctx["publisher"].admin_signals == []
+  assert trade_ctx["broadcaster"].admin_flats == []
 
 
 def test_exit_409s_on_an_already_closed_trade():

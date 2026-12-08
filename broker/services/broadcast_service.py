@@ -64,6 +64,7 @@ import asyncio
 import contextlib
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Optional
 
 from broker.constants import (
@@ -90,7 +91,7 @@ from broker.interfaces import (
 )
 from broker.logger import get_logger
 from broker.schemas.account_schema import MarketTypeEnum, compose_worker_id
-from broker.schemas.core import BroadcastAudienceEnum
+from broker.schemas.core import BroadcastAudienceEnum, SignalActionEnum
 from broker.schemas.trade_event_schema import PositionEvent
 from broker.schemas.webhook_schema import WebhookPayload
 from broker.services.chart_service import UNKNOWN_ATTACHMENT, ChartImage, ChartStore
@@ -105,6 +106,10 @@ from broker.services.notification_service import (
 from broker.settings import settings
 
 log = get_logger(__name__)
+
+#: ``source`` of the event an operator FLAT appends to a cycle, so the stored
+#: history tells an operator close apart from the strategy's own FLAT.
+ADMIN_FLAT_SOURCE = "ADMIN"
 
 
 class BroadcastRecordError(Exception):
@@ -254,6 +259,76 @@ class SignalBroadcastService:
         f"broadcast not recorded symbol={payload.symbol} "
         f"strategy={payload.strategy} signal_uxid={payload.signal_uxid}"
       )
+
+  # ── Operator path ──────────────────────────────────────────────────
+
+  async def record_admin_flat(
+    self,
+    *,
+    timestamp: datetime,
+    strategy: str | None = None,
+    symbol: str | None = None,
+    account_id: str | None = None,
+    market: MarketTypeEnum | None = None,
+    gateway: str | None = None,
+    single_cycle: bool = False,
+  ) -> int:
+    """Close the open cycles an operator FLAT covers; returns how many.
+
+    The scope rules (which cycles an account-scoped FLAT may close, and
+    *single_cycle* for a one-position Exit) live in
+    ``BroadcastMessageRepository.close_open_cycles``.
+
+    A cycle's header goes CLOSED from two sources only: a closing signal from
+    the strategy, and this. Worker reports never move it — they have their own
+    table in the private body. The FLAT has already gone out to the workers
+    when this runs, so a failure here is logged and swallowed rather than
+    turning a delivered close into an error for the operator.
+    """
+    if not settings.telegram.ENABLED:
+      return 0
+
+    event = {
+      "signal_id": None,
+      "action": SignalActionEnum.FLAT.value,
+      "source": ADMIN_FLAT_SOURCE,
+      "price": None,
+      "quantity": None,
+      "sl": None,
+      "tp1": None,
+      "tp2": None,
+      "risk_percent": None,
+      "timestamp": timestamp.isoformat(),
+      "attempt": None,
+    }
+    try:
+      closed = await self._repository.close_open_cycles(
+        event=event,
+        strategy=strategy,
+        symbol=symbol,
+        account_id=account_id,
+        market=market,
+        gateway=gateway,
+        single_cycle=single_cycle,
+      )
+    except Exception:
+      log.exception(
+        "Broadcast: admin FLAT not recorded strategy=%s symbol=%s account_id=%s",
+        strategy,
+        symbol,
+        account_id,
+      )
+      return 0
+    log.info(
+      "Broadcast cycles closed by admin FLAT count=%d strategy=%s symbol=%s "
+      "account_id=%s signal_uxids=%s",
+      len(closed),
+      strategy,
+      symbol,
+      account_id,
+      [cycle.signal_uxid for cycle in closed],
+    )
+    return len(closed)
 
   # ── Worker path ────────────────────────────────────────────────────
 

@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **An operator FLAT now closes the broadcast message.** `POST /admin/flat`,
+  the bot's `/flat` and a trade card's Exit only published the directive to the
+  workers, so the cycle's Telegram message kept reading `[⏳RUNNING]` until the
+  strategy sent its own exit — which never comes for a position the operator
+  closed. After publishing, the broker now appends a `FLAT` event
+  (`"source": "ADMIN"`) to every `RUNNING` / `TP1` cycle in the FLAT's scope —
+  for an account-scoped FLAT, the cycles that account took (not just
+  `REJECTED`, matched on account id, market and gateway) and no other account
+  still holds; for a trade card's Exit, only when exactly one cycle matches —
+  through the
+  same write path a strategy `FLAT` takes: the header goes `[🏁CLOSED]` in
+  PRIVATE and PUBLIC chats, the Actions box gets a `FLAT` line and a reply
+  notice is posted. Worker reports (`TERMINAL_CLOSED` and the like) still never
+  move the header. No schema or payload change. Cycles already stuck before
+  this release are not backfilled.
+
 ## [1.3.0] - 2026-12-06
 
 ### Added

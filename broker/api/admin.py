@@ -28,12 +28,14 @@ from broker.providers import (
   get_admin_notifier,
   get_publisher,
   get_setting_repository,
+  get_signal_broadcaster,
   get_trade_repository,
 )
 from broker.interfaces import (
   AccountRepository,
   Notifier,
   SettingRepository,
+  SignalBroadcaster,
   SignalPublisher,
   TradeRepository,
 )
@@ -827,10 +829,20 @@ def get_admin_router() -> APIRouter:
     body: FlatRequest,
     publisher: SignalPublisher = Depends(get_publisher),
     notifier: Notifier = Depends(get_admin_notifier),
+    broadcaster: SignalBroadcaster = Depends(get_signal_broadcaster),
   ) -> AdminResponse:
+    flatted_at = datetime.now(timezone.utc)
     await publisher.publish_admin_signal(
       action=AdminActionEnum.FLAT,
-      timestamp=datetime.now(timezone.utc),
+      timestamp=flatted_at,
+      strategy=body.strategy,
+      symbol=body.symbol,
+      account_id=body.account_id,
+      market=body.market,
+      gateway=body.gateway,
+    )
+    await broadcaster.record_admin_flat(
+      timestamp=flatted_at,
       strategy=body.strategy,
       symbol=body.symbol,
       account_id=body.account_id,

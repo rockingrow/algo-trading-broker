@@ -172,3 +172,35 @@ The body's header is folded from the cycle's stored events as well as read off
 `broadcast_messages.status`, the way the reply notices are, so a cycle recorded
 before `TP1` was a status still renders `[🎯TP1]` instead of contradicting the
 notice posted under it.
+
+### What closes a cycle
+
+Exactly two sources move a cycle to `[🏁CLOSED]`:
+
+1. **A closing signal from the strategy** — TradingView or QTE sending `TP2`,
+   `SL`, `R_SL` or `FLAT` for the cycle's `signal_uxid`.
+2. **An operator FLAT issued through the broker** — `POST /admin/flat`, the
+   bot's `/flat` (`POST /v1/telegram/{id}/commands/flat`) or a trade card's
+   Exit (`POST /v1/telegram/{id}/trades/{trade_id}/exit`). After the directive
+   is published to the workers, the broker appends a `FLAT` event with
+   `"source": "ADMIN"` to every cycle still `RUNNING` / `TP1` in the FLAT's
+   scope, so the header flips, the Actions box gets a `FLAT` line and the
+   usual reply notice goes out — in PRIVATE and PUBLIC chats alike.
+
+| FLAT scope | Cycles closed |
+| --- | --- |
+| no account (admin, all workers) | every open cycle, narrowed by `strategy` / `symbol` when given |
+| one account (admin with `account_id`, `/flat`) | open cycles that account took — a worker row on the same account id, market and gateway that is not `REJECTED` — and that no *other* account still holds (`OPENED` / `PARTIALLY_CLOSED`); narrowed by `strategy` / `symbol` |
+| one position (a trade card's Exit) | as for one account, scoped to the trade's strategy and symbol, but only when exactly one cycle matches: a trade row does not name its cycle, so with two concurrent cycles on that scope neither is closed |
+
+The worker rows only *select* the cycles; they never set the status. The two
+guards exist because the header is shared — the PUBLIC channel reads it too —
+so one subscriber closing their own position must not announce the trade as
+over while another account is still in it.
+
+Worker reports never move the header. A position the worker closes on its own
+(`TERMINAL_CLOSED`, `FORCED_CLOSED`, a broker-side TP/SL) shows up in the
+private body's Workers table, while the header keeps the strategy's view until
+one of the two sources above closes it. Failing to record the operator FLAT is
+logged and does not fail the request: the directive already reached the
+workers.
