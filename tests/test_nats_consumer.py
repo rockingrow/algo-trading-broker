@@ -3,6 +3,7 @@ import json
 import pytest
 
 from broker.schemas.trade_event_schema import PositionEvent
+from broker.services.broadcast_service import BroadcastRecordError
 from broker.services.nats_service import TradeEventConsumer, TradeOutcome
 
 
@@ -118,6 +119,59 @@ async def test_card_service_exception_does_not_propagate():
   consumer = TradeEventConsumer(trade_repository=repo, card_service=cards)
   # A card-delivery failure must not bubble out of TRADE consumption.
   await consumer.handle_subject_trade(FakeMsg(json.dumps(_valid_event_dict()).encode()))
+
+
+class FakeSignalBroadcast:
+  def __init__(self, exc: Exception | None = None):
+    self.calls: list = []
+    self.exc = exc
+
+  async def record_execution(self, event, trade):
+    self.calls.append(event)
+    if self.exc is not None:
+      raise self.exc
+
+
+async def test_a_lost_broadcast_write_asks_for_redelivery():
+  """The Workers table is rebuilt from that write alone: acking the report
+  without it left the account reading OPENED for good."""
+  broadcast = FakeSignalBroadcast(BroadcastRecordError("db down"))
+  consumer = TradeEventConsumer(
+    trade_repository=FakeTradeRepo(), signal_broadcast_service=broadcast
+  )
+
+  outcome = await consumer.handle_subject_trade(
+    FakeMsg(json.dumps(_valid_event_dict()).encode()), deliveries=2
+  )
+
+  assert outcome is TradeOutcome.RETRY
+  assert len(broadcast.calls) == 1
+
+
+async def test_any_other_broadcast_failure_still_acks_the_report():
+  broadcast = FakeSignalBroadcast(ValueError("render bug"))
+  consumer = TradeEventConsumer(
+    trade_repository=FakeTradeRepo(), signal_broadcast_service=broadcast
+  )
+
+  outcome = await consumer.handle_subject_trade(
+    FakeMsg(json.dumps(_valid_event_dict()).encode())
+  )
+
+  assert outcome is TradeOutcome.PERSISTED
+
+
+async def test_a_recorded_execution_acks_the_report():
+  broadcast = FakeSignalBroadcast()
+  consumer = TradeEventConsumer(
+    trade_repository=FakeTradeRepo(), signal_broadcast_service=broadcast
+  )
+
+  outcome = await consumer.handle_subject_trade(
+    FakeMsg(json.dumps(_valid_event_dict()).encode())
+  )
+
+  assert outcome is TradeOutcome.PERSISTED
 
 
 class FakeSubscription:

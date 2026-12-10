@@ -59,6 +59,77 @@ def status_for_action(action: SignalActionEnum) -> BroadcastStatusEnum:
   return BroadcastStatusEnum.RUNNING
 
 
+#: ``source`` of the event the broker appends when every worker holding a cycle
+#: has left it, so the stored history tells it apart from the strategy's own
+#: exit and from an operator FLAT (``"ADMIN"``).
+WORKERS_CLOSE_SOURCE = "WORKERS"
+
+
+#: Marks the event that takes a cycle back from a workers' close: an account
+#: took the trade *after* every earlier holder had left it (a worker that
+#: reconnected and got the signal replayed, a report redelivered late). The
+#: event names the status the cycle returns to under ``"status"``, because
+#: the forward-only fold below could not otherwise step back from CLOSED.
+REOPEN_KEY = "reopen"
+
+
+def is_reopen_event(event) -> bool:
+  """True for the event that undid a workers' close (see :data:`REOPEN_KEY`)."""
+  return isinstance(event, dict) and event.get(REOPEN_KEY) is True
+
+
+def fold_status(events) -> BroadcastStatusEnum | None:
+  """The cycle's status after *events*, folded forward; None when none count.
+
+  The one place a reopen is honoured: every other event moves the status only
+  forward (:func:`merge_status`), while a reopen sets it back to the status it
+  carries. The message body and its reply notices both fold through here, so
+  the header and the notice under it agree on a reopened cycle too.
+  """
+  status: BroadcastStatusEnum | None = None
+  for event in events or []:
+    if not isinstance(event, dict):
+      continue
+    if is_reopen_event(event):
+      status = _as_status(event.get("status"))
+      continue
+    raw = event.get("action")
+    try:
+      action = SignalActionEnum(getattr(raw, "value", raw))
+    except ValueError:
+      continue
+    incoming = status_for_action(action)
+    status = incoming if status is None else merge_status(status, incoming)
+  return status
+
+
+#: Worker close actions that are also strategy actions: when every account that
+#: held the position left it the same one of these ways, the cycle is closed
+#: with that action. Every other way out — ``TERMINAL_CLOSED`` (broker or
+#: terminal), ``FORCED_CLOSED`` (worker-side), ``FLATTED`` — has no strategy
+#: action of its own and reads as ``FLAT``.
+_WORKER_CLOSING_ACTIONS: dict[str, SignalActionEnum] = {
+  "TP2": SignalActionEnum.TP2,
+  "SL": SignalActionEnum.SL,
+  "R_SL": SignalActionEnum.R_SL,
+}
+
+
+def closing_action_for_workers(actions) -> SignalActionEnum:
+  """The action a cycle is closed with once every worker holding it is out.
+
+  *actions* are the ``latest_action`` values of the workers that took the
+  cycle. One shared ``TP2`` / ``SL`` / ``R_SL`` is kept, so the message says
+  how the trade ended; anything else — a terminal or forced close, a FLAT, or
+  accounts that left in different ways — is ``FLAT``, the one action that
+  claims nothing about the price the trade ended at.
+  """
+  distinct = {str(getattr(action, "value", action) or "") for action in actions}
+  if len(distinct) == 1:
+    return _WORKER_CLOSING_ACTIONS.get(distinct.pop(), SignalActionEnum.FLAT)
+  return SignalActionEnum.FLAT
+
+
 def merge_status(
   current: BroadcastStatusEnum, incoming: BroadcastStatusEnum
 ) -> BroadcastStatusEnum:

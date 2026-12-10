@@ -136,8 +136,14 @@ Notes:
   nothing — no new action happened.
 - `broadcast_message_chats.notified_event_count` records how many actions each
   chat has been told about, so a redelivery, a sweeper pass or a retried edit
-  never repeats a notice. A reply that fails is simply retried on the next
-  pass, and a notice whose message was meanwhile deleted is sent as a plain
+  never repeats a notice. A reply refused by a 429 keeps the write-log entry
+  pending even when the edit before it landed — at no cost in attempts — and
+  marks the chat row (`last_error = notice rate limited`), so the next pass
+  gives that chat only the missing reply, not another edit. A reply refused
+  for any other reason (a closed topic, a bot without the right to reply) is
+  marked `notice refused` and holds nothing: it cannot mark a delivered body
+  `FAILED`, and it is retried with the cycle's next event rather than on
+  every pass. A notice whose message was meanwhile deleted is sent as a plain
   message (`allow_sending_without_reply`) rather than lost.
 - Either audience can turn this reply off on its own — the
   `private_broadcast_reply_notify` / `public_broadcast_reply_notify` broker
@@ -175,7 +181,7 @@ notice posted under it.
 
 ### What closes a cycle
 
-Exactly two sources move a cycle to `[🏁CLOSED]`:
+Three sources move a cycle to `[🏁CLOSED]`:
 
 1. **A closing signal from the strategy** — TradingView or QTE sending `TP2`,
    `SL`, `R_SL` or `FLAT` for the cycle's `signal_uxid`.
@@ -196,14 +202,73 @@ Exactly two sources move a cycle to `[🏁CLOSED]`:
 The worker rows only *select* the cycles; they never set the status. The two
 guards exist because the header is shared — the PUBLIC channel reads it too —
 so one subscriber closing their own position must not announce the trade as
-over while another account is still in it.
+over while another account is still in it. Failing to record the operator
+FLAT is logged and does not fail the request: the directive already reached
+the workers.
 
-Worker reports never move the header. A position the worker closes on its own
-(`TERMINAL_CLOSED`, `FORCED_CLOSED`, a broker-side TP/SL) shows up in the
-private body's [Workers table](#the-workers-table), while the header keeps the
-strategy's view until one of the two sources above closes it. Failing to
-record the operator FLAT is logged and does not fail the request: the
-directive already reached the workers.
+3. **The last holding worker leaving the trade.** A strategy does not always
+   send its own exit — when MT5 hits the SL, or the broker or terminal closes
+   the position first, QTE may never send one — and such a cycle used to read
+   `[⏳RUNNING]` until an operator FLAT swept it (a quarter of all cycles in
+   production ended that way). So when a worker's TRADE report takes the last
+   account out of a cycle still `RUNNING` / `TP1`, the broker appends a
+   closing event with `"source": "WORKERS"` under the same row lock, through
+   the same append as the other two: header, Actions line and reply notice,
+   in PRIVATE and PUBLIC chats alike.
+
+   | Condition | Why |
+   | --- | --- |
+   | at least one worker *took* the cycle (a row that is not `REJECTED`) | a cycle nobody took is still the strategy's to close |
+   | no worker still holds it (`OPENED` / `PARTIALLY_CLOSED`) | the same guard the account-scoped FLAT uses: the header is shared |
+
+   The action is the one every taker left with when they agree on `TP2`,
+   `SL` or `R_SL`; anything else — `TERMINAL_CLOSED`, `FORCED_CLOSED`,
+   `FLATTED`, or accounts that left in different ways — closes as `FLAT`.
+   The line carries the `closed_price` of the report that closed the last
+   holder. A strategy exit that arrives later still adds its own line; the
+   header stays `CLOSED`.
+
+   This close is the one that can be undone. It is decided from the accounts
+   that have reported so far, and an account can take the trade after the
+   others left it — a worker offline at the signal gets it replayed in its
+   `WORKER_CONNECTED_ACK`, or an OPENED report is redelivered late. When a
+   report puts an account into a cycle whose *last* event is the workers'
+   close, the broker appends a reopen event (`"source": "WORKERS"`,
+   `"reopen": true`, the entry's `LONG` / `SHORT` as its action, rendered
+   `LONG reopened` so it does not read as a second entry) and the
+   header returns to the status it had before that close (`RUNNING` or
+   `TP1`), with a reply notice saying so. A strategy exit or an operator FLAT
+   is never reopened, and an account that has already closed cannot reopen
+   the cycle with a late copy of its own OPENED — that is a downgrade and is
+   dropped. Once the late holder leaves, the cycle closes again by the same
+   rule.
+
+A cycle with no worker rows at all (Telegram on, nobody executing) keeps the
+strategy's view: only sources 1 and 2 can close it.
+
+### Delivery retries
+
+A change is delivered from its `broadcast_message_logs` entry (see
+[database](database.md#broadcast_message_logs-table)). Three rules keep a
+cycle's *last* event — the one that says the trade is over — from being
+dropped while Telegram is busy:
+
+- **A 429 spends no attempt.** `BroadcastNotifier` opens a cooldown for the
+  `retry_after` Telegram answers with (5 s when it gives none, never more than
+  5 min), **on that chat only** — Telegram's limits are mostly per chat, and
+  topics of one group share it. Inside the window every call to that chat
+  answers `FAILED` without reaching Telegram, since each request would be
+  refused and push the window further out; the other chats carry on. When
+  every chat a pass missed was inside its window, the dispatcher hands the
+  entries back without counting the attempt; a chat that failed for any
+  other reason still spends it, so a broken chat reaches `FAILED` instead of
+  being retried for ever. Trade cards use the same per-chat window, so one
+  owner's 429 does not hold back another owner's card.
+- **Retries back off.** An entry that failed a pass is due again after 30 s,
+  then 60 s, 120 s … capped at 30 min, instead of on every notification and
+  every 30-second sweep.
+- **Ten attempts**, which with the backoff spread over about two and a half
+  hours, before an entry is marked `FAILED`.
 
 ## The Workers table
 

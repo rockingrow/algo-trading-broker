@@ -327,7 +327,7 @@ public copy is the bare price/level/timeline body only).
 | `message` | Text (Nullable) | Last body actually delivered to this chat — kept so the dispatcher can skip a no-op edit |
 | `delivered_seq` | Integer | Highest `last_seq` this chat has been shown; a delivery whose seq is not greater is dropped so a slow edit cannot overwrite a newer body |
 | `notified_event_count` | Integer (Nullable) | How many of the cycle's actions this chat has been told about with a reply notice under its message; `NULL` on rows written before notices existed (caught up silently on the next delivery) |
-| `last_error` | String(500) (Nullable) | Last transient error seen when editing/sending, or `NULL` on success |
+| `last_error` | String(500) (Nullable) | Last transient error seen when editing/sending, or `NULL` on success. After a body landed: `notice rate limited` (a 429 held its reply notice back; the next pass retries it) or `notice refused` (any other refusal; retried with the cycle's next event) |
 | `createdAt` / `updatedAt` | DateTime | Record insertion / last-update times |
 
 **Unique constraint:** `(broadcast_message_id, chat_id)`.
@@ -375,7 +375,7 @@ timer as a safety net for anything appended while the dispatcher was down.
 | `kind` | Enum | `SIGNAL_EVENT` (a signal folded in) or `WORKER_EXECUTION` (a TRADE event) |
 | `payload` | JSONB | Copy of the event that was recorded — kept so the log is self-contained if the cycle is later purged |
 | `status` | Enum | `PENDING` on insert; `SENDING` while the dispatcher claims it; `DELIVERED` on success; `FAILED` after the retry cap is reached |
-| `attempts` | Integer | Delivery attempts spent on this row |
+| `attempts` | Integer | Delivery attempts spent on this row. A pass refused by a Telegram rate limit does not count; a failed one waits a backoff (30 s doubling, capped at 30 min) before the next, and the row turns `FAILED` after 10 |
 | `last_error` | String(500) (Nullable) | Last error seen from the notifier, `NULL` on success |
 | `claimed_at` | DateTime (Nullable) | Set while the row is `SENDING` — a stale claim is reclaimed by the sweeper after 60 s |
 | `createdAt` / `updatedAt` | DateTime | Record insertion / last-update times |

@@ -22,7 +22,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 from broker.constants import SIGNAL_BLOCKED
-from broker.domain.broadcast_status import merge_status, status_for_action
+from broker.domain.broadcast_status import fold_status, is_reopen_event, merge_status
 from broker.domain.trade_status import worker_table_action, worker_table_status
 from broker.helpers import emoji_constants as em
 from broker.helpers.signal_helper import action_to_emoji
@@ -92,6 +92,20 @@ def _event_action(event: dict) -> SignalActionEnum | None:
     return None
 
 
+#: Suffix on the action line of a reopen event. That event repeats the entry
+#: action and carries no price, so without it the line would read as a fresh
+#: entry of the same trade.
+REOPEN_LABEL = "reopened"
+
+
+def _event_label(event: dict) -> str:
+  """The action name shown for *event*, marked when it reopens the cycle."""
+  label = _enum_value(event.get("action"))
+  if is_reopen_event(event):
+    return f"{label} {REOPEN_LABEL}"
+  return label
+
+
 def _event_time(value, timezone_offset: str | None) -> str:
   """Render an event's stored timestamp (ISO text in JSONB) for display."""
   if value is None:
@@ -154,9 +168,9 @@ def _format_entry_block(event: dict) -> str:
 
 def _format_action_block(event: dict, *, timezone_offset: str | None) -> str:
   action = _event_action(event)
-  label = _enum_value(event.get("action"))
+  label = _event_label(event)
   icon = action_to_emoji(action) if action is not None else em.DEFAULT_SIGNAL
-  
+
   lines = [f"{icon} {label}"]
   
   qty_risk = []
@@ -427,14 +441,7 @@ def _status_through(events, index: int, fallback: BroadcastStatusEnum):
   (the dispatcher coalesces everything pending on a cycle), the row's status is
   already the final one and would mark an intermediate TP1 as CLOSED.
   """
-  status = None
-  for event in events[: index + 1]:
-    action = _event_action(event)
-    if action is None:
-      continue
-    incoming = status_for_action(action)
-    status = incoming if status is None else merge_status(status, incoming)
-  return status or fallback
+  return fold_status(events[: index + 1]) or fallback
 
 
 def format_broadcast_update_notice(record, event_index: int) -> str | None:
@@ -467,7 +474,7 @@ def format_broadcast_update_notice(record, event_index: int) -> str | None:
 
   event = events[event_index]
   action = _event_action(event)
-  label = _enum_value(event.get("action"))
+  label = _event_label(event)
   icon = action_to_emoji(action) if action is not None else em.DEFAULT_SIGNAL
   return f"[{status_icon}{status.value}]\n{icon} {label}".rstrip()
 

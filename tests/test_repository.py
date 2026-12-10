@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy.dialects import postgresql
@@ -29,6 +29,10 @@ from broker.db.models import (
   BrokerSetting,
   Signal,
   Trade,
+)
+from broker.db.repository.broadcast_message import (
+  _retry_due,
+  retry_backoff_seconds,
 )
 from broker.db.repository import (
   SqlAlchemyAccountRepository,
@@ -1936,7 +1940,8 @@ async def test_record_worker_execution_updates_an_existing_worker(monkeypatch):
     latest_status=TradeStatusEnum.OPENED,
     latest_action="OPENED",
   )
-  session = FakeSession(results=[[cycle], [worker]])
+  # Another account still holds the cycle, so this close does not end it.
+  session = FakeSession(results=[[cycle], [worker], [_worker(cycle)]])
   await _record_worker(
     monkeypatch,
     session,
@@ -2049,6 +2054,282 @@ async def test_record_worker_execution_without_a_cycle_is_a_noop(monkeypatch):
   assert session.added == []
 
 
+def _worker(cycle, *, worker_id="FOREX-MT5-87654321", **overrides):
+  """Another account's row on *cycle*, holding the position by default."""
+  base = dict(
+    id=uuid.uuid4(),
+    broadcast_message_id=cycle.id,
+    worker_id=worker_id,
+    account_id=worker_id.rsplit("-", 1)[-1],
+    latest_status=TradeStatusEnum.OPENED,
+    latest_action="OPENED",
+  )
+  base.update(overrides)
+  return BroadcastMessageWorker(**base)
+
+
+async def _close_last_holder(monkeypatch, cycle, others, **overrides):
+  """The account's own row is OPENED; this report closes it."""
+  own = _worker(cycle, worker_id="FOREX-MT5-12345678")
+  session = FakeSession(results=[[cycle], [own], others])
+  kwargs = dict(latest_status=TradeStatusEnum.CLOSED, latest_action="SL")
+  kwargs.update(overrides)
+  await _record_worker(monkeypatch, session, **kwargs)
+  return session
+
+
+async def test_the_last_holder_closing_closes_the_cycle(monkeypatch):
+  """MT5 hit the SL and the strategy sent nothing: before this, the header
+  read RUNNING until an operator FLAT swept it."""
+  cycle = _cycle()
+  session = await _close_last_holder(monkeypatch, cycle, [], closed_price=95.5)
+
+  assert cycle.status == BroadcastStatusEnum.CLOSED
+  assert cycle.latest_action == SignalActionEnum.SL
+  assert cycle.actions == "LONG,SL"
+  event = cycle.events[-1]
+  assert event["action"] == "SL"
+  assert event["source"] == "WORKERS"
+  assert event["price"] == 95.5
+  assert event["signal_id"] is None
+  logs = _added_logs(session)
+  assert [entry.kind for entry in logs] == [
+    BroadcastLogKindEnum.EXECUTION,
+    BroadcastLogKindEnum.SIGNAL,
+  ]
+  assert [entry.seq for entry in logs] == [2, 3]
+  assert cycle.last_seq == 3
+
+
+async def test_a_terminal_close_closes_the_cycle_as_flat(monkeypatch):
+  cycle = _cycle()
+  await _close_last_holder(monkeypatch, cycle, [], latest_action="TERMINAL_CLOSED")
+
+  assert cycle.status == BroadcastStatusEnum.CLOSED
+  assert cycle.events[-1]["action"] == "FLAT"
+
+
+async def test_accounts_leaving_in_different_ways_close_as_flat(monkeypatch):
+  cycle = _cycle()
+  other = _worker(cycle, latest_status=TradeStatusEnum.CLOSED, latest_action="TP2")
+  await _close_last_holder(monkeypatch, cycle, [other])
+
+  assert cycle.events[-1]["action"] == "FLAT"
+
+
+async def test_accounts_leaving_the_same_way_keep_that_action(monkeypatch):
+  cycle = _cycle()
+  other = _worker(cycle, latest_status=TradeStatusEnum.CLOSED, latest_action="SL")
+  await _close_last_holder(monkeypatch, cycle, [other])
+
+  assert cycle.events[-1]["action"] == "SL"
+
+
+async def test_a_rejecting_account_does_not_block_the_close(monkeypatch):
+  """A worker that refused the entry never held it, so it is not in the way."""
+  cycle = _cycle()
+  rejected = _worker(
+    cycle, latest_status=TradeStatusEnum.REJECTED, latest_action="REJECTED"
+  )
+  await _close_last_holder(monkeypatch, cycle, [rejected])
+
+  assert cycle.status == BroadcastStatusEnum.CLOSED
+  assert cycle.events[-1]["action"] == "SL"
+
+
+async def test_the_cycle_stays_open_while_another_account_holds_it(monkeypatch):
+  cycle = _cycle()
+  session = await _close_last_holder(monkeypatch, cycle, [_worker(cycle)])
+
+  assert cycle.status == BroadcastStatusEnum.RUNNING
+  assert cycle.actions == "LONG"
+  assert [entry.kind for entry in _added_logs(session)] == [
+    BroadcastLogKindEnum.EXECUTION
+  ]
+
+
+async def test_a_partial_close_holder_keeps_the_cycle_open(monkeypatch):
+  cycle = _cycle()
+  partial = _worker(
+    cycle, latest_status=TradeStatusEnum.PARTIALLY_CLOSED, latest_action="TP1"
+  )
+  await _close_last_holder(monkeypatch, cycle, [partial])
+
+  assert cycle.status == BroadcastStatusEnum.RUNNING
+
+
+async def test_a_cycle_every_worker_rejected_stays_open(monkeypatch):
+  """Nobody took it: the trade is the strategy's to close, not the workers'."""
+  cycle = _cycle()
+  session = FakeSession(results=[[cycle], [], []])
+  await _record_worker(
+    monkeypatch,
+    session,
+    latest_status=TradeStatusEnum.REJECTED,
+    latest_action="REJECTED",
+  )
+
+  assert cycle.status == BroadcastStatusEnum.RUNNING
+  assert len(_added_logs(session)) == 1
+
+
+async def test_a_closed_cycle_is_not_closed_twice(monkeypatch):
+  cycle = _cycle(
+    status=BroadcastStatusEnum.CLOSED,
+    actions="LONG,SL",
+    events=[
+      {"action": "LONG", "timestamp": "2026-01-01T00:00:00+00:00"},
+      {"action": "SL", "timestamp": "2026-01-01T01:00:00+00:00"},
+    ],
+    last_seq=2,
+  )
+  session = await _close_last_holder(monkeypatch, cycle, [])
+
+  assert cycle.actions == "LONG,SL"
+  assert len(cycle.events) == 2
+  assert len(_added_logs(session)) == 1
+
+
+async def test_a_tp1_cycle_closes_when_the_last_holder_leaves(monkeypatch):
+  cycle = _cycle(status=BroadcastStatusEnum.TP1, actions="LONG,TP1")
+  await _close_last_holder(monkeypatch, cycle, [], latest_action="R_SL")
+
+  assert cycle.status == BroadcastStatusEnum.CLOSED
+  assert cycle.events[-1]["action"] == "R_SL"
+
+
+def _workers_closed_cycle(**overrides):
+  """A cycle the workers closed with an SL after a TP1."""
+  base = dict(
+    status=BroadcastStatusEnum.CLOSED,
+    actions="LONG,TP1,SL",
+    latest_action=SignalActionEnum.SL,
+    events=[
+      {"action": "LONG", "timestamp": "2026-01-01T00:00:00+00:00"},
+      {"action": "TP1", "timestamp": "2026-01-01T01:00:00+00:00"},
+      {"action": "SL", "source": "WORKERS", "timestamp": "2026-01-01T02:00:00+00:00"},
+    ],
+    last_seq=3,
+  )
+  base.update(overrides)
+  return _cycle(**base)
+
+
+async def test_a_late_holder_reopens_a_cycle_the_workers_closed(monkeypatch):
+  """An account offline at the signal gets it replayed on reconnect and opens
+  after every other account left: CLOSED is terminal, so without this the
+  header called the trade over while that account was in it."""
+  cycle = _workers_closed_cycle()
+  session = FakeSession(results=[[cycle], []])
+  await _record_worker(monkeypatch, session, worker_id="FOREX-MT5-87654321")
+
+  assert cycle.status == BroadcastStatusEnum.TP1
+  assert cycle.latest_action == SignalActionEnum.LONG
+  assert cycle.actions == "LONG,TP1,SL,LONG"
+  event = cycle.events[-1]
+  assert event["reopen"] is True
+  assert event["status"] == "TP1"
+  assert event["source"] == "WORKERS"
+  assert [entry.kind for entry in _added_logs(session)] == [
+    BroadcastLogKindEnum.EXECUTION,
+    BroadcastLogKindEnum.SIGNAL,
+  ]
+  assert cycle.last_seq == 5
+
+
+async def test_a_reopened_cycle_closes_again_when_its_holder_leaves(monkeypatch):
+  cycle = _workers_closed_cycle()
+  late = _worker(cycle)
+  await _record_worker(
+    monkeypatch, FakeSession(results=[[cycle], []]), worker_id=late.worker_id
+  )
+  assert cycle.status == BroadcastStatusEnum.TP1
+
+  late.latest_status = TradeStatusEnum.OPENED
+  closer = FakeSession(results=[[cycle], [late], []])
+  await _record_worker(
+    monkeypatch,
+    closer,
+    worker_id=late.worker_id,
+    latest_status=TradeStatusEnum.CLOSED,
+    latest_action="TP2",
+  )
+
+  assert cycle.status == BroadcastStatusEnum.CLOSED
+  assert cycle.events[-1]["action"] == "TP2"
+  assert cycle.events[-1]["source"] == "WORKERS"
+
+
+async def test_a_strategy_close_is_not_reopened(monkeypatch):
+  """A strategy exit or an operator FLAT is the trade's own end."""
+  cycle = _workers_closed_cycle(
+    events=[
+      {"action": "LONG", "timestamp": "2026-01-01T00:00:00+00:00"},
+      {"action": "SL", "timestamp": "2026-01-01T02:00:00+00:00"},
+    ],
+    actions="LONG,SL",
+    last_seq=2,
+  )
+  session = FakeSession(results=[[cycle], []])
+  await _record_worker(monkeypatch, session, worker_id="FOREX-MT5-87654321")
+
+  assert cycle.status == BroadcastStatusEnum.CLOSED
+  assert len(cycle.events) == 2
+
+
+async def test_a_strategy_exit_after_the_workers_close_is_final(monkeypatch):
+  cycle = _workers_closed_cycle()
+  cycle.events = [*cycle.events, {"action": "SL", "timestamp": "x"}]
+  session = FakeSession(results=[[cycle], []])
+  await _record_worker(monkeypatch, session, worker_id="FOREX-MT5-87654321")
+
+  assert cycle.status == BroadcastStatusEnum.CLOSED
+  assert len(cycle.events) == 4
+
+
+async def test_a_closing_report_never_reopens(monkeypatch):
+  cycle = _workers_closed_cycle()
+  session = FakeSession(results=[[cycle], []])
+  await _record_worker(
+    monkeypatch,
+    session,
+    worker_id="FOREX-MT5-87654321",
+    latest_status=TradeStatusEnum.REJECTED,
+    latest_action="REJECTED",
+  )
+
+  assert cycle.status == BroadcastStatusEnum.CLOSED
+  assert len(cycle.events) == 3
+
+
+async def test_a_redelivered_open_of_a_closed_account_does_not_reopen(monkeypatch):
+  """The account's own row is CLOSED, so its late OPENED is a downgrade."""
+  cycle = _workers_closed_cycle()
+  own = _worker(
+    cycle,
+    worker_id="FOREX-MT5-12345678",
+    latest_status=TradeStatusEnum.CLOSED,
+    latest_action="SL",
+  )
+  session = FakeSession(results=[[cycle], [own]])
+  await _record_worker(monkeypatch, session)
+
+  assert cycle.status == BroadcastStatusEnum.CLOSED
+  assert _added_logs(session) == []
+
+
+async def test_record_worker_execution_raises_on_a_database_error(monkeypatch):
+  """Swallowing it let the TRADE consumer ack a report whose write was lost,
+  leaving the account OPENED in the Workers table for good."""
+
+  class BrokenSession(FakeSession):
+    async def execute(self, stmt):
+      raise RuntimeError("connection reset")
+
+  with pytest.raises(RuntimeError):
+    await _record_worker(monkeypatch, BrokenSession(results=[]))
+
+
 # ── Write log claim / finish ────────────────────────────────────────
 
 
@@ -2064,6 +2345,92 @@ def _log(cycle_id, seq=1, **overrides) -> BroadcastMessageLog:
   )
   base.update(overrides)
   return BroadcastMessageLog(**base)
+
+
+def test_retry_backoff_doubles_up_to_the_cap():
+  assert retry_backoff_seconds(0) == 0
+  assert retry_backoff_seconds(1) == 30
+  assert retry_backoff_seconds(2) == 60
+  assert retry_backoff_seconds(4) == 240
+  assert retry_backoff_seconds(7) == 1800
+  assert retry_backoff_seconds(9) == 1800
+
+
+def test_retry_due_waits_out_the_backoff():
+  now = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+  assert _retry_due(0, now, now)
+  assert _retry_due(2, None, now)
+  assert not _retry_due(1, now - timedelta(seconds=29), now)
+  assert _retry_due(1, now - timedelta(seconds=30), now)
+  assert not _retry_due(3, now - timedelta(seconds=119), now)
+  assert _retry_due(3, now - timedelta(seconds=120), now)
+
+
+async def test_claim_pending_logs_skips_an_entry_still_backing_off(monkeypatch):
+  cycle = _cycle()
+  now = datetime.now(timezone.utc)
+  fresh = _log(cycle.id, 2)
+  backing_off = _log(cycle.id, 1, attempts=2, updatedAt=now)
+  session = FakeSession(results=[[cycle], [backing_off, fresh]])
+  _patch_session(monkeypatch, session)
+
+  claimed = await SqlAlchemyBroadcastMessageRepository().claim_pending_logs(
+    cycle.id, max_attempts=10
+  )
+
+  assert claimed == [fresh]
+  assert backing_off.status == BroadcastLogStatusEnum.PENDING
+  assert backing_off.attempts == 2
+
+
+async def test_list_cycles_skips_cycles_still_backing_off(monkeypatch):
+  now = datetime.now(timezone.utc)
+  waiting, due, stale = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+  rows = [
+    _log(waiting, attempts=1, updatedAt=now),
+    _log(due, attempts=1, updatedAt=now - timedelta(minutes=5)),
+    _log(due, seq=2),
+    _log(
+      stale,
+      status=BroadcastLogStatusEnum.SENDING,
+      attempts=1,
+      updatedAt=now - timedelta(minutes=5),
+    ),
+  ]
+  session = FakeSession(results=[rows])
+  _patch_session(monkeypatch, session)
+
+  repository = SqlAlchemyBroadcastMessageRepository()
+  cycle_ids = await repository.list_cycles_with_pending_logs(
+    max_attempts=10, stale_after_seconds=60
+  )
+
+  assert cycle_ids == [due, stale]
+
+
+async def test_list_cycles_honours_the_limit(monkeypatch):
+  rows = [_log(uuid.uuid4()) for _ in range(3)]
+  session = FakeSession(results=[rows])
+  _patch_session(monkeypatch, session)
+
+  repository = SqlAlchemyBroadcastMessageRepository()
+  cycle_ids = await repository.list_cycles_with_pending_logs(
+    max_attempts=10, stale_after_seconds=60, limit=2
+  )
+
+  assert cycle_ids == [rows[0].broadcast_message_id, rows[1].broadcast_message_id]
+
+
+async def test_list_cycles_reads_no_payloads(monkeypatch):
+  session = FakeSession(results=[[]])
+  _patch_session(monkeypatch, session)
+
+  await SqlAlchemyBroadcastMessageRepository().list_cycles_with_pending_logs(
+    max_attempts=10, stale_after_seconds=60
+  )
+
+  selected = {column.name for column in session.statements[0].selected_columns}
+  assert selected == {"broadcast_message_id", "status", "attempts", "updatedAt"}
 
 
 async def test_claim_pending_logs_marks_them_sending(monkeypatch):

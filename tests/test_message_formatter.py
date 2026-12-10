@@ -517,3 +517,46 @@ def test_blocked_message_contents():
   assert em.BLOCKED in msg
   assert "OANDA:XAUUSD" in msg
   assert "signal_blocked" in msg
+
+
+# ── A cycle reopened by a late holder ──────────────────────────────
+
+
+def _reopened_record():
+  reopen = dict(_event("LONG"), source="WORKERS", reopen=True, status="RUNNING")
+  return _record(
+    events=[_event(), dict(_event("SL"), source="WORKERS"), reopen],
+    status=BroadcastStatusEnum.RUNNING,
+  )
+
+
+def test_a_reopened_cycle_reads_running_again():
+  body = format_broadcast_message(_reopened_record())
+  assert body.splitlines()[0] == f"[{em.CYCLE_RUNNING}RUNNING]"
+
+
+def test_the_notices_follow_the_close_and_the_reopen():
+  record = _reopened_record()
+  assert format_broadcast_update_notice(record, 1).startswith(
+    f"[{em.CYCLE_CLOSED}CLOSED]"
+  )
+  assert format_broadcast_update_notice(record, 2).startswith(
+    f"[{em.CYCLE_RUNNING}RUNNING]"
+  )
+
+
+def test_a_reopen_is_labelled_rather_than_read_as_a_new_entry():
+  body = format_broadcast_message(_reopened_record())
+  assert "LONG reopened" in body
+  # The entry line in the position box is left as it was.
+  assert body.count("LONG reopened") == 1
+
+
+def test_the_reopen_notice_names_the_reopen():
+  notice = format_broadcast_update_notice(_reopened_record(), 2)
+  assert notice.splitlines()[1].endswith("LONG reopened")
+
+
+def test_a_plain_entry_is_not_labelled_reopened():
+  notice = format_broadcast_update_notice(_reopened_record(), 0)
+  assert "reopened" not in notice

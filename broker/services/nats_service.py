@@ -118,6 +118,7 @@ from broker.schemas.account_schema import (
   MarketTypeEnum,
   decompose_worker_id,
 )
+from broker.services.broadcast_service import BroadcastRecordError
 from broker.services.jetstream_service import JetStreamPullWorker, delivery_count
 from broker.services.account_settings_service import (
   parse_account_settings,
@@ -346,8 +347,28 @@ class TradeEventConsumer(JetStreamPullWorker):
     if self._signal_broadcast is not None:
       try:
         await self._signal_broadcast.record_execution(event, trade)
+      except BroadcastRecordError as exc:
+        # The cycle's Workers table — and whether the cycle closes — is
+        # rebuilt from what this write stores, so a report acked without it
+        # leaves the account reading OPENED for good. Redelivery is safe: the
+        # trade upsert refuses downgrades, a card edits only on a status
+        # change, and an unchanged worker status is dropped.
+        if deliveries <= 1:
+          log.exception(
+            "Failed to record execution on the broadcast cycle — left for "
+            "redelivery: %s",
+            exc,
+          )
+        else:
+          log.warning(
+            "Failed to record execution on the broadcast cycle (delivery %d): %s",
+            deliveries,
+            exc,
+          )
+        return TradeOutcome.RETRY
       except Exception as exc:
-        # Same rule: the execution table is a nicety on top of the TRADE row.
+        # Anything else is a bug in rendering-side code, not a lost write;
+        # retrying would not fix it, so the TRADE row stands.
         log.exception("Failed to record execution on the broadcast cycle: %s", exc)
 
     return TradeOutcome.PERSISTED
