@@ -42,6 +42,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A broadcast cycle now closes when the last worker holding it leaves the
+  trade.** The header went `CLOSED` only on a strategy exit or an operator
+  FLAT, and a strategy does not always send one — when MT5 hits the SL itself,
+  QTE sends nothing — so a closed position kept reading `[⏳RUNNING]` until an
+  admin FLAT swept it; 55 of 214 production cycles ended that way. When a
+  TRADE report takes the last account out of a `RUNNING` / `TP1` cycle that at
+  least one account took, the broker appends a closing event with
+  `"source": "WORKERS"` (`TP2` / `SL` / `R_SL` when every taker left that way,
+  `FLAT` otherwise, priced at the report's `closed_price`), so the header,
+  the Actions box and the reply notice follow in PRIVATE and PUBLIC chats
+  alike. A workers' close is the one close that can be undone: an account that
+  takes the trade afterwards (a worker that reconnects and gets the signal
+  replayed, a late OPENED) reopens it with a `"reopen": true` event that takes
+  the header back to `RUNNING` / `TP1`, while a strategy exit or an operator
+  FLAT stays final. See `docs/telegram.md`, "What closes a cycle".
+- **A Telegram rate limit can no longer drop a cycle's last event.** Every
+  notification and every 30-second sweep spent a delivery attempt, with no
+  backoff and no regard for a 429's `retry_after`, so a burst of rate limits —
+  an admin FLAT over 55 cycles produced one — used up an entry's five attempts
+  in about two minutes and left its message showing the trade as live for
+  good. `BroadcastNotifier` now honours `retry_after` per chat (every call to
+  that chat inside the window answers `FAILED` without reaching Telegram; the
+  other chats, and other owners' trade cards, carry on), the dispatcher hands
+  a pass back without counting the attempt when every chat it missed was
+  rate limited, failed entries back off (30 s doubling, capped at 30 min) and
+  get ten attempts instead of five. A chat inside its window logs its refused
+  calls at `debug` rather than one `WARNING` per call and per pass. The log
+  line for an `editMessageMedia` / `editMessageCaption` exception now names
+  the exception type, which a timeout's empty message used to hide.
+- **A reply notice refused after its edit landed is no longer lost.** The edit
+  moved the chat's `delivered_seq` forward and the entry was finished, so a
+  429 between the edit and its reply left that notice unsent until the cycle's
+  next event — and a close is usually its last. A notice held back by a 429
+  now keeps the entry pending (a rate-limited pass spends no attempt), and a
+  chat already showing the body gets only the missing reply on the next pass.
+  A reply refused for any other reason still lets the entry finish, so a chat
+  that never accepts replies cannot mark a delivered body `FAILED`, and waits
+  for the cycle's next event rather than being retried on every pass. The
+  chat row's `last_error` tells the two apart (`notice rate limited` /
+  `notice refused`).
+- **A failed write to the Workers table now retries the TRADE report instead
+  of losing it.** `record_worker_execution` logged and swallowed every database
+  error, and the TRADE consumer acked the report anyway, so one connection
+  blip on a closing report left the account reading `OPENED` for the life of
+  the cycle. The error now propagates as `BroadcastRecordError` and the report
+  is NAK-ed for redelivery, like a failed trade persist; the signal lookup
+  behind it (`get_by_id(..., raise_on_error=True)`) no longer turns a database
+  error into "no such signal" either.
 - **A redelivered worker report could advertise a closed position as live
   again.** `record_worker_execution` overwrote `broadcast_message_workers`
   with whatever TRADE event arrived last, with none of the forward-only
@@ -69,8 +117,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through the
   same write path a strategy `FLAT` takes: the header goes `[🏁CLOSED]` in
   PRIVATE and PUBLIC chats, the Actions box gets a `FLAT` line and a reply
-  notice is posted. Worker reports (`TERMINAL_CLOSED` and the like) still never
-  move the header. No schema or payload change. Cycles already stuck before
+  notice is posted. Worker reports (`TERMINAL_CLOSED` and the like) close it
+  too now, once no account holds the cycle — see the first entry above. No
+  schema or payload change. Cycles already stuck before
   this release are not backfilled.
 
 ## [1.3.0] - 2026-12-06

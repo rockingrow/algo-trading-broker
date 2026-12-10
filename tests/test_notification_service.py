@@ -1,10 +1,12 @@
 import asyncio
 
 import httpx
+import pytest
 
 from broker.services import notification_service as ns
 from broker.services.notification_service import (
   BroadcastNotifier,
+  EditOutcome,
   ChatTarget,
   QueuedNotifier,
   SendOutcome,
@@ -620,3 +622,159 @@ def _client_recorder(sink: list, status_code: int = 200, status_for=None):
       return _Resp(status_for(json) if status_for else status_code)
 
   return _Client
+
+
+# ── BroadcastNotifier: Telegram rate limits ─────────────────────────
+
+
+def _rate_limited_client(sink: list, body: dict | None):
+  """A fake AsyncClient whose every POST is answered 429 with *body*."""
+
+  class _Resp:
+    status_code = 429
+    text = '{"ok":false,"error_code":429}'
+
+    def json(self):
+      if body is None:
+        raise ValueError("not json")
+      return body
+
+  class _Client:
+    def __init__(self, *a, **k):
+      pass
+
+    async def __aenter__(self):
+      return self
+
+    async def __aexit__(self, *a):
+      return False
+
+    async def post(self, url, json=None, data=None, files=None):
+      sink.append(url)
+      return _Resp()
+
+  return _Client
+
+
+@pytest.fixture
+def broadcast_bot(monkeypatch):
+  monkeypatch.setattr(ns.settings.telegram, "ENABLED", True)
+  monkeypatch.setattr(ns.settings.telegram, "BOT_TOKEN", "tok")
+  clock = {"now": 1000.0}
+  monkeypatch.setattr(BroadcastNotifier, "clock", staticmethod(lambda: clock["now"]))
+  return clock
+
+
+async def test_a_429_opens_the_cooldown_telegram_asked_for(monkeypatch, broadcast_bot):
+  sent: list = []
+  monkeypatch.setattr(
+    httpx,
+    "AsyncClient",
+    _rate_limited_client(sent, {"ok": False, "parameters": {"retry_after": 15}}),
+  )
+  notifier = BroadcastNotifier()
+  target = ChatTarget("-100111")
+
+  outcome = await notifier.edit_message(target, "42", "body")
+
+  assert outcome is EditOutcome.FAILED
+  assert notifier.cooldown_remaining(target) == 15
+
+
+async def test_calls_inside_the_cooldown_never_reach_telegram(
+  monkeypatch, broadcast_bot
+):
+  """Each request inside the window is refused anyway and pushes it further
+  out, so the notifier answers FAILED itself until the window closes."""
+  sent: list = []
+  monkeypatch.setattr(
+    httpx,
+    "AsyncClient",
+    _rate_limited_client(sent, {"ok": False, "parameters": {"retry_after": 15}}),
+  )
+  notifier = BroadcastNotifier()
+  target = ChatTarget("-100111")
+  await notifier.send_message(target, "body")
+  assert len(sent) == 1
+
+  assert (await notifier.send_message(target, "body")).outcome is SendOutcome.FAILED
+  assert await notifier.reply_message(target, "42", "TP1") is SendOutcome.FAILED
+  assert await notifier.edit_message(target, "42", "body") is EditOutcome.FAILED
+  assert await notifier.edit_caption(target, "42", "body") is EditOutcome.FAILED
+  assert await notifier.edit_photo(target, "42", b"png", "body") is EditOutcome.FAILED
+  assert (await notifier.send_photo(target, b"png", "body")).outcome is (
+    SendOutcome.FAILED
+  )
+  assert len(sent) == 1
+
+  broadcast_bot["now"] += 15
+  assert notifier.cooldown_remaining(target) == 0
+  await notifier.edit_message(target, "42", "body")
+  assert len(sent) == 2
+
+
+async def test_a_429_in_one_chat_does_not_mute_the_others(monkeypatch, broadcast_bot):
+  """Telegram's limits are mostly per chat. A trade card is never retried, so
+  muting every owner's DM for one owner's 429 left their cards showing an open
+  trade for good."""
+  sent: list = []
+  monkeypatch.setattr(
+    httpx,
+    "AsyncClient",
+    _rate_limited_client(sent, {"ok": False, "parameters": {"retry_after": 15}}),
+  )
+  notifier = BroadcastNotifier()
+  busy, other = ChatTarget("111"), ChatTarget("222")
+
+  await notifier.edit_message(busy, "42", "body")
+  await notifier.edit_message(other, "43", "body")
+
+  assert len(sent) == 2
+  assert notifier.cooldown_remaining(busy) == 15
+
+
+async def test_topics_of_one_group_share_its_cooldown(monkeypatch, broadcast_bot):
+  monkeypatch.setattr(
+    httpx,
+    "AsyncClient",
+    _rate_limited_client([], {"ok": False, "parameters": {"retry_after": 15}}),
+  )
+  notifier = BroadcastNotifier()
+
+  await notifier.edit_message(ChatTarget("-100111", 4), "42", "body")
+
+  assert notifier.cooldown_remaining(ChatTarget("-100111", 924584)) == 15
+
+
+async def test_a_429_without_retry_after_waits_the_default(monkeypatch, broadcast_bot):
+  monkeypatch.setattr(httpx, "AsyncClient", _rate_limited_client([], None))
+  notifier = BroadcastNotifier()
+  target = ChatTarget("-100111")
+
+  await notifier.reply_message(target, "42", "TP1")
+
+  assert notifier.cooldown_remaining(target) == ns._DEFAULT_RETRY_AFTER_SECONDS
+
+
+async def test_an_absurd_retry_after_is_capped(monkeypatch, broadcast_bot):
+  monkeypatch.setattr(
+    httpx,
+    "AsyncClient",
+    _rate_limited_client([], {"parameters": {"retry_after": 86400}}),
+  )
+  notifier = BroadcastNotifier()
+  target = ChatTarget("-100111")
+
+  await notifier.edit_photo(target, "42", b"png", "body")
+
+  assert notifier.cooldown_remaining(target) == ns._MAX_RETRY_AFTER_SECONDS
+
+
+async def test_a_refusal_other_than_429_opens_no_cooldown(monkeypatch, broadcast_bot):
+  monkeypatch.setattr(httpx, "AsyncClient", _client_recorder([], status_code=400))
+  notifier = BroadcastNotifier()
+  target = ChatTarget("-100111")
+
+  await notifier.edit_message(target, "42", "body")
+
+  assert notifier.cooldown_remaining(target) == 0

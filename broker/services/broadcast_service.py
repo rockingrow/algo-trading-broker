@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -111,6 +112,12 @@ log = get_logger(__name__)
 #: history tells an operator close apart from the strategy's own FLAT.
 ADMIN_FLAT_SOURCE = "ADMIN"
 
+#: ``broadcast_message_chats.last_error`` of a chat whose body landed but whose
+#: reply notice a 429 held back: the one case retried without a new event.
+NOTICE_RATE_LIMITED = "notice rate limited"
+#: Same, for a notice refused for any other reason; it waits for the next event.
+NOTICE_REFUSED = "notice refused"
+
 
 class BroadcastRecordError(Exception):
   """A cycle change could not be written to the database.
@@ -119,7 +126,8 @@ class BroadcastRecordError(Exception):
   change: the Telegram body is re-rendered from the stored events on every
   later edit, so a write that is lost leaves the message wrong for the rest of
   the trade, with nothing to replay it from. The signal path treats it like a
-  failed persist and leans on JetStream redelivery.
+  failed persist and leans on JetStream redelivery; so does the TRADE path for
+  a worker's report (``SignalBroadcastService.record_execution``).
   """
 
 
@@ -279,11 +287,12 @@ class SignalBroadcastService:
     *single_cycle* for a one-position Exit) live in
     ``BroadcastMessageRepository.close_open_cycles``.
 
-    A cycle's header goes CLOSED from two sources only: a closing signal from
-    the strategy, and this. Worker reports never move it — they have their own
-    table in the private body. The FLAT has already gone out to the workers
-    when this runs, so a failure here is logged and swallowed rather than
-    turning a delivered close into an error for the operator.
+    A cycle's header goes CLOSED from three sources: a closing signal from the
+    strategy, this, and the report that takes the last holding worker out of
+    the cycle (``BroadcastMessageRepository.record_worker_execution``). The
+    FLAT has already gone out to the workers when this runs, so a failure here
+    is logged and swallowed rather than turning a delivered close into an
+    error for the operator.
     """
     if not settings.telegram.ENABLED:
       return 0
@@ -345,6 +354,13 @@ class SignalBroadcastService:
     cycle id directly, but ``PositionEvent`` has no field for it, so this stays
     the one link.) An event without a ``signal_id`` (a manual trade, a worker
     too old to echo it) has no cycle to update and is ignored.
+
+    Raises :class:`BroadcastRecordError` when the signal lookup or the write
+    fails, so the TRADE consumer NAKs the report instead of acking it: the
+    Workers table is rebuilt from these rows alone, and a lost closing report
+    left an account reading ``OPENED`` for good. The report that takes the last
+    holding account out also closes the cycle (see
+    ``BroadcastMessageRepository.record_worker_execution``).
     """
     if not settings.telegram.ENABLED or self._signals is None:
       return
@@ -356,26 +372,38 @@ class SignalBroadcastService:
       log.debug("Broadcast worker: unknown position status=%s", event.status)
       return
 
-    signal = await self._signals.get_by_id(event.signal_id)
+    try:
+      signal = await self._signals.get_by_id(event.signal_id, raise_on_error=True)
+    except Exception as exc:
+      raise BroadcastRecordError(
+        f"signal lookup failed signal_id={event.signal_id}: {exc}"
+      ) from exc
     if signal is None or not signal.signal_uxid:
       return
 
     market = _market_of(event, trade)
     gateway = event.gateway or (trade.gateway if trade is not None else None)
-    await self._repository.record_worker_execution(
-      symbol=signal.symbol,
-      strategy=signal.strategy,
-      signal_uxid=signal.signal_uxid,
-      worker_id=compose_worker_id(
-        market.value if market is not None else "", gateway or "", event.account_id
-      ),
-      account_id=event.account_id,
-      market=market,
-      gateway=gateway,
-      latest_status=latest_status,
-      latest_action=event.status,
-      reject_reason=event.reject_reason,
-    )
+    try:
+      await self._repository.record_worker_execution(
+        symbol=signal.symbol,
+        strategy=signal.strategy,
+        signal_uxid=signal.signal_uxid,
+        worker_id=compose_worker_id(
+          market.value if market is not None else "", gateway or "", event.account_id
+        ),
+        account_id=event.account_id,
+        market=market,
+        gateway=gateway,
+        latest_status=latest_status,
+        latest_action=event.status,
+        reject_reason=event.reject_reason,
+        closed_price=event.closed_price,
+      )
+    except Exception as exc:
+      raise BroadcastRecordError(
+        f"worker execution not recorded signal_uxid={signal.signal_uxid} "
+        f"account_id={event.account_id} status={event.status}: {exc}"
+      ) from exc
 
 
 def _market_of(event: PositionEvent, trade: Trade | None) -> MarketTypeEnum | None:
@@ -417,7 +445,7 @@ class BroadcastDispatcher:
     notifier: BroadcastNotifier | None = None,
     listener: PostgresChangeListener | None = None,
     private_chat_ids: list[str] | None = None,
-    max_attempts: int = 5,
+    max_attempts: int = 10,
     sweep_interval_seconds: float = 30.0,
     stale_after_seconds: int = 60,
     charts: ChartStore | None = None,
@@ -697,6 +725,30 @@ class BroadcastDispatcher:
           done = False
       return done
 
+  def _cooldown_remaining(self, chat: ChatTarget) -> float:
+    """Seconds left of Telegram's last 429 window for *chat*, 0 when none.
+
+    Read through ``getattr`` because a notifier double, or an older notifier,
+    may not keep one — those simply never cool down.
+    """
+    getter = getattr(self._notifier, "cooldown_remaining", None)
+    if not callable(getter):
+      return 0.0
+    try:
+      return max(0.0, float(getter(chat)))
+    except (TypeError, ValueError):
+      return 0.0
+
+  def _failure_level(self, chat: ChatTarget) -> int:
+    """Log level for a delivery to *chat* that did not land.
+
+    WARNING normally. DEBUG while the chat is inside a 429 window: the notifier
+    then refuses every call without reaching Telegram, the 429 that opened the
+    window was logged when it came back, and a WARNING per call and per pass
+    would bury the failures that are real.
+    """
+    return logging.DEBUG if self._cooldown_remaining(chat) > 0 else logging.WARNING
+
   async def _dispatch_locked(self, cycle_id: uuid.UUID) -> None:
     """Everything after the per-cycle lock is taken."""
     claimed = await self._repository.claim_pending_logs(
@@ -725,13 +777,23 @@ class BroadcastDispatcher:
       await self._park(view, log_ids, reason="no broadcast chats configured")
       return
 
-    ok = await self._deliver_all(view, targets, settings_values)
-    await self._repository.finish_logs(
-      log_ids,
-      delivered=ok,
-      error=None if ok else "delivery failed",
-      max_attempts=self._max_attempts,
-    )
+    ok, only_rate_limited = await self._deliver_all(view, targets, settings_values)
+    if not ok and only_rate_limited:
+      # A rate limit is Telegram saying "later", not a delivery that failed:
+      # hand the entries back without spending the attempt, so a burst of
+      # 429s cannot run a cycle's last event out of attempts and leave its
+      # message showing the trade as live. Only when *every* chat that missed
+      # out did so for a 429 — one that failed for any other reason (a bot
+      # removed from the chat) still spends the attempt, so it reaches FAILED
+      # instead of being retried for ever.
+      await self._repository.defer_logs(log_ids, reason="rate limited")
+    else:
+      await self._repository.finish_logs(
+        log_ids,
+        delivered=ok,
+        error=None if ok else "delivery failed",
+        max_attempts=self._max_attempts,
+      )
     await self._repository.mark_broadcast(cycle_id)
 
   async def _park(
@@ -837,9 +899,17 @@ class BroadcastDispatcher:
     view: BroadcastCycleView,
     targets: list[tuple[BroadcastAudienceEnum, ChatTarget]],
     settings_values: dict[str, str],
-  ) -> bool:
-    """Render per audience and push to every chat. True when all chats are up
-    to date (including chats that were already at this sequence)."""
+  ) -> tuple[bool, bool]:
+    """Render per audience and push to every chat.
+
+    Returns ``(ok, only_rate_limited)``: *ok* when all chats are up to date
+    (including chats that were already at this sequence), and
+    *only_rate_limited* when every chat that is not owes it to an open 429
+    window on that chat. A chat inside its window costs nothing to try — the
+    notifier refuses the call without reaching Telegram — so it is not
+    skipped here, which also lets a chat already at this sequence count as up
+    to date.
+    """
     seq = view.message.last_seq or 0
 
     bodies = self._render(view, settings_values, caption=False)
@@ -866,25 +936,29 @@ class BroadcastDispatcher:
       BroadcastAudienceEnum.PUBLIC: settings_values.get(PUBLIC_REPLY_NOTIFY_KEY) != "0",
     }
 
-    results = []
+    ok = True
+    only_rate_limited = True
     for audience, chat in targets:
-      results.append(
-        await self._deliver(
-          record_id=view.message.id,
-          audience=audience,
-          chat=chat,
-          text=bodies[audience],
-          seq=seq,
-          notices=notices,
-          existing=chats.get(_raw_id(chat)),
-          notify_enabled=reply_enabled[audience],
-          view=view,
-          caption=captions.get(audience),
-          image=image,
-          attached=attached.get(_raw_id(chat)),
-        )
+      delivered = await self._deliver(
+        record_id=view.message.id,
+        audience=audience,
+        chat=chat,
+        text=bodies[audience],
+        seq=seq,
+        notices=notices,
+        existing=chats.get(_raw_id(chat)),
+        notify_enabled=reply_enabled[audience],
+        view=view,
+        caption=captions.get(audience),
+        image=image,
+        attached=attached.get(_raw_id(chat)),
       )
-    return all(results)
+      if delivered:
+        continue
+      ok = False
+      if self._cooldown_remaining(chat) <= 0:
+        only_rate_limited = False
+    return ok, only_rate_limited
 
   async def _send(self, chat: ChatTarget, text: str) -> SendResult:
     """Post a new message, tolerating a notifier that only hands back an id.
@@ -947,8 +1021,15 @@ class BroadcastDispatcher:
     if existing is not None and (existing.delivered_seq or 0) >= seq:
       # Another dispatcher (or an earlier pass) already showed this chat a body
       # at least this new. Sending again would risk replacing it with an older
-      # render.
-      return True
+      # render — but a reply notice that pass could not post is still owed.
+      return await self._catch_up_notices(
+        record_id=record_id,
+        audience=audience,
+        chat=chat,
+        existing=existing,
+        notices=notices,
+        notify_enabled=notify_enabled,
+      )
 
     stored_chat_id = _raw_id(chat)
     message_id = getattr(existing, "message_id", None)
@@ -975,10 +1056,12 @@ class BroadcastDispatcher:
           message=text,
           delivered_seq=seq,
           notified_event_count=notified,
+          last_error=self._notice_error(chat, notified, len(notices)),
         )
-        return True
+        return self._notices_settled(chat, notified, len(notices))
       if outcome is EditOutcome.FAILED:
-        log.warning(
+        log.log(
+          self._failure_level(chat),
           "Broadcast edit failed chat_id=%s message_id=%s — retrying next pass",
           chat.label,
           message_id,
@@ -1009,7 +1092,11 @@ class BroadcastDispatcher:
       if outcome is SendOutcome.FAILED:
         # The cycle matters more than its picture: post the text, and let the
         # next attach turn it into a photo.
-        log.warning("Broadcast photo refused chat_id=%s — posting text", chat.label)
+        log.log(
+          self._failure_level(chat),
+          "Broadcast photo refused chat_id=%s — posting text",
+          chat.label,
+        )
       else:
         text = caption
     if not sent_photo:
@@ -1052,7 +1139,7 @@ class BroadcastDispatcher:
         message=None,
         last_error="send failed",
       )
-      log.warning("Broadcast send failed chat_id=%s", chat.label)
+      log.log(self._failure_level(chat), "Broadcast send failed chat_id=%s", chat.label)
       return False
 
     await self._repository.upsert_chat(
@@ -1101,7 +1188,8 @@ class BroadcastDispatcher:
         return outcome, caption, None
       # The picture was refused, not the cycle: the body still goes out below,
       # and ``attach_chart`` (or the next pass) tries the picture again.
-      log.warning(
+      log.log(
+        self._failure_level(chat),
         "Chart refused chat_id=%s message_id=%s — updating the body only",
         chat.label,
         message_id,
@@ -1121,6 +1209,85 @@ class BroadcastDispatcher:
       outcome = await self._notifier.edit_caption(chat, message_id, caption)
       return outcome, caption, UNKNOWN_ATTACHMENT
     return outcome, text, None
+
+  async def _catch_up_notices(
+    self,
+    *,
+    record_id: uuid.UUID,
+    audience: BroadcastAudienceEnum,
+    chat: ChatTarget,
+    existing,
+    notices: list[str | None],
+    notify_enabled: bool,
+  ) -> bool:
+    """Post the reply notices owed to a chat that already shows the body.
+
+    An edit that lands moves ``delivered_seq`` forward even when the reply
+    notice after it is refused (a 429 between the two calls), and from then on
+    ``_deliver`` sees the chat as up to date. This is the retry for that
+    notice; :meth:`_notices_settled` decides whether one still owed holds the
+    entry.
+
+    Only a notice a 429 held back is retried here — the chat row says so
+    (``last_error``, see :meth:`_notice_error`). One refused for another
+    reason waits for the cycle's next event: retrying it here would cost a
+    Telegram call and a WARNING on every pass of the cycle, including the
+    passes that only retry *another* chat's rate-limited delivery.
+    """
+    message_id = getattr(existing, "message_id", None)
+    already_notified = getattr(existing, "notified_event_count", None)
+    if not message_id or already_notified is None:
+      return True
+    if already_notified >= len(notices):
+      return True
+    if getattr(existing, "last_error", None) != NOTICE_RATE_LIMITED:
+      return True
+    notified = await self._notify_updates(
+      chat=chat,
+      message_id=message_id,
+      notices=notices,
+      already_notified=already_notified,
+      enabled=notify_enabled,
+    )
+    await self._repository.upsert_chat(
+      record_id,
+      audience=audience,
+      chat_id=_raw_id(chat),
+      message_id=None,
+      message=None,
+      notified_event_count=notified,
+      last_error=self._notice_error(chat, notified, len(notices)),
+    )
+    return self._notices_settled(chat, notified, len(notices))
+
+  def _notice_error(self, chat: ChatTarget, notified: int, total: int) -> str | None:
+    """The chat row's ``last_error`` after a body landed and its notices ran.
+
+    None when every notice is out; :data:`NOTICE_RATE_LIMITED` when a 429 held
+    one back, which is what lets :meth:`_catch_up_notices` retry it without a
+    new event; :data:`NOTICE_REFUSED` otherwise.
+    """
+    if notified >= total:
+      return None
+    if self._cooldown_remaining(chat) > 0:
+      return NOTICE_RATE_LIMITED
+    return NOTICE_REFUSED
+
+  def _notices_settled(self, chat: ChatTarget, notified: int, total: int) -> bool:
+    """Whether a chat whose body is up to date lets its write-log entry finish.
+
+    True once every notice is out. A notice held back by a 429 keeps the entry
+    pending instead: finishing it would leave that notice unsent until the
+    cycle's next event, and a close is usually its last — while a rate-limited
+    pass costs no attempt, so holding it is free. A notice refused for any
+    other reason does not hold the entry: a chat that takes edits but never
+    replies (a closed topic, a bot without the right) would otherwise run
+    every event out of attempts and mark a delivered body FAILED. That notice
+    is retried with the cycle's next event, as before.
+    """
+    if notified >= total:
+      return True
+    return self._cooldown_remaining(chat) <= 0
 
   async def _notify_updates(
     self,
@@ -1159,7 +1326,8 @@ class BroadcastDispatcher:
         continue
       outcome = await self._notifier.reply_message(chat, message_id, notice)
       if outcome is SendOutcome.FAILED:
-        log.warning(
+        log.log(
+          self._failure_level(chat),
           "Broadcast notice failed chat_id=%s message_id=%s — retrying next pass",
           chat.label,
           message_id,

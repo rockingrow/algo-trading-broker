@@ -81,6 +81,8 @@ class FakeBroadcastRepository:
     self.marked: list[uuid.UUID] = []
     self.fail_record = False
     self.fail_close = False
+    self.fail_worker = False
+    self.closed_prices: list = []
     self.close_calls: list[dict] = []
 
   # -- writers --
@@ -155,7 +157,11 @@ class FakeBroadcastRepository:
     latest_action=None,
     reject_reason=None,
     event_at=None,
+    closed_price=None,
   ):
+    if self.fail_worker:
+      raise RuntimeError("db down")
+    self.closed_prices.append(closed_price)
     cycle = self.cycles.get((symbol, strategy, signal_uxid))
     if cycle is None:
       return None
@@ -429,12 +435,17 @@ class FakeSettingRepository:
 class FakeSignalRepository:
   """Only ``get_by_id`` matters here: it is how a TRADE event finds its cycle."""
 
-  def __init__(self, rows: dict | None = None):
+  def __init__(self, rows: dict | None = None, *, fail: bool = False):
     self.rows = rows if rows is not None else {}
     self.lookups: list[str] = []
+    self.raise_on_error: list[bool] = []
+    self.fail = fail
 
-  async def get_by_id(self, signal_id):
+  async def get_by_id(self, signal_id, *, raise_on_error=False):
     self.lookups.append(signal_id)
+    self.raise_on_error.append(raise_on_error)
+    if self.fail:
+      raise RuntimeError("db down")
     return self.rows.get(signal_id)
 
 
@@ -878,6 +889,137 @@ async def test_a_failed_notice_is_retried_on_the_next_pass():
   await dispatcher.dispatch(cycle.id)
   assert [text for _, _, text in channel.replied][-1].endswith(f"{em.TP1} TP1")
   assert repo.chats[cycle.id]["-100"].notified_event_count == 2
+
+
+class ReplyLimitedTelegram(FakeTelegram):
+  """Edits land; while ``limit_replies`` is on, a reply hits a 429 and opens
+  that chat's window, the way ``BroadcastNotifier`` does."""
+
+  def __init__(self):
+    super().__init__()
+    self.limit_replies = True
+    self.cooling: set[str] = set()
+
+  def cooldown_remaining(self, chat):
+    return 15.0 if chat.chat_id in self.cooling else 0.0
+
+  async def reply_message(self, chat, reply_to_message_id, text):
+    if self.limit_replies:
+      self.cooling.add(chat.chat_id)
+      return SendOutcome.FAILED
+    return await super().reply_message(chat, reply_to_message_id, text)
+
+  def window_closes(self):
+    self.limit_replies = False
+    self.cooling.clear()
+
+
+async def _cycle_with_a_rate_limited_notice(channel):
+  """TP1 edited into the message, its reply refused by a 429."""
+  writer, repo = _notice_writer()
+  dispatcher, _ = _dispatcher(repo, telegram=channel)
+  channel.limit_replies = False
+  await writer.broadcast(_payload())
+  cycle = _only_cycle(repo)
+  await dispatcher.dispatch(cycle.id)
+  channel.limit_replies = True
+  await writer.broadcast(_payload(action=SignalActionEnum.TP1))
+  await dispatcher.dispatch(cycle.id)
+  return repo, cycle
+
+
+async def test_a_notice_rate_limited_after_its_edit_is_retried_without_a_new_event():
+  """The edit landed and moved ``delivered_seq`` on, then the reply hit a 429.
+  The chat used to count as up to date from then on, so the notice waited for
+  an event that, after a close, never comes."""
+  channel = ReplyLimitedTelegram()
+  repo, cycle = await _cycle_with_a_rate_limited_notice(channel)
+
+  held = _latest_log(repo)
+  assert held.status == BroadcastLogStatusEnum.PENDING
+  assert held.attempts == 0
+  edits = len(channel.edited)
+  channel.window_closes()
+  dispatcher, _ = _dispatcher(repo, telegram=channel)
+  await dispatcher.dispatch(cycle.id)
+
+  assert [text for _, _, text in channel.replied][-1].endswith(f"{em.TP1} TP1")
+  assert repo.chats[cycle.id]["-100"].notified_event_count == 2
+  # Only the notice is owed: the body already on screen is not edited again.
+  assert len(channel.edited) == edits
+  assert _latest_log(repo).status == BroadcastLogStatusEnum.DELIVERED
+
+
+async def test_a_chat_that_refuses_replies_does_not_fail_a_delivered_body():
+  """A refusal that is not a 429 (a closed topic, a bot without the right to
+  reply) does not hold the entry: it would run every event out of attempts
+  and mark a body that reached the chat as FAILED."""
+  writer, repo = _notice_writer()
+  channel = FakeTelegram(reply_outcome=SendOutcome.FAILED)
+  dispatcher, _ = _dispatcher(repo, telegram=channel)
+
+  await writer.broadcast(_payload())
+  cycle = _only_cycle(repo)
+  await dispatcher.dispatch(cycle.id)
+  await writer.broadcast(_payload(action=SignalActionEnum.TP1))
+  await dispatcher.dispatch(cycle.id)
+
+  assert _latest_log(repo).status == BroadcastLogStatusEnum.DELIVERED
+  assert repo.chats[cycle.id]["-100"].notified_event_count == 1
+
+
+async def test_a_refused_notice_is_not_retried_on_every_pass():
+  """A chat that refused a reply for a reason other than a 429 is not asked
+  again by passes that only retry *another* chat's rate-limited delivery."""
+  writer, repo = _notice_writer()
+  channel = CoolingTelegram()
+  dispatcher, _ = _dispatcher(repo, private=("-100", "-200"), telegram=channel)
+  await writer.broadcast(_payload())
+  cycle = _only_cycle(repo)
+  await dispatcher.dispatch(cycle.id)
+
+  channel.reply_outcome = SendOutcome.FAILED
+  await writer.broadcast(_payload(action=SignalActionEnum.TP1))
+  await dispatcher.dispatch(cycle.id)
+  assert repo.chats[cycle.id]["-100"].last_error == bs.NOTICE_REFUSED
+
+  # -200's next delivery hits a 429 and keeps the cycle's entry pending.
+  await writer.broadcast(_payload(action=SignalActionEnum.TP2))
+  repo.chats[cycle.id]["-100"].delivered_seq = cycle.last_seq
+  channel.cooling.add("-200")
+  replies = len(channel.replied)
+  await dispatcher.dispatch(cycle.id)
+  await dispatcher.dispatch(cycle.id)
+
+  assert len(channel.replied) == replies
+  assert _latest_log(repo).status == BroadcastLogStatusEnum.PENDING
+
+
+async def test_a_rate_limited_notice_is_marked_on_the_chat_row():
+  channel = ReplyLimitedTelegram()
+  repo, cycle = await _cycle_with_a_rate_limited_notice(channel)
+  assert repo.chats[cycle.id]["-100"].last_error == bs.NOTICE_RATE_LIMITED
+
+  channel.window_closes()
+  dispatcher, _ = _dispatcher(repo, telegram=channel)
+  await dispatcher.dispatch(cycle.id)
+  assert repo.chats[cycle.id]["-100"].last_error is None
+
+
+async def test_turning_notices_off_settles_an_owed_notice():
+  channel = ReplyLimitedTelegram()
+  repo, cycle = await _cycle_with_a_rate_limited_notice(channel)
+  replies = len(channel.replied)
+
+  channel.cooling.clear()
+  quiet, _ = _dispatcher(
+    repo, telegram=channel, settings_values={PRIVATE_REPLY_NOTIFY_KEY: "0"}
+  )
+  await quiet.dispatch(cycle.id)
+
+  assert len(channel.replied) == replies
+  assert repo.chats[cycle.id]["-100"].notified_event_count == 2
+  assert _latest_log(repo).status == BroadcastLogStatusEnum.DELIVERED
 
 
 async def test_a_notice_that_timed_out_is_not_posted_again():
@@ -1746,3 +1888,184 @@ async def test_single_cycle_flat_closes_the_only_matching_cycle():
 
   assert closed == 1
   assert repo.close_calls[-1]["single_cycle"] is True
+
+
+# ── Writer: a lost worker write is a retry, not an ack ─────────────
+
+
+async def test_record_execution_reads_the_signal_strictly():
+  signals = FakeSignalRepository({"sig-1": _signal_row()})
+  writer, repo = _writer(signals=signals)
+  await writer.broadcast(_payload())
+
+  await writer.record_execution(_trade_event())
+
+  # "Could not look" must not read as "no such signal": that is how a closing
+  # report used to be dropped with the account left showing OPENED.
+  assert signals.raise_on_error == [True]
+
+
+async def test_record_execution_raises_when_the_signal_lookup_fails():
+  writer, _ = _writer(signals=FakeSignalRepository(fail=True))
+
+  with pytest.raises(BroadcastRecordError):
+    await writer.record_execution(_trade_event())
+
+
+async def test_record_execution_raises_when_the_worker_write_fails():
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  repo.fail_worker = True
+
+  with pytest.raises(BroadcastRecordError):
+    await writer.record_execution(_trade_event(status="TERMINAL_CLOSED"))
+
+
+async def test_record_execution_passes_the_close_price_through():
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+
+  await writer.record_execution(
+    _trade_event(status="SL", event="UPDATED", closed_price=95.5)
+  )
+
+  assert repo.closed_prices == [95.5]
+
+
+# ── Dispatcher: Telegram rate limits ───────────────────────────────
+
+
+class CoolingTelegram(FakeTelegram):
+  """A notifier with per-chat 429 windows, like the real one.
+
+  ``rate_limit_on_edit`` names the chats whose first edit opens a window;
+  inside a window every edit is refused without being recorded as sent.
+  """
+
+  def __init__(
+    self,
+    *,
+    rate_limit_on_edit=(),
+    cooling=(),
+    edit_outcome: EditOutcome = EditOutcome.OK,
+  ):
+    super().__init__(edit_outcome=edit_outcome)
+    self.rate_limit_on_edit = set(rate_limit_on_edit)
+    self.cooling = set(cooling)
+    self.calls: list[str] = []
+
+  def cooldown_remaining(self, chat):
+    return 15.0 if chat.chat_id in self.cooling else 0.0
+
+  async def edit_message(self, chat, message_id, text):
+    self.calls.append(chat.chat_id)
+    if chat.chat_id in self.cooling:
+      return EditOutcome.FAILED
+    if chat.chat_id in self.rate_limit_on_edit:
+      self.cooling.add(chat.chat_id)
+      return EditOutcome.FAILED
+    return await super().edit_message(chat, message_id, text)
+
+
+async def _cycle_with_messages(chats=("-100", "-200")):
+  """A recorded cycle already posted to *chats*, with one pending change."""
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  cycle = _only_cycle(repo)
+  dispatcher, _ = _dispatcher(repo, private=chats)
+  await dispatcher.dispatch(cycle.id)
+  await writer.broadcast(_payload(action=SignalActionEnum.TP1))
+  return repo, cycle
+
+
+def _latest_log(repo):
+  return max(repo.logs, key=lambda entry: entry.seq)
+
+
+async def test_a_rate_limited_pass_spends_no_attempt():
+  repo, cycle = await _cycle_with_messages()
+  telegram = CoolingTelegram(rate_limit_on_edit={"-100"})
+  dispatcher, _ = _dispatcher(repo, private=("-100", "-200"), telegram=telegram)
+
+  await dispatcher.dispatch(cycle.id)
+
+  # The 429 on -100 is Telegram saying "later": the entry goes back to
+  # PENDING with its attempt rolled back, while -200 was delivered.
+  latest = _latest_log(repo)
+  assert latest.status == BroadcastLogStatusEnum.PENDING
+  assert latest.attempts == 0
+  assert latest.last_error == "rate limited"
+  assert [chat for chat, _, _ in telegram.edited] == ["-200"]
+
+
+async def test_a_429_in_one_chat_does_not_hold_back_the_others():
+  repo, cycle = await _cycle_with_messages()
+  telegram = CoolingTelegram(cooling={"-100"})
+  dispatcher, _ = _dispatcher(repo, private=("-100", "-200"), telegram=telegram)
+
+  await dispatcher.dispatch(cycle.id)
+
+  assert [chat for chat, _, _ in telegram.edited] == ["-200"]
+  assert repo.chats[cycle.id]["-200"].delivered_seq == cycle.last_seq
+  assert repo.chats[cycle.id]["-100"].delivered_seq < cycle.last_seq
+
+
+async def test_a_rate_limit_does_not_hide_a_real_failure():
+  """A chat that fails for another reason (the bot was removed from it) must
+  still spend the attempt, or the entry is retried for ever and never FAILED."""
+  repo, cycle = await _cycle_with_messages()
+  telegram = CoolingTelegram(cooling={"-100"}, edit_outcome=EditOutcome.FAILED)
+  dispatcher, _ = _dispatcher(repo, private=("-100", "-200"), telegram=telegram)
+
+  await dispatcher.dispatch(cycle.id)
+
+  latest = _latest_log(repo)
+  assert latest.attempts == 1
+  assert latest.last_error == "delivery failed"
+
+
+async def test_a_failure_without_a_rate_limit_still_spends_the_attempt():
+  repo, cycle = await _cycle_with_messages()
+  telegram = CoolingTelegram(edit_outcome=EditOutcome.FAILED)
+  dispatcher, _ = _dispatcher(repo, private=("-100", "-200"), telegram=telegram)
+
+  await dispatcher.dispatch(cycle.id)
+
+  latest = _latest_log(repo)
+  assert latest.status == BroadcastLogStatusEnum.PENDING
+  assert latest.attempts == 1
+  assert latest.last_error == "delivery failed"
+
+
+async def test_a_chat_inside_its_window_logs_its_misses_at_debug(monkeypatch):
+  """The notifier refuses a cooling chat without reaching Telegram, so each
+  refused call is expected: a WARNING per call and per pass buried the real
+  failures in production."""
+  repo, cycle = await _cycle_with_messages()
+  telegram = CoolingTelegram(cooling={"-100"})
+  dispatcher, _ = _dispatcher(repo, private=("-100", "-200"), telegram=telegram)
+  levels: list[tuple[int, str]] = []
+  monkeypatch.setattr(
+    bs.log, "log", lambda level, message, *args: levels.append((level, message))
+  )
+
+  await dispatcher.dispatch(cycle.id)
+
+  assert levels and all(level == bs.logging.DEBUG for level, _ in levels)
+
+
+async def test_a_real_miss_is_still_a_warning(monkeypatch):
+  repo, cycle = await _cycle_with_messages()
+  telegram = CoolingTelegram(edit_outcome=EditOutcome.FAILED)
+  dispatcher, _ = _dispatcher(repo, private=("-100",), telegram=telegram)
+  levels: list[int] = []
+  monkeypatch.setattr(bs.log, "log", lambda level, *args: levels.append(level))
+
+  await dispatcher.dispatch(cycle.id)
+
+  assert levels == [bs.logging.WARNING]
+
+
+def test_the_dispatcher_gives_an_event_ten_attempts():
+  dispatcher, _ = _dispatcher(FakeBroadcastRepository())
+  assert dispatcher._max_attempts == 10

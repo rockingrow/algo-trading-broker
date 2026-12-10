@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,7 +20,15 @@ from broker.db.models import (
   BroadcastMessageLog,
   BroadcastMessageWorker,
 )
-from broker.domain.broadcast_status import merge_status, status_for_action
+from broker.domain.broadcast_status import (
+  REOPEN_KEY,
+  WORKERS_CLOSE_SOURCE,
+  closing_action_for_workers,
+  fold_status,
+  is_reopen_event,
+  merge_status,
+  status_for_action,
+)
 from broker.domain.trade_status import TradeStatusPolicy
 from broker.db.repository import _session
 from broker.logger import get_logger
@@ -290,6 +298,7 @@ class SqlAlchemyBroadcastMessageRepository:
     latest_action: str | None = None,
     reject_reason: str | None = None,
     event_at: datetime | None = None,
+    closed_price: float | None = None,
   ) -> BroadcastMessage | None:
     """Record that *worker_id* executed the cycle, and log the change.
 
@@ -298,116 +307,268 @@ class SqlAlchemyBroadcastMessageRepository:
     for a signal that was never broadcast (Telegram off at the time, an older signal
     predating the cycle tables), and that is not an error.
 
+    A database error is **raised**, not logged and swallowed. The TRADE
+    consumer acks a report once this returns, and the Workers table is rebuilt
+    from these rows alone: a write lost to a connection blip on the closing
+    report left the account showing ``OPENED`` for the rest of the cycle's
+    life, with nothing to replay it from. Raising lets the consumer NAK the
+    report so JetStream delivers it again.
+
     A repeat of the status a worker already showed is dropped without touching
     ``last_seq``: TRADE events are chatty, and re-rendering an identical table
     would spend a Telegram edit per event for no visible change. So is a
     report that would move the row *backwards* through the trade lifecycle —
     the row holds current state, and a redelivered older report must not
     advertise a closed position as live again.
+
+    When this report takes the last holding account out of a cycle that is
+    still open, the cycle is closed too (see :meth:`_close_if_workers_out`).
+    *closed_price* is the price that report closed at, shown on that line.
     """
-    try:
-      async with _session.get_session() as session:
-        row = await self._locked_cycle(session, symbol, strategy, signal_uxid)
-        if row is None:
-          return None
+    async with _session.get_session() as session:
+      row = await self._locked_cycle(session, symbol, strategy, signal_uxid)
+      if row is None:
+        return None
 
-        result = await session.execute(
-          select(BroadcastMessageWorker).where(
-            BroadcastMessageWorker.broadcast_message_id == row.id,
-            BroadcastMessageWorker.worker_id == worker_id,
-          )
+      result = await session.execute(
+        select(BroadcastMessageWorker).where(
+          BroadcastMessageWorker.broadcast_message_id == row.id,
+          BroadcastMessageWorker.worker_id == worker_id,
         )
-        worker: Optional[BroadcastMessageWorker] = result.scalars().first()
-        now = event_at or datetime.now(timezone.utc)
+      )
+      worker: Optional[BroadcastMessageWorker] = result.scalars().first()
+      now = event_at or datetime.now(timezone.utc)
 
-        if worker is not None:
-          unchanged = (
-            worker.latest_status == latest_status
-            and worker.latest_action == latest_action
+      if worker is not None:
+        unchanged = (
+          worker.latest_status == latest_status
+          and worker.latest_action == latest_action
+        )
+        if unchanged:
+          return row
+        # The row's lifecycle only runs forward, the way the cycle's own
+        # header does (``merge_status``) and the way the trade row does
+        # (``TradeRepository.upsert_by_position_event``). A TRADE report
+        # NAK-ed and redelivered after a later one landed would otherwise
+        # take the account's Status column back to OPENED while the trade is
+        # out, and a rejection arriving after the account took the cycle
+        # would both deny it ever held the position and drop it out of an
+        # operator FLAT's scope (``close_open_cycles``).
+        if _STATUS_POLICY.is_downgrade(latest_status, worker.latest_status):
+          log.debug(
+            "broadcast worker report ignored as a downgrade symbol=%s "
+            "strategy=%s signal_uxid=%s worker_id=%s %s -> %s",
+            symbol,
+            strategy,
+            signal_uxid,
+            worker_id,
+            worker.latest_status,
+            latest_status,
           )
-          if unchanged:
-            return row
-          # The row's lifecycle only runs forward, the way the cycle's own
-          # header does (``merge_status``) and the way the trade row does
-          # (``TradeRepository.upsert_by_position_event``). A TRADE report
-          # NAK-ed and redelivered after a later one landed would otherwise
-          # take the account's Status column back to OPENED while the trade is
-          # out, and a rejection arriving after the account took the cycle
-          # would both deny it ever held the position and drop it out of an
-          # operator FLAT's scope (``close_open_cycles``).
-          if _STATUS_POLICY.is_downgrade(latest_status, worker.latest_status):
-            log.debug(
-              "broadcast worker report ignored as a downgrade symbol=%s "
-              "strategy=%s signal_uxid=%s worker_id=%s %s -> %s",
-              symbol,
-              strategy,
-              signal_uxid,
-              worker_id,
-              worker.latest_status,
-              latest_status,
-            )
-            return row
-          worker.latest_status = latest_status
-          worker.latest_action = latest_action
-          worker.reject_reason = reject_reason
-          worker.last_event_at = now
-          if market is not None:
-            worker.market = market
-          if gateway is not None:
-            worker.gateway = gateway
-        else:
-          session.add(
-            BroadcastMessageWorker(
-              id=uuid.uuid4(),
-              broadcast_message_id=row.id,
-              worker_id=worker_id,
-              account_id=account_id,
-              market=market,
-              gateway=gateway,
-              latest_status=latest_status,
-              latest_action=latest_action,
-              reject_reason=reject_reason,
-              last_event_at=now,
-            )
-          )
+          return row
+        worker.latest_status = latest_status
+        worker.latest_action = latest_action
+        worker.reject_reason = reject_reason
+        worker.last_event_at = now
+        if market is not None:
+          worker.market = market
+        if gateway is not None:
+          worker.gateway = gateway
+      else:
+        worker = BroadcastMessageWorker(
+          id=uuid.uuid4(),
+          broadcast_message_id=row.id,
+          worker_id=worker_id,
+          account_id=account_id,
+          market=market,
+          gateway=gateway,
+          latest_status=latest_status,
+          latest_action=latest_action,
+          reject_reason=reject_reason,
+          last_event_at=now,
+        )
+        session.add(worker)
 
-        row.last_seq = (row.last_seq or 0) + 1
-        session.add(
-          _log_entry(
-            row,
-            seq=row.last_seq,
-            kind=BroadcastLogKindEnum.EXECUTION,
-            payload={
-              "worker_id": worker_id,
-              "account_id": account_id,
-              "status": getattr(latest_status, "value", str(latest_status)),
-              "action": latest_action,
-            },
-          )
+      row.last_seq = (row.last_seq or 0) + 1
+      session.add(
+        _log_entry(
+          row,
+          seq=row.last_seq,
+          kind=BroadcastLogKindEnum.EXECUTION,
+          payload={
+            "worker_id": worker_id,
+            "account_id": account_id,
+            "status": getattr(latest_status, "value", str(latest_status)),
+            "action": latest_action,
+          },
         )
-        await session.flush()
-        await session.refresh(row)
-        log.debug(
-          "broadcast worker recorded symbol=%s strategy=%s signal_uxid=%s "
-          "worker_id=%s status=%s",
-          symbol,
-          strategy,
-          signal_uxid,
-          worker_id,
-          latest_status,
-        )
-        return row
-    except Exception as exc:
-      log.exception(
-        "Failed to record broadcast worker symbol=%s strategy=%s signal_uxid=%s "
-        "worker_id=%s: %s",
+      )
+      self._reopen_for_late_holder(session, row, worker, now=now)
+      await self._close_if_workers_out(
+        session, row, worker, closed_price=closed_price, now=now
+      )
+      await session.flush()
+      await session.refresh(row)
+      log.debug(
+        "broadcast worker recorded symbol=%s strategy=%s signal_uxid=%s "
+        "worker_id=%s status=%s",
         symbol,
         strategy,
         signal_uxid,
         worker_id,
-        exc,
+        latest_status,
       )
-      return None
+      return row
+
+  def _reopen_for_late_holder(
+    self,
+    session: AsyncSession,
+    row: BroadcastMessage,
+    worker: BroadcastMessageWorker,
+    *,
+    now: datetime,
+  ) -> None:
+    """Undo a workers' close when *worker* now holds the cycle.
+
+    The workers' close is decided from the accounts that have reported so
+    far, and an account can take the trade after the others left it: a
+    worker that was offline gets the signal replayed in its
+    ``WORKER_CONNECTED_ACK`` and opens hours later, or its OPENED report is
+    NAK-ed and lands after another account's close. Left CLOSED — which is
+    terminal — the header and the PUBLIC channel would call the trade over
+    while that account is in it, and an account-scoped FLAT would skip the
+    cycle (it only closes ``RUNNING`` / ``TP1``).
+
+    Only a close the workers made is undone, and only while it is the cycle's
+    last event: a strategy exit or an operator FLAT is the trade's own end and
+    stays final. The cycle goes back to the status its events had before the
+    close, through an event of its own, so the body and the reply notices are
+    still rebuilt from ``events`` alone and every chat is told the trade is
+    live again. A redelivered OPENED of an account that has already closed is
+    not a late holder: ``record_worker_execution`` drops it as a downgrade
+    before this runs.
+    """
+    if worker.latest_status not in _HOLDING_STATUSES:
+      return
+    if row.status != BroadcastStatusEnum.CLOSED:
+      return
+    events = [event for event in (row.events or []) if isinstance(event, dict)]
+    if len(events) < 2:
+      return
+    last = events[-1]
+    if last.get("source") != WORKERS_CLOSE_SOURCE or is_reopen_event(last):
+      return
+    try:
+      entry = SignalActionEnum(events[0].get("action"))
+    except ValueError:
+      return
+    restored = fold_status(events[:-1]) or BroadcastStatusEnum.RUNNING
+    if restored == BroadcastStatusEnum.CLOSED:
+      return
+    _append_event(
+      session,
+      row,
+      entry,
+      {
+        "signal_id": None,
+        "action": entry.value,
+        "source": WORKERS_CLOSE_SOURCE,
+        REOPEN_KEY: True,
+        "status": restored.value,
+        "price": None,
+        "quantity": None,
+        "sl": None,
+        "tp1": None,
+        "tp2": None,
+        "risk_percent": None,
+        "timestamp": now.isoformat(),
+        "attempt": None,
+      },
+      status=restored,
+    )
+    log.info(
+      "broadcast cycle reopened by a late holder symbol=%s strategy=%s "
+      "signal_uxid=%s worker_id=%s status=%s",
+      row.symbol,
+      row.strategy,
+      row.signal_uxid,
+      worker.worker_id,
+      restored.value,
+    )
+
+  async def _close_if_workers_out(
+    self,
+    session: AsyncSession,
+    row: BroadcastMessage,
+    worker: BroadcastMessageWorker,
+    *,
+    closed_price: float | None,
+    now: datetime,
+  ) -> None:
+    """Close *row* when *worker*'s report took the last holding account out.
+
+    A strategy does not always send its own exit: when the broker or the
+    terminal closes the position first (an SL hit on MT5, a liquidation), the
+    header kept reading ``RUNNING`` until an operator FLAT swept it — a quarter
+    of all cycles in production ended that way. So once the cycle has been
+    taken by at least one account (a ``REJECTED`` row never held it) and no
+    account still holds it (``OPENED`` / ``PARTIALLY_CLOSED``), a closing event
+    is appended through the same :func:`_append_event` the strategy and the
+    operator FLAT use, which flips the header, adds the Actions line and the
+    reply notice in every chat. ``source`` marks it as the broker's own close.
+
+    Runs under the caller's lock on *row*. The other workers are read from the
+    table and *worker* from memory, since its change is not flushed yet. A
+    cycle no account took — every worker refused it, or none reported — keeps
+    waiting for the strategy, and a closed cycle is left alone: CLOSED is
+    terminal, so a second close would only repeat the line.
+    """
+    if row.status not in _OPEN_STATUSES:
+      return
+    if worker.latest_status in _HOLDING_STATUSES:
+      return
+    result = await session.execute(
+      select(BroadcastMessageWorker).where(
+        BroadcastMessageWorker.broadcast_message_id == row.id,
+        BroadcastMessageWorker.worker_id != worker.worker_id,
+      )
+    )
+    workers = [*result.scalars().all(), worker]
+    if any(other.latest_status in _HOLDING_STATUSES for other in workers):
+      return
+    takers = [
+      other for other in workers if other.latest_status != TradeStatusEnum.REJECTED
+    ]
+    if not takers:
+      return
+    action = closing_action_for_workers(other.latest_action for other in takers)
+    _append_event(
+      session,
+      row,
+      action,
+      {
+        "signal_id": None,
+        "action": action.value,
+        "source": WORKERS_CLOSE_SOURCE,
+        "price": closed_price,
+        "quantity": None,
+        "sl": None,
+        "tp1": None,
+        "tp2": None,
+        "risk_percent": None,
+        "timestamp": now.isoformat(),
+        "attempt": None,
+      },
+    )
+    log.info(
+      "broadcast cycle closed by its workers symbol=%s strategy=%s "
+      "signal_uxid=%s action=%s workers=%d",
+      row.symbol,
+      row.strategy,
+      row.signal_uxid,
+      action.value,
+      len(takers),
+    )
 
   # ── Dispatcher side ────────────────────────────────────────────────
 
@@ -420,7 +581,9 @@ class SqlAlchemyBroadcastMessageRepository:
     one short transaction (no Telegram call is made while a lock is held), so a
     second dispatcher — or the sweeper running alongside the listener — cannot
     pick up the same entries. Entries past ``max_attempts`` are left alone;
-    ``finish_logs`` is what marks them FAILED.
+    ``finish_logs`` is what marks them FAILED. So are entries still backing
+    off from a failed pass (see :func:`_retry_due`): a notification for the
+    cycle's next event claims that event, not a retry that is not due yet.
     """
     try:
       async with _session.get_session() as session:
@@ -441,7 +604,12 @@ class SqlAlchemyBroadcastMessageRepository:
           .order_by(BroadcastMessageLog.seq.asc())
           .with_for_update(skip_locked=True)
         )
-        rows = list(result.scalars().all())
+        now = datetime.now(timezone.utc)
+        rows = [
+          row
+          for row in result.scalars().all()
+          if _retry_due(row.attempts, row.updatedAt, now)
+        ]
         for row in rows:
           row.status = BroadcastLogStatusEnum.SENDING
           row.attempts += 1
@@ -525,12 +693,26 @@ class SqlAlchemyBroadcastMessageRepository:
     listener connection was broken) would otherwise sit unseen. Entries stuck
     in ``SENDING`` past *stale_after_seconds* are picked up too — that state
     only survives a dispatcher that died mid-delivery.
+
+    A ``PENDING`` entry that already failed a pass is only listed once its
+    backoff has run out (:func:`_retry_due`). The rule is applied here in
+    Python, on the handful of undelivered rows, so it stays one readable
+    function rather than interval arithmetic in SQL; only the four columns it
+    needs are read, never the entries' payloads. Cycles come oldest entry
+    first — ``seq`` restarts at 1 in every cycle, so ordering by it said
+    nothing about which cycle has waited longest.
     """
-    threshold = datetime.now(timezone.utc) - timedelta(seconds=stale_after_seconds)
+    now = datetime.now(timezone.utc)
+    threshold = now - timedelta(seconds=stale_after_seconds)
     try:
       async with _session.get_session() as session:
         result = await session.execute(
-          select(BroadcastMessageLog.broadcast_message_id)
+          select(
+            BroadcastMessageLog.broadcast_message_id,
+            BroadcastMessageLog.status,
+            BroadcastMessageLog.attempts,
+            BroadcastMessageLog.updatedAt,
+          )
           .where(
             BroadcastMessageLog.attempts < max_attempts,
             or_(
@@ -541,11 +723,20 @@ class SqlAlchemyBroadcastMessageRepository:
               ),
             ),
           )
-          .group_by(BroadcastMessageLog.broadcast_message_id)
-          .order_by(func.min(BroadcastMessageLog.seq).asc())
-          .limit(limit)
+          .order_by(BroadcastMessageLog.createdAt.asc())
         )
-        return list(result.scalars().all())
+        cycle_ids: list[uuid.UUID] = []
+        for row in result.all():
+          if row.broadcast_message_id in cycle_ids:
+            continue
+          if row.status == BroadcastLogStatusEnum.PENDING and not _retry_due(
+            row.attempts, row.updatedAt, now
+          ):
+            continue
+          cycle_ids.append(row.broadcast_message_id)
+          if len(cycle_ids) >= limit:
+            break
+        return cycle_ids
     except Exception as exc:
       log.exception("Failed to list cycles with pending broadcast logs: %s", exc)
       return []
@@ -751,6 +942,41 @@ class SqlAlchemyBroadcastMessageRepository:
     return result.scalars().first()
 
 
+#: Backoff between two delivery passes of one write-log entry: the first retry
+#: waits this long, each later one twice the one before, up to the cap. With
+#: the dispatcher's ten attempts that spreads an entry over about two and a
+#: half hours — a Telegram outage or a long flood ban, not a 30-second blip,
+#: is what it now takes to give up on an event. Rate limits spend no attempt
+#: at all (``BroadcastDispatcher`` defers them).
+RETRY_BACKOFF_BASE_SECONDS = 30.0
+RETRY_BACKOFF_MAX_SECONDS = 1800.0
+
+
+def retry_backoff_seconds(attempts: int) -> float:
+  """How long an entry that has failed *attempts* passes waits for the next."""
+  if attempts <= 0:
+    return 0.0
+  return min(
+    RETRY_BACKOFF_BASE_SECONDS * (2 ** (attempts - 1)), RETRY_BACKOFF_MAX_SECONDS
+  )
+
+
+def _retry_due(
+  attempts: int | None, updated_at: datetime | None, now: datetime
+) -> bool:
+  """True when a write-log entry may be claimed for another pass.
+
+  An entry never tried is always due. One that failed is due once its backoff
+  has run since the pass handed it back (``updatedAt``) — without this, every
+  notification of the cycle and every sweep spent an attempt, and a burst of
+  failures used them all up inside two minutes. A row with no timestamp (a
+  fake, a hand-written row) is treated as due rather than stuck for good.
+  """
+  if not attempts or updated_at is None:
+    return True
+  return updated_at <= now - timedelta(seconds=retry_backoff_seconds(attempts))
+
+
 def _is_duplicate_event(events: list | None, event: dict) -> bool:
   """True when the cycle has already recorded *event*.
 
@@ -813,11 +1039,16 @@ def _append_event(
   row: BroadcastMessage,
   action: SignalActionEnum,
   event: dict,
+  *,
+  status: BroadcastStatusEnum | None = None,
 ) -> None:
   """Append *event* to a locked cycle *row* and log the change.
 
   Shared by the signal path and the operator FLAT so a cycle moves the same
   way whichever of them closes it. The caller holds the row lock and flushes.
+
+  *status* replaces the forward-only merge, for the one event allowed to step
+  back: a reopen (see ``_reopen_for_late_holder``).
   """
   # Reassign rather than append: SQLAlchemy does not track in-place
   # mutation of a JSONB list, so an ``.append`` would never be flushed.
@@ -826,7 +1057,11 @@ def _append_event(
     [part for part in (row.actions or "").split(",") if part] + [action.value]
   )
   row.latest_action = action
-  row.status = merge_status(row.status, status_for_action(action))
+  row.status = (
+    status
+    if status is not None
+    else merge_status(row.status, status_for_action(action))
+  )
   row.last_seq = (row.last_seq or 0) + 1
   session.add(
     _log_entry(row, seq=row.last_seq, kind=BroadcastLogKindEnum.SIGNAL, payload=event)

@@ -223,11 +223,18 @@ class SqlAlchemySignalRepository:
       log.exception("Failed to mark signal failed id=%s: %s", signal_id, exc)
       return False
 
-  async def get_by_id(self, signal_id: str) -> Signal | None:
+  async def get_by_id(
+    self, signal_id: str, *, raise_on_error: bool = False
+  ) -> Signal | None:
     """Return the persisted row for *signal_id*, or ``None`` when missing.
 
     Used by the retry job to rebuild a ``WebhookPayload`` from ``row.raw``
     before re-running the fan-out.
+
+    *raise_on_error* re-raises a database error instead of answering
+    ``None``, for a caller that must tell "no such signal" from "could not
+    look": the broadcast worker path NAKs a TRADE report on the latter, where
+    reading it as the former dropped the report's update for good.
     """
     try:
       row_id = uuid.UUID(signal_id)
@@ -240,6 +247,8 @@ class SqlAlchemySignalRepository:
         result = await session.execute(select(Signal).where(Signal.id == row_id))
         return result.scalars().first()
     except Exception as exc:
+      if raise_on_error:
+        raise
       log.exception("Failed to fetch signal id=%s: %s", signal_id, exc)
       return None
 

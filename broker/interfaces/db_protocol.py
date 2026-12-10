@@ -62,7 +62,9 @@ class SignalRepository(Protocol):
 
   async def mark_broadcast_recorded(self, signal_id: str) -> bool: ...
 
-  async def get_by_id(self, signal_id: str) -> Signal | None: ...
+  async def get_by_id(
+    self, signal_id: str, *, raise_on_error: bool = False
+  ) -> Signal | None: ...
 
   async def record_attempt_failure(self, signal_id: str) -> Signal | None: ...
 
@@ -264,6 +266,7 @@ class BroadcastMessageRepository(Protocol):
     latest_action: str | None = None,
     reject_reason: str | None = None,
     event_at: datetime | None = None,
+    closed_price: float | None = None,
   ) -> BroadcastMessage | None: ...
 
   async def claim_pending_logs(
