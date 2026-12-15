@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from broker.helpers import emoji_constants as em
 from broker.helpers.message_formatter import (
   format_blocked_message,
-  format_stale_signal_message,
+  format_rejected_signal_message,
   format_broadcast_message,
   format_broadcast_update_notice,
   worker_label,
@@ -563,13 +563,18 @@ def test_a_plain_entry_is_not_labelled_reopened():
   assert "reopened" not in notice
 
 
-def test_stale_signal_message_names_the_age_and_the_limit():
-  msg = format_stale_signal_message(_payload(), age_seconds=125.4, max_age_seconds=60)
-  assert "stale timestamp" in msg
-  assert "125s old" in msg
-  assert "limit is 60s" in msg
+def test_rejected_signal_message_carries_the_gate_s_own_reason():
+  msg = format_rejected_signal_message(
+    _payload(), reason="its timestamp is 125.4s old, past the 60s limit"
+  )
+  assert "Broker signal rejected" in msg
+  assert "its timestamp is 125.4s old, past the 60s limit" in msg
+  # The operator needs to know the signal is durable, not merely logged.
+  assert "REJECTED" in msg
 
 
-def test_stale_signal_message_says_ahead_for_a_future_timestamp():
-  msg = format_stale_signal_message(_payload(), age_seconds=-300, max_age_seconds=60)
-  assert "300s ahead of the broker clock" in msg
+def test_rejected_signal_message_names_the_cycle_and_the_action():
+  payload = _payload()
+  msg = format_rejected_signal_message(payload, reason="whatever the gate said")
+  assert "LONG" in msg
+  assert payload.signal_uxid in msg

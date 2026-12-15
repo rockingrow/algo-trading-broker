@@ -19,6 +19,7 @@ from broker.schemas.core import (
   BotPlatformTypeEnum,
   BroadcastAudienceEnum,
   SignalActionEnum,
+  SignalStatusEnum,
 )
 from broker.schemas.trade_event_schema import PositionEvent
 from broker.schemas.trade_schema import TradeCard, TradeStatusEnum
@@ -50,7 +51,12 @@ class SignalRepository(Protocol):
     *,
     delivery_key: str | None = None,
     attempts: int | None = None,
+    status: SignalStatusEnum = SignalStatusEnum.QUEUED,
   ) -> str | None: ...
+
+  async def cycle_entry_was_rejected(
+    self, *, strategy: str, signal_uxid: str | None
+  ) -> bool: ...
 
   async def get_by_delivery_key(self, delivery_key: str) -> Signal | None: ...
 

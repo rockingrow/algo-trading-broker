@@ -121,8 +121,18 @@ class SignalStatusEnum(str, Enum):
 
   ``FAILED`` — every attempt exhausted (``attempts`` decremented to ``0``)
   without a successful publish. Terminal — the retry job stops re-picking it.
+
+  ``REJECTED`` — the broker refused the signal before any attempt was made:
+  an entry whose ``timestamp`` is outside ``SIGNAL_MAX_AGE_SECONDS``, or a
+  close belonging to a cycle whose entry was itself rejected. Terminal, and
+  distinct from ``FAILED`` on purpose: ``FAILED`` is a signal the broker meant
+  to deliver and could not, ``REJECTED`` is one it decided not to deliver. The
+  row exists so a refusal is auditable — a producer publishing straight onto
+  ``SIGNALS.<strategy>`` is never told — and ``attempts`` is ``0``, so neither
+  the retry job nor the reconnect replay ever picks it up.
   """
 
   QUEUED = "QUEUED"
   PUBLISHED = "PUBLISHED"
   FAILED = "FAILED"
+  REJECTED = "REJECTED"

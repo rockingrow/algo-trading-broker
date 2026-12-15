@@ -211,6 +211,16 @@ class SignalSettings(BaseSettings):
   # priced for a market that has moved on. Closes are never gated. ``0`` turns
   # the gate off.
   MAX_AGE_SECONDS: float = Field(default=60.0, ge=0)
+  # Whether that limit also covers alerts delivered through
+  # ``POST /secret/webhook``. Off by default: the limit was introduced for
+  # producers that publish straight onto ``SIGNALS.<strategy>`` (QTE), which
+  # stamp the moment a decision was made, whereas a TradingView alert template
+  # may interpolate the bar's *open* time and would then have every entry
+  # refused the day this is deployed. Turn it on once the alert templates are
+  # known to send the time the alert fires (``{{timenow}}``). A signal's path
+  # is read from the envelope the broker itself stamps, never from the payload
+  # — the payload schema stays one for every producer.
+  MAX_AGE_GATES_WEBHOOK: bool = False
 
 
 class JetStreamSettings(BaseSettings):

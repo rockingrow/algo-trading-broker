@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from broker.helpers import emoji_constants as em
 from broker.helpers.signal_helper import (
   action_to_emoji,
-  is_entry_too_stale,
+  is_entry_action,
   parse_signal,
   payload_from_stored,
   payload_idempotency_key,
@@ -214,19 +214,11 @@ def test_an_offset_timestamp_is_normalised_before_aging():
   assert signal_age_seconds(stamped, _NOW) == 20
 
 
-def test_the_limit_is_inclusive_of_exactly_the_maximum():
-  assert not is_entry_too_stale(_stamped(60), 60, _NOW)
-  assert is_entry_too_stale(_stamped(60.001), 60, _NOW)
-
-
-def test_the_limit_applies_to_the_future_side_as_well():
-  assert not is_entry_too_stale(_stamped(-60), 60, _NOW)
-  assert is_entry_too_stale(_stamped(-61), 60, _NOW)
-
-
-def test_only_entries_are_gated():
-  for action in (SignalActionEnum.LONG, SignalActionEnum.SHORT):
-    assert is_entry_too_stale(_stamped(600, action), 60, _NOW)
+def test_only_long_and_short_count_as_entries():
+  """What the freshness limit is allowed to refuse. A close is never refused
+  for its age — it still has a position to close."""
+  assert is_entry_action(SignalActionEnum.LONG)
+  assert is_entry_action(SignalActionEnum.SHORT)
   for action in (
     SignalActionEnum.TP1,
     SignalActionEnum.TP2,
@@ -234,9 +226,4 @@ def test_only_entries_are_gated():
     SignalActionEnum.R_SL,
     SignalActionEnum.FLAT,
   ):
-    assert not is_entry_too_stale(_stamped(600, action), 60, _NOW)
-
-
-def test_a_non_positive_limit_disables_the_gate():
-  assert not is_entry_too_stale(_stamped(9999), 0, _NOW)
-  assert not is_entry_too_stale(_stamped(9999), -1, _NOW)
+    assert not is_entry_action(action)

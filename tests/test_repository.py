@@ -180,8 +180,126 @@ async def test_list_recent_by_strategies_replays_only_sent_or_in_flight_rows(
   status_values = [value for value in params.values() if isinstance(value, list)]
   assert [SignalStatusEnum.PUBLISHED, SignalStatusEnum.QUEUED] in status_values
   assert not any(SignalStatusEnum.FAILED in values for values in status_values)
+  # A REJECTED row is a signal the broker decided not to send; replaying it on
+  # reconnect would hand a worker exactly what a gate refused.
+  assert not any(SignalStatusEnum.REJECTED in values for values in status_values)
   # Only the two columns the replay needs, not the JSONB-heavy row.
   assert sql.split("\n")[0].strip() == "SELECT signals.id, signals.raw"
+
+
+async def test_log_signal_defaults_to_queued(monkeypatch):
+  session = FakeSession(results=[])
+  _patch_session(monkeypatch, session)
+
+  await SqlAlchemySignalRepository().log_signal(_payload())
+
+  assert session.added[0].status == SignalStatusEnum.QUEUED
+
+
+async def test_log_signal_writes_a_rejection_as_a_terminal_row(monkeypatch):
+  """The refusal has to be auditable: a producer publishing onto NATS is never
+  told, so the row is the only place the decision can be read back from."""
+  session = FakeSession(results=[])
+  _patch_session(monkeypatch, session)
+
+  signal_id = await SqlAlchemySignalRepository().log_signal(
+    _payload(), attempts=0, status=SignalStatusEnum.REJECTED
+  )
+
+  row = session.added[0]
+  assert signal_id == str(row.id)
+  assert row.status == SignalStatusEnum.REJECTED
+  # No attempts, so neither the retry job nor the reconnect replay touches it.
+  assert row.attempts == 0
+  # Still a full audit row, and still keyed by the alert.
+  assert row.idempotency_key
+  assert row.raw["position"]["action"] == "LONG"
+
+
+async def test_cycle_entry_was_rejected_is_true_when_the_entry_was_refused(
+  monkeypatch,
+):
+  session = FakeSession(results=[[SignalStatusEnum.REJECTED]])
+  _patch_session(monkeypatch, session)
+
+  assert (
+    await SqlAlchemySignalRepository().cycle_entry_was_rejected(
+      strategy="strat", signal_uxid="9F2C4B7E18A3D605"
+    )
+    is True
+  )
+
+  sql, params = _compiled(session.statements[0])
+  # Keyed on the cycle and its strategy, never on the symbol: the column holds
+  # the symbol exactly as the producer spelled it.
+  assert "signals.signal_uxid" in sql
+  assert "signals.strategy" in sql
+  assert "signals.symbol" not in sql
+  # Only the entries decide — a close carries no position of its own.
+  action_values = [value for value in params.values() if isinstance(value, list)]
+  assert [SignalActionEnum.LONG, SignalActionEnum.SHORT] in action_values
+
+
+async def test_cycle_entry_was_rejected_is_false_when_an_entry_is_live(monkeypatch):
+  """A cycle whose entry was refused and then re-sent fresh is live again."""
+  session = FakeSession(
+    results=[[SignalStatusEnum.REJECTED, SignalStatusEnum.PUBLISHED]]
+  )
+  _patch_session(monkeypatch, session)
+
+  assert (
+    await SqlAlchemySignalRepository().cycle_entry_was_rejected(
+      strategy="strat", signal_uxid="9F2C4B7E18A3D605"
+    )
+    is False
+  )
+
+
+async def test_cycle_entry_was_rejected_is_false_when_no_entry_was_persisted(
+  monkeypatch,
+):
+  """Dropping a close that does have a position behind it is the worse
+  failure, so an unknown cycle is left alone."""
+  session = FakeSession(results=[[]])
+  _patch_session(monkeypatch, session)
+
+  assert (
+    await SqlAlchemySignalRepository().cycle_entry_was_rejected(
+      strategy="strat", signal_uxid="9F2C4B7E18A3D605"
+    )
+    is False
+  )
+
+
+async def test_cycle_entry_was_rejected_does_not_query_without_a_cycle_id(
+  monkeypatch,
+):
+  session = FakeSession(results=[])
+  _patch_session(monkeypatch, session)
+
+  assert (
+    await SqlAlchemySignalRepository().cycle_entry_was_rejected(
+      strategy="strat", signal_uxid=None
+    )
+    is False
+  )
+  assert session.statements == []
+
+
+async def test_cycle_entry_was_rejected_raises_rather_than_guessing(monkeypatch):
+  """Reading "could not look" as "the entry is fine" is how an orphan close
+  reaches a worker."""
+
+  class BrokenSession(FakeSession):
+    async def execute(self, stmt):
+      raise RuntimeError("database unavailable")
+
+  _patch_session(monkeypatch, BrokenSession(results=[]))
+
+  with pytest.raises(RuntimeError, match="database unavailable"):
+    await SqlAlchemySignalRepository().cycle_entry_was_rejected(
+      strategy="strat", signal_uxid="9F2C4B7E18A3D605"
+    )
 
 
 async def test_log_signal_persists_the_cycle_id(monkeypatch):

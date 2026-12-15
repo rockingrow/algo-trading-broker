@@ -50,8 +50,14 @@ def payload_idempotency_key(payload: WebhookPayload) -> str:
 
 
 # Entries open exposure; every other action closes or reduces it. Only an entry
-# is held to the freshness limit — see ``is_entry_too_stale``.
+# is held to the freshness limit — see
+# ``SignalProcessingService._rejection_reason``.
 _ENTRY_ACTIONS = frozenset({SignalActionEnum.LONG, SignalActionEnum.SHORT})
+
+
+def is_entry_action(action: SignalActionEnum) -> bool:
+  """Whether *action* opens or adds to a position rather than closing one."""
+  return action in _ENTRY_ACTIONS
 
 
 def signal_age_seconds(payload: WebhookPayload, now: datetime | None = None) -> float:
@@ -63,24 +69,6 @@ def signal_age_seconds(payload: WebhookPayload, now: datetime | None = None) -> 
   """
   reference = now if now is not None else datetime.now(timezone.utc)
   return (to_utc(reference) - to_utc(payload.timestamp)).total_seconds()
-
-
-def is_entry_too_stale(
-  payload: WebhookPayload, max_age_seconds: float, now: datetime | None = None
-) -> bool:
-  """Whether *payload* is an entry whose timestamp is outside the freshness limit.
-
-  Only LONG/SHORT are gated. A late entry is priced for a market that has
-  moved on and is better skipped, but a late TP1/TP2/SL/R_SL/FLAT still has a
-  position to close: dropping it would leave the worker holding a trade the
-  producer believes is finished, and over NATS the producer is never told.
-
-  The limit applies in both directions, so a producer whose clock runs ahead
-  cannot stamp its way past it. ``max_age_seconds <= 0`` disables the gate.
-  """
-  if max_age_seconds <= 0 or payload.position.action not in _ENTRY_ACTIONS:
-    return False
-  return abs(signal_age_seconds(payload, now)) > max_age_seconds
 
 
 def payload_from_stored(raw: dict) -> WebhookPayload:

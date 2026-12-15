@@ -99,9 +99,14 @@ class Signal(Base):
   scale_strategy: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
   # Delivery state: QUEUED once persisted, PUBLISHED after the JetStream handler
-  # has fanned it out to workers and finished the notification pipeline, or
-  # FAILED once every retry attempt has been exhausted. Rows stay QUEUED
-  # between attempts so the 15s retry job can re-pick them.
+  # has fanned it out to workers and finished the notification pipeline,
+  # FAILED once every retry attempt has been exhausted, or REJECTED when the
+  # broker refused the signal before spending an attempt on it (a stale entry,
+  # or a close whose cycle's entry was itself rejected). Rows stay QUEUED
+  # between attempts so the 15s retry job can re-pick them; the two terminal
+  # states differ in intent — FAILED is "meant to deliver, could not",
+  # REJECTED is "decided not to deliver" — and a REJECTED row carries
+  # ``attempts=0``, so neither the retry job nor the reconnect replay sees it.
   status: Mapped[SignalStatusEnum] = mapped_column(
     Enum(SignalStatusEnum),
     nullable=False,

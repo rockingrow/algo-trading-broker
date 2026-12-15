@@ -502,24 +502,26 @@ def format_blocked_message(payload: WebhookPayload) -> str:
   )
 
 
-def format_stale_signal_message(
-  payload: WebhookPayload, *, age_seconds: float, max_age_seconds: float
-) -> str:
-  """Operator-channel line for an entry dropped because its timestamp is off.
+def format_rejected_signal_message(payload: WebhookPayload, *, reason: str) -> str:
+  """Operator-channel line for a signal the broker refused to forward.
 
-  ``age_seconds`` is signed: positive when the payload is older than the
-  broker's clock, negative when it claims to come from the future.
+  *reason* is a sentence fragment completing "Rejected because ...", written by
+  the gate that refused it, so one renderer covers every refusal.
+
+  This is the fast notice, not the record: the refusal is also persisted as a
+  ``REJECTED`` row. It goes to the broker-log chats because a producer that
+  published straight onto ``SIGNALS.<strategy>`` gets no answer from the broker
+  and has no other way to learn its signal was refused.
   """
   position = payload.position
-  direction = "old" if age_seconds >= 0 else "ahead of the broker clock"
   return (
-    f"{em.BLOCKED} <b>Broker signal dropped: stale timestamp</b>\n"
+    f"{em.BLOCKED} <b>Broker signal rejected</b>\n"
     f"Strategy: <code>{payload.strategy}</code>\n"
     f"Symbol: <b>{payload.symbol}</b> ({format_timeframe(payload.timeframe)})\n"
     f"Action: <b>{_enum_value(position.action)}</b>\n"
     f"Cycle: <code>{payload.signal_uxid}</code>\n"
-    f"Reason: timestamp is {abs(age_seconds):.0f}s {direction}, "
-    f"the limit is {max_age_seconds:g}s"
+    f"Reason: {reason}\n"
+    f"Nothing reached a worker; the signal is stored as <code>REJECTED</code>."
   )
 
 

@@ -159,17 +159,26 @@ rejected with `422` on this endpoint, and an envelope published straight onto
 a value with no offset is read as UTC.
 
 A **`LONG` / `SHORT`** whose `timestamp` is more than `SIGNAL_MAX_AGE_SECONDS`
-(default `60`) from the broker's clock — in the past, or ahead of it — is dropped
-when the `SignalWorker` first handles it: nothing is persisted, nothing reaches a
-worker, and the operator channel gets a `Broker signal dropped: stale timestamp`
-line. The request itself is still answered `202`, because the check lives in the
-worker (the same one a NATS publisher goes through), not in the request path. The
-age is measured when the signal is first handled, so an envelope that waited out
-a broker restart is dropped as well. A producer should therefore stamp the time
-the alert **fires** (TradingView `{{timenow}}`), not the bar's open time. Closes
-(`TP1`, `TP2`, `R_SL`, `SL`, `FLAT`) are never dropped for their age, because a
-late exit still has a position to close. `SIGNAL_MAX_AGE_SECONDS=0` turns the
-check off.
+(default `60`) from the broker's clock — in the past, or ahead of it — is refused
+when the `SignalWorker` first handles it: it is stored as a `REJECTED` signal,
+nothing reaches a worker, and the operator channel gets a `Broker signal
+rejected` line. The request itself is still answered `202`, because the check
+lives in the worker (the same one a NATS publisher goes through), not in the
+request path; the `REJECTED` row is how the decision is read back afterwards.
+The age is measured when the signal is first handled, so an envelope that waited
+out a broker restart is refused as well. Closes (`TP1`, `TP2`, `R_SL`, `SL`,
+`FLAT`) are never refused for their age, because a late exit still has a position
+to close — but a close whose cycle's **entry** was rejected is refused too, since
+nothing was opened for it to close.
+
+**Alerts posted here are not held to that limit by default.** The limit was
+written for producers that stamp the moment a decision was made and publish it
+immediately, so it covers signals published straight onto `SIGNALS.<strategy>`;
+a TradingView template that interpolates the bar's *open* time would otherwise
+have every entry on an M5 chart refused. Set
+`SIGNAL_MAX_AGE_GATES_WEBHOOK=true` once your templates are known to send the
+time the alert **fires** (`{{timenow}}`). `SIGNAL_MAX_AGE_SECONDS=0` turns the
+limit off for every path.
 
 **`signal_uxid` (optional, and worth sending):** a 16-character hex short uuid the
 TradingView strategy generates once per *trade cycle* and reuses across

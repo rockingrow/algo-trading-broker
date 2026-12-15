@@ -213,12 +213,20 @@ enqueues the raw TradingView envelope onto the JetStream stream `SIGNALS`
 `WebhookPayload` (strategy, symbol, timeframe, the `position` block, and
 optional `indicators` / `inputs`) under a `payload` key.
 
-`timestamp` is required, and for a `LONG` / `SHORT` it must be within
-`SIGNAL_MAX_AGE_SECONDS` (default `60`) of the broker's clock when the
-`SignalWorker` first handles the envelope — otherwise the entry is dropped and
-the operator is told. Closes are never dropped for their age. The dated samples
-below are shapes, not payloads to replay: stamp a fresh `timestamp` (ISO-8601,
-`Z` or an offset) before publishing one.
+`timestamp` is required, and for a `LONG` / `SHORT` published here it must be
+within `SIGNAL_MAX_AGE_SECONDS` (default `60`) of the broker's clock when the
+`SignalWorker` first handles the envelope — otherwise the entry is stored as a
+`REJECTED` signal, the operator is told, and the closes that follow it on the
+same `signal_uxid` are refused as well. Closes are never refused for their own
+age. The dated samples below are shapes, not payloads to replay: stamp a fresh
+`timestamp` (ISO-8601, `Z` or an offset) before publishing one.
+
+The envelope the broker writes from `POST /secret/webhook` carries
+`"source": "WEBHOOK"` beside `payload`; an envelope published here without it
+is read as a direct publish and is always held to the limit, while a webhook
+delivery is held to it only when `SIGNAL_MAX_AGE_GATES_WEBHOOK=true`. A
+producer does not need to send the key — not sending it is the stricter
+treatment — and it is outside `payload`, so it changes no alert's identity.
 
 | Message | Example |
 | ------- | ------- |

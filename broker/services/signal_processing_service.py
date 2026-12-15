@@ -77,10 +77,10 @@ from pydantic import ValidationError
 from broker.constants import SIGNAL_BLOCKED
 from broker.helpers.message_formatter import (
   format_blocked_message,
-  format_stale_signal_message,
+  format_rejected_signal_message,
 )
 from broker.helpers.signal_helper import (
-  is_entry_too_stale,
+  is_entry_action,
   parse_signal,
   payload_from_stored,
   payload_idempotency_key,
@@ -107,6 +107,18 @@ from broker.services.jetstream_service import JetStreamPullWorker, delivery_coun
 from broker.settings import settings
 
 log = get_logger(__name__)
+
+
+# Envelope key the broker's own ``enqueue`` stamps onto the message it writes,
+# so ``SignalWorker`` can tell an alert delivered through
+# ``POST /secret/webhook`` from one a producer published straight onto
+# ``SIGNALS.<strategy>``. It sits beside ``payload``, never inside it: the
+# payload schema stays one for every producer, and the idempotency digest is
+# taken from the payload alone, so stamping this changes no alert's identity.
+# An envelope without it is read as a direct publish — the stricter of the two
+# treatments, which is the right way round for a key a producer may not know.
+ENVELOPE_SOURCE_KEY = "source"
+SOURCE_WEBHOOK = "WEBHOOK"
 
 
 class SignalError(Exception):
@@ -474,6 +486,7 @@ class SignalProcessingService:
     enqueue_timeout: float | None = None,
     max_attempts: int | None = None,
     max_age_seconds: float | None = None,
+    max_age_gates_webhook: bool | None = None,
   ) -> None:
     self._signals = signal_repository
     self._settings = setting_repository
@@ -501,6 +514,11 @@ class SignalProcessingService:
       if max_age_seconds is not None
       else settings.signal.MAX_AGE_SECONDS
     )
+    self._max_age_gates_webhook = (
+      max_age_gates_webhook
+      if max_age_gates_webhook is not None
+      else settings.signal.MAX_AGE_GATES_WEBHOOK
+    )
 
   # ── Enqueue path (called from the webhook route) ───────────────────
 
@@ -517,7 +535,10 @@ class SignalProcessingService:
     otherwise be gone.
     """
     self._verify_token(payload)
-    envelope = {"payload": payload.model_dump(mode="json")}
+    envelope = {
+      "payload": payload.model_dump(mode="json"),
+      ENVELOPE_SOURCE_KEY: SOURCE_WEBHOOK,
+    }
     # Derived from the payload, not minted per request, so JetStream's
     # duplicate window de-duplicates *the alert*: a re-publish whose first ack
     # was merely slow, and equally a re-POST of the same alert, are dropped by
@@ -587,15 +608,20 @@ class SignalProcessingService:
     payload: WebhookPayload,
     delivery_key: str | None = None,
     redelivered: bool = False,
+    source: str | None = None,
   ) -> Dict[str, Any]:
     """First-time processing of a JetStream envelope.
 
     Checks the block gate (blocked signals get a notification and are dropped
     without persisting — matches the pre-JetStream 403 behaviour aside from
-    the fact TradingView already got its 202), then the freshness gate (a new
-    LONG/SHORT whose ``timestamp`` is more than ``SIGNAL_MAX_AGE_SECONDS`` from
-    the broker's clock is dropped the same way), persists the row and delegates
-    to the fan-out. Raises on persist failure so JetStream redelivers.
+    the fact TradingView already got its 202), then the rejection gates (see
+    ``_rejection_reason``, whose refusals *are* persisted, as ``REJECTED``),
+    persists the row and delegates to the fan-out. Raises on persist failure so
+    JetStream redelivers.
+
+    *source* is the envelope's ``ENVELOPE_SOURCE_KEY``, which says which path
+    the alert arrived on — the one thing the payload cannot say, since every
+    producer sends the same schema.
 
     The row this alert may already own is looked up first, and whichever way
     it is found the row decides what happens next:
@@ -607,8 +633,10 @@ class SignalProcessingService:
     * ``PUBLISHED`` with no ``broadcast_at``: the workers have it and only the
       cycle write is missing. Retry that write alone — nothing is published a
       second time.
-    * anything else (``PUBLISHED`` and recorded, ``FAILED``, or a recorded
-      failure the retry job now owns): already handled — ack and stop.
+    * anything else (``PUBLISHED`` and recorded, ``FAILED``, ``REJECTED``, or a
+      recorded failure the retry job now owns): already handled — ack and stop.
+      A ``REJECTED`` row is how a refused signal stops costing a gate run and a
+      Telegram notice on every one of its redeliveries.
 
     The lookup is by ``idempotency_key`` — the digest of the payload — and it
     runs on **every** delivery, not only on a redelivery. That costs one
@@ -645,8 +673,9 @@ class SignalProcessingService:
     if existing is not None:
       return await self._handle_redelivery(existing, payload)
 
-    if await self._drop_if_stale(payload):
-      return {"status": "stale"}
+    reason = await self._rejection_reason(payload, source=source)
+    if reason is not None:
+      return await self._reject(payload, reason=reason, delivery_key=delivery_key)
 
     signal_id = await self._signals.log_signal(
       payload, delivery_key=delivery_key, attempts=self._max_attempts
@@ -660,38 +689,127 @@ class SignalProcessingService:
       attempts_before=self._max_attempts,
     )
 
-  async def _drop_if_stale(self, payload: WebhookPayload) -> bool:
-    """Drop a *new* entry whose ``timestamp`` is outside ``MAX_AGE_SECONDS``.
+  def _freshness_limit_applies(self, source: str | None) -> bool:
+    """Whether the freshness limit is enforced for an envelope from *source*.
 
-    Runs only for an alert that owns no row yet, so a redelivery of an entry
-    already accepted keeps being finished — the limit is about whether to take
-    a signal on, not about undoing one. Nothing is persisted and nothing
-    reaches a worker, exactly like the block gate; the operator channel gets a
-    line because over NATS the producer is never told the entry was refused.
-    The age is measured now, at first handling, so an envelope that waited out
-    a broker restart or a database outage in the stream is dropped too.
+    The limit exists for producers that stamp the moment a decision was made
+    and publish it immediately, which is QTE on ``SIGNALS.<strategy>``. A
+    TradingView alert template may interpolate the bar's *open* time instead,
+    and holding those to the same limit would refuse every entry on an M5 chart
+    the day it is switched on — so the webhook path is covered only when
+    ``SIGNAL_MAX_AGE_GATES_WEBHOOK`` says the templates have been checked.
     """
-    limit = self._max_age_seconds
-    if not is_entry_too_stale(payload, limit):
+    if self._max_age_seconds <= 0:
       return False
-    age = signal_age_seconds(payload)
+    if source == SOURCE_WEBHOOK:
+      return self._max_age_gates_webhook
+    return True
+
+  async def _rejection_reason(
+    self, payload: WebhookPayload, *, source: str | None
+  ) -> str | None:
+    """Why this signal must not be forwarded, or ``None`` to let it through.
+
+    Two refusals, both about a signal that would command something the market
+    or the broker's own records no longer support:
+
+    * **A stale entry.** A ``LONG``/``SHORT`` whose ``timestamp`` is further
+      than ``SIGNAL_MAX_AGE_SECONDS`` from the broker's clock, in either
+      direction — a future stamp is a producer whose clock is wrong, not a
+      signal worth acting on. The age is measured at first handling, so an
+      envelope that waited out a broker restart or a database outage in the
+      stream is refused too. A close is never refused for its age: it still has
+      a position to close, and over NATS its producer is not told otherwise.
+    * **A close belonging to a rejected cycle.** Its entry was refused, so
+      nothing was opened for it to close, and forwarding it would hand a worker
+      an orphan ``FLAT`` — which a worker tracking positions per
+      ``(strategy, symbol)`` reads as "close everything on this strategy" and
+      answers by flattening an unrelated live position. This one holds whatever
+      path the close arrived on: the question is what the broker's own records
+      say, not who is asking.
+
+    Runs only for an alert that owns no row yet (``handle_enqueued`` checks
+    that first), so a redelivery of an accepted entry keeps being finished —
+    the gates decide whether to take a signal on, never to undo one.
+
+    A failed cycle lookup raises rather than answering "not rejected": the
+    message goes back to JetStream and is retried, because reading "could not
+    look" as "the entry is fine" is how an orphan close reaches a worker.
+    """
+    action = payload.position.action
+    if is_entry_action(action):
+      if not self._freshness_limit_applies(source):
+        return None
+      age = signal_age_seconds(payload)
+      if abs(age) <= self._max_age_seconds:
+        return None
+      direction = "old" if age >= 0 else "ahead of the broker clock"
+      return (
+        f"its timestamp is {abs(age):.1f}s {direction}, past the "
+        f"{self._max_age_seconds:g}s limit"
+      )
+
+    if await self._signals.cycle_entry_was_rejected(
+      strategy=payload.strategy, signal_uxid=payload.signal_uxid
+    ):
+      return (
+        "the entry of its cycle was rejected, so no position was ever opened "
+        "for it to close"
+      )
+    return None
+
+  async def _reject(
+    self,
+    payload: WebhookPayload,
+    *,
+    reason: str,
+    delivery_key: str | None,
+  ) -> Dict[str, Any]:
+    """Persist a refused signal as ``REJECTED`` and tell the operator.
+
+    The row is the point. A refusal that left no trace but a log line was
+    invisible to everything that reads the broker's state, and a producer
+    publishing onto NATS is never told its signal was refused — so the table is
+    the only place the decision can be read back from. ``attempts=0`` and the
+    terminal status keep it away from the retry job, and
+    ``list_recent_by_strategies`` replays only ``PUBLISHED`` and ``QUEUED``
+    rows, so a rejection can never turn into a delivery later.
+
+    It also carries the payload's ``idempotency_key``, which is what makes a
+    JetStream redelivery of a refused signal find the decision and stop, rather
+    than re-running the gate and re-notifying on every delivery for an hour.
+
+    A persist failure raises, like the accepted path's: the envelope goes back
+    to JetStream and the refusal is written on the next delivery. Nothing is
+    published in the meantime, so retrying costs only the delay.
+    """
     log.warning(
-      "Entry dropped, timestamp %.0fs off the broker clock (limit %gs) "
-      "strategy=%s symbol=%s signal_uxid=%s timestamp=%s",
-      age,
-      limit,
+      "Signal REJECTED (%s) strategy=%s symbol=%s action=%s signal_uxid=%s "
+      "timestamp=%s",
+      reason,
       payload.strategy,
       payload.symbol,
+      payload.position.action.value,
       payload.signal_uxid,
       payload.timestamp.isoformat(),
     )
+    signal_id = await self._signals.log_signal(
+      payload,
+      delivery_key=delivery_key,
+      attempts=0,
+      status=SignalStatusEnum.REJECTED,
+    )
+    if not signal_id:
+      raise RuntimeError("Failed to persist rejected signal into database")
+
     try:
       await self._notifier.send_message(
-        format_stale_signal_message(payload, age_seconds=age, max_age_seconds=limit)
+        format_rejected_signal_message(payload, reason=reason)
       )
     except Exception as exc:
-      log.warning("Stale-signal notification failed: %s", exc)
-    return True
+      log.warning("Rejected-signal notification failed: %s", exc)
+
+    return {"status": "rejected", "signal_id": signal_id}
 
   async def _handle_redelivery(self, row, payload: WebhookPayload) -> Dict[str, Any]:
     """An envelope arrived for an alert that already has a row.
@@ -1013,6 +1131,11 @@ class SignalWorker(JetStreamPullWorker):
       await self._term(msg)
       return
 
+    # Which path the alert arrived on. Only the broker's own webhook enqueue
+    # stamps it, so anything else — a producer publishing straight onto
+    # ``SIGNALS.<strategy>`` — reads as ``None``.
+    source = envelope.get(ENVELOPE_SOURCE_KEY)
+
     try:
       payload = WebhookPayload(**raw_payload)
     except ValidationError as exc:
@@ -1042,7 +1165,10 @@ class SignalWorker(JetStreamPullWorker):
     while True:
       try:
         await self._service.handle_enqueued(
-          payload=payload, delivery_key=delivery_key, redelivered=redelivered
+          payload=payload,
+          delivery_key=delivery_key,
+          redelivered=redelivered,
+          source=source,
         )
         break
       except Exception as exc:

@@ -9,24 +9,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **A new `LONG` / `SHORT` is only taken on while its `timestamp` is fresh.**
-  An entry whose payload `timestamp` is more than `SIGNAL_MAX_AGE_SECONDS`
-  (default `60`) from the broker's clock — older, or stamped ahead of it by a
-  wrong producer clock — is dropped when the `SignalWorker` first handles it:
-  nothing is persisted, nothing reaches a worker, and the operator channel gets a
-  `Broker signal dropped: stale timestamp` line with the age and the limit. The
-  check lives in the worker, so it covers TradingView over HTTP and QTE
-  publishing straight onto `SIGNALS.<strategy>` alike, with no per-producer
-  branch. Age is measured at first handling, so an envelope that waited out a
-  restart or a database outage is dropped too, while a redelivery of an entry
-  already accepted is still finished. `TP1`, `TP2`, `R_SL`, `SL` and `FLAT` are
-  never gated, because a late exit still has a position to close and over NATS the
-  producer is not told otherwise; the `SIGNALS_DEMO` drill is not gated either.
-  `SIGNAL_MAX_AGE_SECONDS=0` turns the check off. `timestamp` was already a
-  required field of `WebhookPayload`; tests now pin that. TradingView alerts must
-  stamp the time the alert fires (`{{timenow}}`), not the bar's open time. The
-  `examples/webhook/` timestamps are now ISO-8601 UTC, the shape QTE sends, and
-  the Bruno requests stamp the send time with `{{$isoTimestamp}}`.
+- **A new `LONG` / `SHORT` is only taken on while its `timestamp` is fresh, and
+  a refusal is now a row.** An entry whose payload `timestamp` is more than
+  `SIGNAL_MAX_AGE_SECONDS` (default `60`, `0` disables) from the broker's clock
+  — older, or stamped ahead of it by a wrong producer clock — is refused when
+  the `SignalWorker` first handles it. The age is measured at first handling, so
+  an envelope that waited out a restart or a database outage is refused too,
+  while a redelivery of an entry already accepted is still finished. `TP1`,
+  `TP2`, `R_SL`, `SL` and `FLAT` are never refused for their own age, because a
+  late exit still has a position to close and over NATS the producer is not told
+  otherwise; the `SIGNALS_DEMO` drill is not gated at all. `timestamp` was
+  already a required field of `WebhookPayload`; tests now pin that.
+
+- **`signals.status` gained `REJECTED`**, and every refusal is persisted under
+  it with `attempts = 0` rather than dropped. A refusal that left only a log
+  line was invisible to everything that reads the broker's state, and a producer
+  that published straight onto `SIGNALS.<strategy>` is never told — so the table
+  is the only place the decision can be read back from. It is deliberately not
+  `FAILED`: that one is "meant to deliver and could not", this one is "decided
+  not to deliver". Neither the retry job (`attempts > 0`) nor the reconnect
+  replay (`PUBLISHED`/`QUEUED` only) ever picks such a row up, and its
+  `idempotency_key` is what makes a JetStream redelivery of a refused signal
+  find the decision instead of re-running the gate and re-notifying every 5 s
+  for an hour. The operator channel gets a `Broker signal rejected` line
+  carrying the reason. Migration `d7c1e4a92b58` adds the enum label.
+
+- **The closes of a rejected cycle are refused with it.** A `TP1`/`TP2`/`SL`/
+  `R_SL`/`FLAT` whose cycle's entry was rejected has no position to close, and
+  forwarding it handed a worker an orphan `FLAT` — which a worker that tracks
+  positions per `(strategy, symbol)` rather than per cycle reads as "close
+  everything on this strategy" and answers by flattening an unrelated live
+  position. Matched on `strategy` + `signal_uxid` (not on `symbol`: the column
+  holds it exactly as the producer spelled it) and true only when *every* entry
+  persisted for the cycle is `REJECTED`, so a cycle re-entered fresh keeps
+  closing normally. A cycle with no persisted entry is left alone, and a failed
+  lookup is handed back to JetStream rather than read as "the entry is fine".
+
+- **`SIGNAL_MAX_AGE_GATES_WEBHOOK`** (default `false`) says whether the
+  freshness limit also covers alerts delivered through `POST /secret/webhook`.
+  The limit was written for producers that stamp the moment a decision was made
+  and publish it immediately, so it covers direct publishes onto
+  `SIGNALS.<strategy>` always; a TradingView template that interpolates the
+  bar's *open* time would otherwise have had every entry on an M5 chart refused
+  the day this shipped. Turn it on once the templates are known to send the time
+  the alert fires (`{{timenow}}`). The broker tells the two apart by stamping
+  `"source": "WEBHOOK"` on the envelopes it writes itself — beside `payload`,
+  never inside it, so the payload schema stays one for every producer and no
+  alert's identity changes. An envelope without the key is read as a direct
+  publish, the stricter of the two.
+
+- The `examples/webhook/` timestamps are now ISO-8601 UTC, the shape QTE sends,
+  and the Bruno requests stamp the send time with `{{$isoTimestamp}}` so they
+  are not refused by a limit they would otherwise trip.
 
 ### Changed
 
