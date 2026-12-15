@@ -213,6 +213,13 @@ enqueues the raw TradingView envelope onto the JetStream stream `SIGNALS`
 `WebhookPayload` (strategy, symbol, timeframe, the `position` block, and
 optional `indicators` / `inputs`) under a `payload` key.
 
+`timestamp` is required, and for a `LONG` / `SHORT` it must be within
+`SIGNAL_MAX_AGE_SECONDS` (default `60`) of the broker's clock when the
+`SignalWorker` first handles the envelope — otherwise the entry is dropped and
+the operator is told. Closes are never dropped for their age. The dated samples
+below are shapes, not payloads to replay: stamp a fresh `timestamp` (ISO-8601,
+`Z` or an offset) before publishing one.
+
 | Message | Example |
 | ------- | ------- |
 | Webhook envelope | [`signals.webhook_envelope.json`](signals.webhook_envelope.json) |

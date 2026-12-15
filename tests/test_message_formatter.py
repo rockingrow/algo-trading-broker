@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from broker.helpers import emoji_constants as em
 from broker.helpers.message_formatter import (
   format_blocked_message,
+  format_stale_signal_message,
   format_broadcast_message,
   format_broadcast_update_notice,
   worker_label,
@@ -560,3 +561,15 @@ def test_the_reopen_notice_names_the_reopen():
 def test_a_plain_entry_is_not_labelled_reopened():
   notice = format_broadcast_update_notice(_reopened_record(), 0)
   assert "reopened" not in notice
+
+
+def test_stale_signal_message_names_the_age_and_the_limit():
+  msg = format_stale_signal_message(_payload(), age_seconds=125.4, max_age_seconds=60)
+  assert "stale timestamp" in msg
+  assert "125s old" in msg
+  assert "limit is 60s" in msg
+
+
+def test_stale_signal_message_says_ahead_for_a_future_timestamp():
+  msg = format_stale_signal_message(_payload(), age_seconds=-300, max_age_seconds=60)
+  assert "300s ahead of the broker clock" in msg

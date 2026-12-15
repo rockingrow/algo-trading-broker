@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A new `LONG` / `SHORT` is only taken on while its `timestamp` is fresh.**
+  An entry whose payload `timestamp` is more than `SIGNAL_MAX_AGE_SECONDS`
+  (default `60`) from the broker's clock — older, or stamped ahead of it by a
+  wrong producer clock — is dropped when the `SignalWorker` first handles it:
+  nothing is persisted, nothing reaches a worker, and the operator channel gets a
+  `Broker signal dropped: stale timestamp` line with the age and the limit. The
+  check lives in the worker, so it covers TradingView over HTTP and QTE
+  publishing straight onto `SIGNALS.<strategy>` alike, with no per-producer
+  branch. Age is measured at first handling, so an envelope that waited out a
+  restart or a database outage is dropped too, while a redelivery of an entry
+  already accepted is still finished. `TP1`, `TP2`, `R_SL`, `SL` and `FLAT` are
+  never gated, because a late exit still has a position to close and over NATS the
+  producer is not told otherwise; the `SIGNALS_DEMO` drill is not gated either.
+  `SIGNAL_MAX_AGE_SECONDS=0` turns the check off. `timestamp` was already a
+  required field of `WebhookPayload`; tests now pin that. TradingView alerts must
+  stamp the time the alert fires (`{{timenow}}`), not the bar's open time. The
+  `examples/webhook/` timestamps are now ISO-8601 UTC, the shape QTE sends, and
+  the Bruno requests stamp the send time with `{{$isoTimestamp}}`.
+
 ### Changed
 
 - **The broadcast's Workers table now says *how* each account left the trade.**

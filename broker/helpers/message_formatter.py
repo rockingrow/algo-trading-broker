@@ -502,6 +502,27 @@ def format_blocked_message(payload: WebhookPayload) -> str:
   )
 
 
+def format_stale_signal_message(
+  payload: WebhookPayload, *, age_seconds: float, max_age_seconds: float
+) -> str:
+  """Operator-channel line for an entry dropped because its timestamp is off.
+
+  ``age_seconds`` is signed: positive when the payload is older than the
+  broker's clock, negative when it claims to come from the future.
+  """
+  position = payload.position
+  direction = "old" if age_seconds >= 0 else "ahead of the broker clock"
+  return (
+    f"{em.BLOCKED} <b>Broker signal dropped: stale timestamp</b>\n"
+    f"Strategy: <code>{payload.strategy}</code>\n"
+    f"Symbol: <b>{payload.symbol}</b> ({format_timeframe(payload.timeframe)})\n"
+    f"Action: <b>{_enum_value(position.action)}</b>\n"
+    f"Cycle: <code>{payload.signal_uxid}</code>\n"
+    f"Reason: timestamp is {abs(age_seconds):.0f}s {direction}, "
+    f"the limit is {max_age_seconds:g}s"
+  )
+
+
 def format_demo_signal_message(payload: WebhookPayload) -> str:
   """Operator-channel line for a drill that arrived on the demo subject.
 

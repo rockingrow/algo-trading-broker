@@ -75,11 +75,16 @@ from typing import Any, Dict, Optional
 from pydantic import ValidationError
 
 from broker.constants import SIGNAL_BLOCKED
-from broker.helpers.message_formatter import format_blocked_message
+from broker.helpers.message_formatter import (
+  format_blocked_message,
+  format_stale_signal_message,
+)
 from broker.helpers.signal_helper import (
+  is_entry_too_stale,
   parse_signal,
   payload_from_stored,
   payload_idempotency_key,
+  signal_age_seconds,
 )
 from broker.interfaces import (
   Notifier,
@@ -468,6 +473,7 @@ class SignalProcessingService:
     deferred_enqueuer: Optional[DeferredEnqueuer] = None,
     enqueue_timeout: float | None = None,
     max_attempts: int | None = None,
+    max_age_seconds: float | None = None,
   ) -> None:
     self._signals = signal_repository
     self._settings = setting_repository
@@ -489,6 +495,11 @@ class SignalProcessingService:
     )
     self._max_attempts = (
       max_attempts if max_attempts is not None else settings.signal.MAX_ATTEMPTS
+    )
+    self._max_age_seconds = (
+      max_age_seconds
+      if max_age_seconds is not None
+      else settings.signal.MAX_AGE_SECONDS
     )
 
   # ── Enqueue path (called from the webhook route) ───────────────────
@@ -581,7 +592,9 @@ class SignalProcessingService:
 
     Checks the block gate (blocked signals get a notification and are dropped
     without persisting — matches the pre-JetStream 403 behaviour aside from
-    the fact TradingView already got its 202), persists the row and delegates
+    the fact TradingView already got its 202), then the freshness gate (a new
+    LONG/SHORT whose ``timestamp`` is more than ``SIGNAL_MAX_AGE_SECONDS`` from
+    the broker's clock is dropped the same way), persists the row and delegates
     to the fan-out. Raises on persist failure so JetStream redelivers.
 
     The row this alert may already own is looked up first, and whichever way
@@ -632,6 +645,9 @@ class SignalProcessingService:
     if existing is not None:
       return await self._handle_redelivery(existing, payload)
 
+    if await self._drop_if_stale(payload):
+      return {"status": "stale"}
+
     signal_id = await self._signals.log_signal(
       payload, delivery_key=delivery_key, attempts=self._max_attempts
     )
@@ -643,6 +659,39 @@ class SignalProcessingService:
       payload=payload,
       attempts_before=self._max_attempts,
     )
+
+  async def _drop_if_stale(self, payload: WebhookPayload) -> bool:
+    """Drop a *new* entry whose ``timestamp`` is outside ``MAX_AGE_SECONDS``.
+
+    Runs only for an alert that owns no row yet, so a redelivery of an entry
+    already accepted keeps being finished — the limit is about whether to take
+    a signal on, not about undoing one. Nothing is persisted and nothing
+    reaches a worker, exactly like the block gate; the operator channel gets a
+    line because over NATS the producer is never told the entry was refused.
+    The age is measured now, at first handling, so an envelope that waited out
+    a broker restart or a database outage in the stream is dropped too.
+    """
+    limit = self._max_age_seconds
+    if not is_entry_too_stale(payload, limit):
+      return False
+    age = signal_age_seconds(payload)
+    log.warning(
+      "Entry dropped, timestamp %.0fs off the broker clock (limit %gs) "
+      "strategy=%s symbol=%s signal_uxid=%s timestamp=%s",
+      age,
+      limit,
+      payload.strategy,
+      payload.symbol,
+      payload.signal_uxid,
+      payload.timestamp.isoformat(),
+    )
+    try:
+      await self._notifier.send_message(
+        format_stale_signal_message(payload, age_seconds=age, max_age_seconds=limit)
+      )
+    except Exception as exc:
+      log.warning("Stale-signal notification failed: %s", exc)
+    return True
 
   async def _handle_redelivery(self, row, payload: WebhookPayload) -> Dict[str, Any]:
     """An envelope arrived for an alert that already has a row.

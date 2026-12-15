@@ -121,7 +121,7 @@ The wait for that ack is capped at `WEBHOOK_ENQUEUE_TIMEOUT`: past it the respon
   "signal_uxid": "9f2c4b7e18a3d605",
   "symbol": "XAUUSD",
   "timeframe": "M5",
-  "timestamp": "2024-03-20T10:00:00Z",
+  "timestamp": "2026-06-02T10:00:00Z",
   "position": {
     "action": "LONG",
     "price": 1900.5,
@@ -151,6 +151,25 @@ The wait for that ack is capped at `WEBHOOK_ENQUEUE_TIMEOUT`: past it the respon
 ```
 
 **Supported Actions:** `LONG`, `SHORT`, `TP1`, `TP2`, `R_SL`, `SL`, `FLAT`.
+
+**`timestamp` (required, and it has to be fresh for an entry):** the moment the
+producer made the decision. A payload without one (or with `null` / `""`) is
+rejected with `422` on this endpoint, and an envelope published straight onto
+`SIGNALS.<strategy>` is terminated. Send ISO-8601 with an offset (`2026-06-02T10:00:00Z`);
+a value with no offset is read as UTC.
+
+A **`LONG` / `SHORT`** whose `timestamp` is more than `SIGNAL_MAX_AGE_SECONDS`
+(default `60`) from the broker's clock — in the past, or ahead of it — is dropped
+when the `SignalWorker` first handles it: nothing is persisted, nothing reaches a
+worker, and the operator channel gets a `Broker signal dropped: stale timestamp`
+line. The request itself is still answered `202`, because the check lives in the
+worker (the same one a NATS publisher goes through), not in the request path. The
+age is measured when the signal is first handled, so an envelope that waited out
+a broker restart is dropped as well. A producer should therefore stamp the time
+the alert **fires** (TradingView `{{timenow}}`), not the bar's open time. Closes
+(`TP1`, `TP2`, `R_SL`, `SL`, `FLAT`) are never dropped for their age, because a
+late exit still has a position to close. `SIGNAL_MAX_AGE_SECONDS=0` turns the
+check off.
 
 **`signal_uxid` (optional, and worth sending):** a 16-character hex short uuid the
 TradingView strategy generates once per *trade cycle* and reuses across

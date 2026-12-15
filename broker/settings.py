@@ -204,6 +204,13 @@ class SignalSettings(BaseSettings):
   # ``now - RETRY_INTERVAL_SECONDS`` is not re-picked, which stops the job from
   # racing an in-flight attempt.
   RETRY_INTERVAL_SECONDS: int = 15
+  # How far a new entry's payload ``timestamp`` may sit from the broker's clock
+  # when the signal is first handled. An entry (LONG/SHORT) older than this —
+  # or stamped further in the future than this, which only a wrong producer
+  # clock explains — is dropped before it is persisted: an entry that late is
+  # priced for a market that has moved on. Closes are never gated. ``0`` turns
+  # the gate off.
+  MAX_AGE_SECONDS: float = Field(default=60.0, ge=0)
 
 
 class JetStreamSettings(BaseSettings):

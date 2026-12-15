@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import datetime, timezone
 
 from broker.schemas.webhook_schema import WebhookPayload
 from broker.schemas.publisher_schema import ScalingSchema, TradingSignal
 from broker.logger import get_logger
 from broker.schemas.core import SignalActionEnum
 from broker.helpers import emoji_constants as em
+from broker.helpers.timezone_helper import to_utc
 
 log = get_logger(__name__)
 
@@ -45,6 +47,40 @@ def payload_idempotency_key(payload: WebhookPayload) -> str:
     separators=(",", ":"),
   )
   return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+# Entries open exposure; every other action closes or reduces it. Only an entry
+# is held to the freshness limit — see ``is_entry_too_stale``.
+_ENTRY_ACTIONS = frozenset({SignalActionEnum.LONG, SignalActionEnum.SHORT})
+
+
+def signal_age_seconds(payload: WebhookPayload, now: datetime | None = None) -> float:
+  """Seconds between the payload's ``timestamp`` and *now* (UTC), signed.
+
+  Positive: the producer stamped it in the past. Negative: it is stamped ahead
+  of the broker's clock. A naive timestamp is read as UTC, like everywhere else
+  on the signal path (``to_utc``).
+  """
+  reference = now if now is not None else datetime.now(timezone.utc)
+  return (to_utc(reference) - to_utc(payload.timestamp)).total_seconds()
+
+
+def is_entry_too_stale(
+  payload: WebhookPayload, max_age_seconds: float, now: datetime | None = None
+) -> bool:
+  """Whether *payload* is an entry whose timestamp is outside the freshness limit.
+
+  Only LONG/SHORT are gated. A late entry is priced for a market that has
+  moved on and is better skipped, but a late TP1/TP2/SL/R_SL/FLAT still has a
+  position to close: dropping it would leave the worker holding a trade the
+  producer believes is finished, and over NATS the producer is never told.
+
+  The limit applies in both directions, so a producer whose clock runs ahead
+  cannot stamp its way past it. ``max_age_seconds <= 0`` disables the gate.
+  """
+  if max_age_seconds <= 0 or payload.position.action not in _ENTRY_ACTIONS:
+    return False
+  return abs(signal_age_seconds(payload, now)) > max_age_seconds
 
 
 def payload_from_stored(raw: dict) -> WebhookPayload:

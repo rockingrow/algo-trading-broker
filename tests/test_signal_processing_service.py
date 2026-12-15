@@ -1,6 +1,6 @@
 import asyncio
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Optional
 
@@ -254,6 +254,9 @@ def _make_service(
   publish_fails=False,
   deferred_enqueuer=None,
   broadcaster=None,
+  # The shared fixtures carry a fixed 2026-01-01 timestamp, so the freshness
+  # gate is off unless a test turns it on.
+  max_age_seconds=0,
 ):
   publisher = FakePublisher(publish_fails=publish_fails)
   notifier = FakeNotifier()
@@ -267,6 +270,7 @@ def _make_service(
     broadcaster=broadcaster,
     webhook_secret=secret,
     deferred_enqueuer=deferred_enqueuer,
+    max_age_seconds=max_age_seconds,
   )
   return service, publisher, notifier, broadcaster, signal_repo
 
@@ -846,6 +850,7 @@ async def test_broadcaster_is_optional():
     publisher=publisher,
     notifier=FakeNotifier(),
     webhook_secret="secret",
+    max_age_seconds=0,
   )
   result = await service.handle_enqueued(payload=_payload())
   # The signal still gets fanned out and marked published; the broadcast just
@@ -957,6 +962,7 @@ async def test_max_attempts_and_enqueue_timeout_can_be_injected():
     webhook_secret="secret",
     enqueue_timeout=0.25,
     max_attempts=7,
+    max_age_seconds=0,
   )
   await service.enqueue(_payload())
   assert publisher.enqueued[0]["timeout"] == 0.25
@@ -1113,3 +1119,123 @@ async def test_an_unrecorded_parse_failure_is_handed_back_to_jetstream(monkeypat
   signal_repo.mark_failed = cannot_mark
   with pytest.raises(RuntimeError, match="FAILED"):
     await service.handle_enqueued(payload=_payload())
+
+
+# ── Freshness gate (SIGNAL_MAX_AGE_SECONDS) ─────────────────────────
+
+
+def _seconds_ago(seconds: float) -> datetime:
+  return datetime.now(timezone.utc) - timedelta(seconds=seconds)
+
+
+@pytest.mark.parametrize("action", [SignalActionEnum.LONG, SignalActionEnum.SHORT])
+async def test_a_stale_entry_is_dropped_before_it_is_persisted(action):
+  service, publisher, notifier, broadcaster, signal_repo = _make_service(
+    max_age_seconds=60
+  )
+  result = await service.handle_enqueued(
+    payload=_payload(action=action, timestamp=_seconds_ago(61 + 5))
+  )
+  assert result["status"] == "stale"
+  # Dropped like a blocked signal: no row, no worker publish, no broadcast.
+  assert signal_repo.logged == []
+  assert publisher.published == []
+  assert broadcaster.calls == []
+  # The operator is told, because over NATS the producer never hears back.
+  assert len(notifier.messages) == 1
+  assert "stale timestamp" in notifier.messages[0]
+
+
+async def test_an_entry_inside_the_limit_is_accepted():
+  service, publisher, notifier, _, signal_repo = _make_service(max_age_seconds=60)
+  result = await service.handle_enqueued(payload=_payload(timestamp=_seconds_ago(30)))
+  assert result["status"] == "accepted"
+  assert len(signal_repo.logged) == 1
+  assert len(publisher.published) == 1
+  assert notifier.messages == []
+
+
+async def test_an_entry_stamped_in_the_future_is_dropped_too():
+  service, publisher, _, _, signal_repo = _make_service(max_age_seconds=60)
+  result = await service.handle_enqueued(payload=_payload(timestamp=_seconds_ago(-300)))
+  assert result["status"] == "stale"
+  assert signal_repo.logged == []
+  assert publisher.published == []
+
+
+async def test_a_naive_timestamp_is_read_as_utc():
+  service, _, _, _, signal_repo = _make_service(max_age_seconds=60)
+  fresh_naive = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=5)
+  result = await service.handle_enqueued(payload=_payload(timestamp=fresh_naive))
+  assert result["status"] == "accepted"
+  assert len(signal_repo.logged) == 1
+
+
+@pytest.mark.parametrize(
+  "action",
+  [
+    SignalActionEnum.TP1,
+    SignalActionEnum.TP2,
+    SignalActionEnum.SL,
+    SignalActionEnum.R_SL,
+    SignalActionEnum.FLAT,
+  ],
+)
+async def test_a_stale_close_still_reaches_the_workers(action):
+  """Dropping a late exit would leave a worker holding a trade the producer
+  believes is over, and NATS never tells the producer."""
+  service, publisher, _, _, signal_repo = _make_service(max_age_seconds=60)
+  result = await service.handle_enqueued(
+    payload=_payload(action=action, timestamp=_seconds_ago(3600))
+  )
+  assert result["status"] == "accepted"
+  assert len(signal_repo.logged) == 1
+  assert len(publisher.published) + len(publisher.flats) == 1
+
+
+async def test_a_zero_limit_turns_the_gate_off():
+  service, _, _, _, signal_repo = _make_service(max_age_seconds=0)
+  result = await service.handle_enqueued(payload=_payload(timestamp=_seconds_ago(9999)))
+  assert result["status"] == "accepted"
+  assert len(signal_repo.logged) == 1
+
+
+async def test_the_limit_defaults_to_the_signal_setting(monkeypatch):
+  monkeypatch.setattr(settings.signal, "MAX_AGE_SECONDS", 60.0)
+  service = SignalProcessingService(
+    signal_repository=FakeSignalRepository(),
+    setting_repository=FakeSettingRepository(),
+    publisher=FakePublisher(),
+    notifier=FakeNotifier(),
+    webhook_secret="secret",
+  )
+  result = await service.handle_enqueued(payload=_payload(timestamp=_seconds_ago(120)))
+  assert result["status"] == "stale"
+
+
+async def test_a_redelivery_of_an_accepted_entry_is_not_dropped_for_age():
+  """The limit decides whether to take a signal on. An entry whose row exists
+  was taken on while fresh; its redelivery must still be finished."""
+  service, publisher, _, _, signal_repo = _make_service(max_age_seconds=60)
+  payload = _payload(timestamp=_seconds_ago(10))
+  first = await service.handle_enqueued(payload=payload)
+  assert first["status"] == "accepted"
+
+  # The same alert comes back once the entry would no longer pass the gate.
+  service._max_age_seconds = 1
+  again = await service.handle_enqueued(payload=payload, redelivered=True)
+  assert again["status"] == "duplicate"
+  assert len(signal_repo.logged) == 1
+  assert len(publisher.published) == 1
+
+
+async def test_a_failed_stale_notification_does_not_break_the_drop():
+  service, _, notifier, _, signal_repo = _make_service(max_age_seconds=60)
+
+  async def broken_send(message):
+    raise RuntimeError("telegram down")
+
+  notifier.send_message = broken_send
+  result = await service.handle_enqueued(payload=_payload(timestamp=_seconds_ago(500)))
+  assert result["status"] == "stale"
+  assert signal_repo.logged == []
