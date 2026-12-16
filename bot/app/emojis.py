@@ -59,6 +59,8 @@ LONG = _e(":green_square:")
 SHORT = _e(":red_square:")
 TP1 = _e(":bullseye:")
 TP2 = _e(":rocket:")
+# A single-target trade's one target: the same full exit as TP2, the same glyph.
+TP = _e(":rocket:")
 R_SL = _e(":shield:")
 SL = _e(":hollow_red_circle:")
 FLAT = _e(":white_flag:")

@@ -69,10 +69,12 @@ class TradeResponse(BaseModel):
   sl: Optional[float]
   tp1: Optional[float]
   tp2: Optional[float]
+  # A single-target trade's one take-profit; ``tp1``/``tp2`` are then null.
+  tp: Optional[float] = None
   is_running: bool
   risk_percent: float
   status: TradeStatusEnum
-  # The event that last moved the trade (TP1/TP2/SL/R_SL/FLAT/...). Several map
+  # The event that last moved the trade (TP1/TP2/TP/SL/R_SL/FLAT/...). Several map
   # onto the same status, so this is what says *how* a trade ended.
   last_action: Optional[str] = None
   reject_reason: Optional[str]

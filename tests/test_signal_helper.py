@@ -182,3 +182,18 @@ def test_payload_from_stored_accepts_a_row_without_a_token():
   )
   assert "token" not in stored
   assert payload_from_stored(stored).signal_uxid == "9F2C4B7E18A3D605"
+
+
+def test_parse_signal_carries_a_single_target_tp():
+  payload = _payload(
+    position=PositionSchema(
+      action=SignalActionEnum.LONG, price=100.0, quantity=1.0, sl=95.0, tp=110.0
+    )
+  )
+  signal = parse_signal(payload, "sig-1")
+  assert signal.tp == 110.0
+  assert signal.tp1 is None and signal.tp2 is None
+
+
+def test_tp_has_the_take_profit_glyph():
+  assert action_to_emoji(SignalActionEnum.TP) == em.TP

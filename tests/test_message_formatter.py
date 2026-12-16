@@ -560,3 +560,20 @@ def test_the_reopen_notice_names_the_reopen():
 def test_a_plain_entry_is_not_labelled_reopened():
   notice = format_broadcast_update_notice(_reopened_record(), 0)
   assert "reopened" not in notice
+
+
+def test_single_target_entry_renders_its_one_take_profit():
+  entry = _event(tp1=None, tp2=None, tp=110.0)
+  msg = format_broadcast_message(_record(events=[entry]))
+  assert "SL: 95 | TP: 110" in msg
+  assert "TP1:" not in msg and "TP2:" not in msg
+
+
+def test_single_target_tp_closes_the_message():
+  entry = _event(tp1=None, tp2=None, tp=110.0)
+  msg = format_broadcast_message(
+    _record(
+      events=[entry, _event("TP", price=110.0)], status=BroadcastStatusEnum.CLOSED
+    )
+  )
+  assert f"{em.TP} TP" in msg

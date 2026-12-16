@@ -89,6 +89,8 @@ class Signal(Base):
   sl: Mapped[float | None] = mapped_column(Numeric(20, 8), nullable=True)
   tp1: Mapped[float | None] = mapped_column(Numeric(20, 8), nullable=True)
   tp2: Mapped[float | None] = mapped_column(Numeric(20, 8), nullable=True)
+  # A single-target entry's one take-profit; tp1/tp2 are then null.
+  tp: Mapped[float | None] = mapped_column(Numeric(20, 8), nullable=True)
   is_running: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
   risk_percent: Mapped[float] = mapped_column(
     Numeric(10, 4), nullable=False, default=0.0
@@ -214,6 +216,8 @@ class Trade(Base):
   sl: Mapped[float | None] = mapped_column(Numeric(20, 8), nullable=True)
   tp1: Mapped[float | None] = mapped_column(Numeric(20, 8), nullable=True)
   tp2: Mapped[float | None] = mapped_column(Numeric(20, 8), nullable=True)
+  # A single-target trade's one take-profit; tp1/tp2 are then null.
+  tp: Mapped[float | None] = mapped_column(Numeric(20, 8), nullable=True)
   is_running: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
   risk_percent: Mapped[float] = mapped_column(
     Numeric(10, 4), nullable=False, default=0.0

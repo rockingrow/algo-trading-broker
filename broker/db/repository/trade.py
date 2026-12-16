@@ -226,6 +226,7 @@ class SqlAlchemyTradeRepository:
         sl=event.sl,
         tp1=event.tp1,
         tp2=event.tp2,
+        tp=event.tp,
         is_running=is_running,
         risk_percent=event.risk_percent,
         status=trade_status,

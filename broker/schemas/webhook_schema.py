@@ -7,7 +7,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from broker.helpers.uxid_helper import UXID_LENGTH, is_valid_uxid, new_uxid
 from broker.schemas.core import SignalActionEnum
@@ -30,6 +30,10 @@ class PositionSchema(BaseModel):
   sl: Optional[float] = None
   tp1: Optional[float] = None
   tp2: Optional[float] = None
+  # A single-target entry's one take-profit, sent instead of ``tp1``/``tp2``.
+  # The worker rests it on the order exactly as it rests ``tp2`` on a split
+  # entry, and the trade's exit is the ``TP`` action.
+  tp: Optional[float] = None
   risk_percent: Optional[float] = None
   tp1_percent: Optional[float] = None
   # When true the worker sizes the position off account *equity* (balance plus
@@ -41,6 +45,22 @@ class PositionSchema(BaseModel):
   is_scale_position: Optional[bool] = None
   scale_strategy: Optional[str] = None
   scaling: Optional[ScalingSchema] = None
+
+  @model_validator(mode="after")
+  def _one_bracket_shape(self) -> "PositionSchema":
+    """Refuse a position naming both a single target and a split one.
+
+    ``tp`` says the trade has one target; ``tp1``/``tp2`` say it has two. A
+    worker can rest only one take-profit, so a payload carrying both would rest
+    whichever it happened to read first — refused here, before anything is
+    persisted or fanned out.
+    """
+    if self.tp is not None and (self.tp1 is not None or self.tp2 is not None):
+      raise ValueError(
+        "position carries tp together with tp1/tp2: send tp for a single "
+        "target, or tp1/tp2 for a split one"
+      )
+    return self
 
 
 class IndicatorsSchema(BaseModel):

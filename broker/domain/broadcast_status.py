@@ -16,6 +16,7 @@ from broker.schemas.core import BroadcastStatusEnum, SignalActionEnum
 CLOSING_ACTIONS: frozenset[SignalActionEnum] = frozenset(
   {
     SignalActionEnum.TP2,
+    SignalActionEnum.TP,
     SignalActionEnum.SL,
     SignalActionEnum.R_SL,
     SignalActionEnum.FLAT,
@@ -110,6 +111,7 @@ def fold_status(events) -> BroadcastStatusEnum | None:
 #: action of its own and reads as ``FLAT``.
 _WORKER_CLOSING_ACTIONS: dict[str, SignalActionEnum] = {
   "TP2": SignalActionEnum.TP2,
+  "TP": SignalActionEnum.TP,
   "SL": SignalActionEnum.SL,
   "R_SL": SignalActionEnum.R_SL,
 }
@@ -119,7 +121,7 @@ def closing_action_for_workers(actions) -> SignalActionEnum:
   """The action a cycle is closed with once every worker holding it is out.
 
   *actions* are the ``latest_action`` values of the workers that took the
-  cycle. One shared ``TP2`` / ``SL`` / ``R_SL`` is kept, so the message says
+  cycle. One shared ``TP2`` / ``TP`` / ``SL`` / ``R_SL`` is kept, so the message says
   how the trade ended; anything else — a terminal or forced close, a FLAT, or
   accounts that left in different ways — is ``FLAT``, the one action that
   claims nothing about the price the trade ended at.

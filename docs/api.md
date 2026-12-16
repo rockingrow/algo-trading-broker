@@ -150,7 +150,11 @@ The wait for that ack is capped at `WEBHOOK_ENQUEUE_TIMEOUT`: past it the respon
 }
 ```
 
-**Supported Actions:** `LONG`, `SHORT`, `TP1`, `TP2`, `R_SL`, `SL`, `FLAT`.
+**Supported Actions:** `LONG`, `SHORT`, `TP1`, `TP2`, `TP`, `R_SL`, `SL`, `FLAT`.
+
+`TP` is the one exit of a **single-target** trade: a full close, handled by the
+worker exactly as `TP2`. Its entry carries the target as `position.tp` instead
+of `tp1`/`tp2` — see [Position fields](#position-fields--tp1tp2sl-vs-scaling).
 
 **`signal_uxid` (optional, and worth sending):** a 16-character hex short uuid the
 TradingView strategy generates once per *trade cycle* and reuses across
@@ -207,7 +211,8 @@ To support this, the `position` block carries two sets of exit levels:
 
 | Field | Purpose |
 | ----- | ------- |
-| `tp1`, `tp2`, `sl` | Base levels from the **primary** strategy logic — always present. |
+| `tp1`, `tp2`, `sl` | Base levels from the **primary** strategy logic. `tp1` is a partial close the worker runs only on a `TP1` signal; `tp2` is rested on the order. |
+| `tp` | A **single-target** entry's one take-profit, sent *instead of* `tp1`/`tp2` and rested on the order the same way. A position carrying `tp` together with `tp1` or `tp2` is refused with `422`. The trade's exit is the `TP` action. A legacy entry with `tp2` and no `tp1` is still a single target and still closes with `TP2`. |
 | `use_equity_sizing` | `true` when the worker should size the position off account **equity** (balance + floating P/L) instead of the plain balance. Optional — omitted (or `null`) leaves the worker's own default in place. Forwarded as-is on the NATS `SIGNAL` payload. |
 | `is_scale_position` | `true` when a sub-strategy wants to **scale into** an existing open position rather than open a new one. |
 | `scale_strategy` | Name of the sub-strategy that triggered the scale-in (e.g. `LOW_RR_TIER`). Lets workers apply sub-strategy-specific position sizing or risk rules. |

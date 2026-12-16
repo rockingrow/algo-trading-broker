@@ -1,5 +1,6 @@
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -371,3 +372,53 @@ def test_position_event_missing_required_rejected():
 def test_position_event_invalid_market_rejected():
   with pytest.raises(ValidationError):
     PositionEvent(**_event_dict(market="STOCKS"))
+
+
+# ── Single-target take-profit ──────────────────────────────────────
+
+
+def test_single_target_entry_with_tp_is_valid():
+  position = {"action": "LONG", "price": 1.0, "quantity": 1.0, "sl": 0.9, "tp": 1.2}
+  payload = WebhookPayload(**_payload_dict(position=position))
+  assert payload.position.tp == 1.2
+  assert payload.position.tp1 is None and payload.position.tp2 is None
+
+
+def test_tp_action_is_accepted():
+  payload = WebhookPayload(**_payload_dict(position={"action": "TP", "price": 1.2}))
+  assert payload.position.action is SignalActionEnum.TP
+
+
+@pytest.mark.parametrize(
+  "split", [{"tp1": 1.1}, {"tp2": 1.2}, {"tp1": 1.1, "tp2": 1.2}]
+)
+def test_tp_together_with_a_split_target_is_rejected(split):
+  position = {"action": "LONG", "price": 1.0, "quantity": 1.0, "tp": 1.3, **split}
+  with pytest.raises(ValidationError, match="tp together with tp1/tp2"):
+    WebhookPayload(**_payload_dict(position=position))
+
+
+# ── The published single-target samples parse ──────────────────────
+
+_EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+
+
+def _sample(*parts: str) -> dict:
+  return json.loads(_EXAMPLES.joinpath(*parts).read_text(encoding="utf-8"))
+
+
+def test_single_target_webhook_samples_parse():
+  entry = WebhookPayload(**_sample("webhook", "entry.long.tp.json"))
+  assert entry.position.tp is not None and entry.position.tp2 is None
+  close = WebhookPayload(**_sample("webhook", "close.tp.json"))
+  assert close.position.action is SignalActionEnum.TP
+
+
+def test_single_target_nats_samples_parse():
+  entry = TradingSignal(**_sample("nats", "entry.long.tp.json"))
+  assert entry.tp is not None and entry.tp2 is None
+  close = TradingSignal(**_sample("nats", "close.tp.json"))
+  # TradingSignal keeps enum values, the shape it publishes.
+  assert close.action == SignalActionEnum.TP.value
+  event = PositionEvent(**_sample("nats", "trade.updated.tp.json"))
+  assert event.status == "TP" and event.tp is not None

@@ -67,6 +67,7 @@ class SqlAlchemySignalRepository:
       sl=pos.sl,
       tp1=pos.tp1,
       tp2=pos.tp2,
+      tp=pos.tp,
       is_running=pos.is_running if pos.is_running is not None else False,
       # Mirror parse_signal's precedence: position-level risk_percent wins,
       # then inputs.risk_percent, else 0.0. Keeping these in sync ensures the
