@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A producer with one take-profit had to spell it `tp2` with `tp1 = null` and
   close it with `TP2`. `SignalActionEnum` gains `TP` and the webhook's
   `position` block gains `tp`, the entry's one take-profit, sent instead of
-  `tp1`/`tp2` (a position carrying both shapes is refused with `422`). `tp` is
+  `tp1`/`tp2`. A position naming both shapes is relayed untouched — the broker
+  routes signals and never judges a bracket — and the worker rests `tp2`. `tp` is
   forwarded on the `SIGNAL` payload, stored on `signals` and `trades`, captured
   in the broadcast event and shown on the message, the trade card and the bot's
   card in place of `TP1`/`TP2`. A `TP` closes the broadcast cycle like `TP2`,

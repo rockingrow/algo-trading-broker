@@ -392,10 +392,18 @@ def test_tp_action_is_accepted():
 @pytest.mark.parametrize(
   "split", [{"tp1": 1.1}, {"tp2": 1.2}, {"tp1": 1.1, "tp2": 1.2}]
 )
-def test_tp_together_with_a_split_target_is_rejected(split):
+def test_tp_together_with_a_split_target_is_relayed(split):
+  """Both shapes at once is a producer's business, not the broker's.
+
+  The broker routes signals to workers; it never judges a bracket, because a
+  refusal here would drop a live signal that the worker knows how to execute
+  (it resolves the pair first). Every level is kept as sent.
+  """
   position = {"action": "LONG", "price": 1.0, "quantity": 1.0, "tp": 1.3, **split}
-  with pytest.raises(ValidationError, match="tp together with tp1/tp2"):
-    WebhookPayload(**_payload_dict(position=position))
+  payload = WebhookPayload(**_payload_dict(position=position))
+  assert payload.position.tp == 1.3
+  assert payload.position.tp1 == split.get("tp1")
+  assert payload.position.tp2 == split.get("tp2")
 
 
 # ── The published single-target samples parse ──────────────────────

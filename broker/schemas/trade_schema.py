@@ -66,10 +66,12 @@ class TradeResponse(BaseModel):
   action: SignalActionEnum
   price: float
   quantity: float
-  sl: Optional[float]
-  tp1: Optional[float]
-  tp2: Optional[float]
-  # A single-target trade's one take-profit; ``tp1``/``tp2`` are then null.
+  sl: Optional[float] = None
+  # Every bracket level is optional and defaulted: a trade carries the shape its
+  # producer sent — ``tp`` alone, or the ``tp1``/``tp2`` pair — and the levels it
+  # does not use stay null.
+  tp1: Optional[float] = None
+  tp2: Optional[float] = None
   tp: Optional[float] = None
   is_running: bool
   risk_percent: float
