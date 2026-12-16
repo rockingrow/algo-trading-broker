@@ -196,6 +196,7 @@ def build_broadcast_event(
     "sl": pos.sl,
     "tp1": pos.tp1,
     "tp2": pos.tp2,
+    "tp": pos.tp,
     "risk_percent": risk_percent,
     "tp1_percent": pos.tp1_percent,
     "move_sl_to_be": pos.move_sl_to_be,

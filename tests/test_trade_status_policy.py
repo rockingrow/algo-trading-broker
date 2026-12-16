@@ -176,3 +176,11 @@ def test_worker_table_action_is_blank_when_there_is_no_action_yet():
 def test_worker_table_action_keeps_an_unknown_status_as_it_came():
   """A status this broker has no label for is still worth reading."""
   assert worker_table_action("NOPE") == "NOPE"
+
+
+def test_a_single_target_tp_closes_the_trade_and_names_itself():
+  assert policy.to_trade_status("TP") == TradeStatusEnum.CLOSED
+  assert policy.to_last_action("TP") == "TP"
+  assert policy.is_open("TP") is False
+  assert worker_table_status(TradeStatusEnum.CLOSED) == "CLOSED"
+  assert worker_table_action("TP") == "TP"

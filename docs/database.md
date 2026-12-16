@@ -10,10 +10,11 @@
 | `symbol` | String(50) | Trading symbol (e.g., XAUUSD) |
 | `timeframe` | String(20) | Chart timeframe (e.g., M15) |
 | `timestamp` | DateTime | Signal generation time from TradingView |
-| `action` | Enum | LONG, SHORT, TP1, TP2, R_SL, SL, FLAT |
+| `action` | Enum | LONG, SHORT, TP1, TP2, TP, R_SL, SL, FLAT |
 | `price` | Numeric(20,8) | Entry/trigger price |
 | `quantity` | Numeric(20,8) | Lot size / volume |
 | `sl`, `tp1`, `tp2` | Numeric(20,8) | Exit prices (nullable) |
+| `tp` | Numeric(20,8) | A single-target entry's one take-profit (nullable; `tp1`/`tp2` are then null) |
 | `is_running` | Boolean | Strategy active state |
 | `risk_percent` | Numeric(10,4) | Risk percentage for position sizing |
 | `is_scale_position` | Boolean | Whether this signal scales into an existing position |
@@ -44,10 +45,11 @@
 | `strategy_code` | String(255) | Mapping between strategy and number (defined by Worker) |
 | `ref_id` | String(255) | Worker's source position reference id (original entry; shared by all child executions; nullable) |
 | `symbol` | String(50) | Trading symbol |
-| `action` | Enum | LONG, SHORT, TP1, TP2, R_SL, SL, FLAT |
+| `action` | Enum | LONG, SHORT, TP1, TP2, TP, R_SL, SL, FLAT |
 | `price` | Numeric(20,8) | Execution price |
 | `quantity` | Numeric(20,8) | Lot size |
 | `sl`, `tp1`, `tp2` | Numeric(20,8) | Exit prices (nullable) |
+| `tp` | Numeric(20,8) | A single-target entry's one take-profit (nullable; `tp1`/`tp2` are then null) |
 | `is_running` | Boolean | Strategy active state |
 | `risk_percent` | Numeric(10,4) | Risk percentage used |
 | `comment` | String(255) | Trade comment (nullable) |
@@ -295,7 +297,7 @@ one message per action.
 | `signal_uxid` | String(16) | 16-char uppercase-hex cycle correlator (matches `signals.signal_uxid`) |
 | `symbol` | String(50) | Symbol carried on the entry signal |
 | `timeframe` | String(20) (Nullable) | Chart timeframe carried on the entry signal |
-| `status` | Enum | `RUNNING` on the entry, `TP1` once the partial take-profit fills, `CLOSED` when a closing action arrives (TP2, R_SL, SL, FLAT) or an operator FLAT covers the cycle. Never moves backwards — see [The three header states](telegram.md#the-three-header-states) |
+| `status` | Enum | `RUNNING` on the entry, `TP1` once the partial take-profit fills, `CLOSED` when a closing action arrives (TP2, TP, R_SL, SL, FLAT) or an operator FLAT covers the cycle. Never moves backwards — see [The three header states](telegram.md#the-three-header-states) |
 | `events` | JSONB | Ordered list of stored action events — action, price/qty/levels, timestamp, attempt number, indicator/input dumps. An operator FLAT appends `{"action": "FLAT", "source": "ADMIN", "signal_id": null, ...}` with no levels (see [What closes a cycle](telegram.md#what-closes-a-cycle)) |
 | `last_seq` | Integer | Sequence number of the most recent write-log entry against this cycle (see below) |
 | `last_broadcast_at` | DateTime (Nullable) | Timestamp of the last successful dispatcher run for this cycle |

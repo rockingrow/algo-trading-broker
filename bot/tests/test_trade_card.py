@@ -403,3 +403,15 @@ async def test_unknown_card_button_tells_the_user_plainly():
   await handlers.cb_unknown(call)
   assert call.answers[0][1] is True
   assert "isn't supported" in call.answers[0][0]
+
+
+def test_single_target_card_shows_one_take_profit():
+  body = card.format_trade_card(_trade(tp1=None, tp2=None, tp=68000.0), 7.0)
+  assert "TP: <code>68000</code>" in body
+  assert "TP1:" not in body and "TP2:" not in body
+
+
+def test_split_card_still_shows_both_targets():
+  body = card.format_trade_card(_trade(), 7.0)
+  assert "TP1: <code>67000</code>" in body
+  assert "TP2: <code>69000</code>" in body

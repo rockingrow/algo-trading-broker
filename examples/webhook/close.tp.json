@@ -1,0 +1,18 @@
+{
+  "strategy": "MT5_GOLD_STOCH_RSI_M15_V1",
+  "symbol": "OANDA:XAUUSD",
+  "timeframe": "15",
+  "timestamp": "2026-04-11 15:45:00",
+  "signal_uxid": "a73d19c4e08b5f21",
+  "position": {
+    "action": "TP",
+    "price": 2343.20,
+    "quantity": 6.0000,
+    "risk_percent": 3.0,
+    "is_running": false,
+    "use_equity_sizing": false
+  },
+  "indicators": {},
+  "inputs": {},
+  "token": "secret_token_tu_tradingview"
+}

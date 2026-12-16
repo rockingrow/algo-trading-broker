@@ -42,3 +42,13 @@ def test_a_reopen_steps_back_to_the_status_it_carries():
 def test_fold_status_ignores_what_it_cannot_read():
   assert fold_status([]) is None
   assert fold_status([{"action": "NOPE"}, "junk"]) is None
+
+
+def test_a_single_target_tp_closes_the_cycle():
+  events = [{"action": "LONG"}, {"action": "TP"}]
+  assert fold_status(events) is BroadcastStatusEnum.CLOSED
+
+
+def test_workers_leaving_at_the_single_target_close_it_as_tp():
+  assert closing_action_for_workers(["TP", "TP"]) is SignalActionEnum.TP
+  assert closing_action_for_workers(["TP", "SL"]) is SignalActionEnum.FLAT

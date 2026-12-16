@@ -8,6 +8,9 @@ class SignalActionEnum(str, Enum):
   SHORT = "SHORT"
   TP1 = "TP1"
   TP2 = "TP2"
+  # The one target of a single-target trade: a full close, as TP2 is. Its entry
+  # carries ``tp`` instead of ``tp1``/``tp2``.
+  TP = "TP"
   R_SL = "R_SL"
   SL = "SL"
   FLAT = "FLAT"
@@ -67,7 +70,7 @@ class BroadcastStatusEnum(str, Enum):
   not a close; it is its own status because the header names the level the
   trade reached, and ``RUNNING`` would hide it.
 
-  ``CLOSED`` — a terminal action (TP2, SL, R_SL, FLAT) ended it. The message
+  ``CLOSED`` — a terminal action (TP2, TP, SL, R_SL, FLAT) ended it. The message
   keeps its history but stops advertising an open position.
 
   The order is the order a cycle walks: see

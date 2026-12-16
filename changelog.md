@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A single-target trade has its own exit, `TP`, and its own target, `tp`.**
+  A producer with one take-profit had to spell it `tp2` with `tp1 = null` and
+  close it with `TP2`. `SignalActionEnum` gains `TP` and the webhook's
+  `position` block gains `tp`, the entry's one take-profit, sent instead of
+  `tp1`/`tp2`. A position naming both shapes is relayed untouched — the broker
+  routes signals and never judges a bracket — and the worker rests `tp2`. `tp` is
+  forwarded on the `SIGNAL` payload, stored on `signals` and `trades`, captured
+  in the broadcast event and shown on the message, the trade card and the bot's
+  card in place of `TP1`/`TP2`. A `TP` closes the broadcast cycle like `TP2`,
+  a worker `TRADE` event with status `TP` closes the trade, and accounts that
+  all left at `TP` close the cycle as `TP` rather than `FLAT`. Samples:
+  `examples/webhook/{entry.long.tp,close.tp}.json`,
+  `examples/nats/{entry.long.tp,close.tp,trade.updated.tp}.json`, Bruno
+  `Webhook - TP`. Migration `7a3e5c9d1b24` adds `TP` to `signalactionenum`
+  and the two columns: run `make db-upgrade` before the broker restarts on this
+  code, and deploy workers that know `TP` before any producer sends it.
+
 ### Changed
 
 - **The broadcast's Workers table now says *how* each account left the trade.**

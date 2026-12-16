@@ -1,0 +1,36 @@
+info:
+  name: Webhook - TP
+  type: http
+  seq: 7
+
+http:
+  method: POST
+  url: "{{url}}/secret/webhook"
+  body:
+    type: json
+    data: |-
+      {
+        "strategy": "{{process.env.strategy}}",
+        "token": "{{webhook_token}}",
+        "symbol": "OANDA:{{process.env.symbol}}",
+        "timeframe": "5",
+        "timestamp": "2026-04-22 04:30:00",
+        "signal_uxid": "9f2c4b7e18a3d009",
+        "position": {
+          "action": "TP",
+          "price": 60100,
+          "quantity": 2.2,
+          "risk_percent": 3.0,
+          "use_equity_sizing": true,
+          "is_running": false
+        },
+        "indicators": {},
+        "inputs": {}
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
