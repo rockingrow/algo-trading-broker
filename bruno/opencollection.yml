@@ -11,6 +11,8 @@ docs:
 
     ## Collection root
 
+    Position charts use core NATS. The exit picture includes `exit_at` and `exit_price`. See [the exit envelope](examples/nats/chart_exit.json) and [the CHART_REDRAW request](examples/nats/chart_redraw.json). No HTTP request is needed.
+
     [opencollection.yml](bruno/opencollection.yml) — collection manifest (`Algo Trading Broker`). Ignores `node_modules` and `.git`.
 
     ## Environments — [environments/](bruno/environments/)

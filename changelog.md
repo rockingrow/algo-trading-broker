@@ -145,6 +145,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Closed broadcasts verify the pictured action, time and price.** The
+  broker checks `exit_at` and `exit_price` and requests a matching exit PNG
+  over `CHART_REDRAW` when necessary. Telegram media retries continue after
+  a successful caption update without repeating notices.
+- **Exit charts wait for the broadcast to close.** When the engine infers
+  a fill before the worker reports it, the broker keeps the entry picture
+  until `CLOSED`. It also keeps both files when the engine renders them
+  within the same second, so Telegram can replace the original photo.
+
 - **A broadcast cycle now closes when the last worker holding it leaves the
   trade.** The header went `CLOSED` only on a strategy exit or an operator
   FLAT, and a strategy does not always send one — when MT5 hits the SL itself,

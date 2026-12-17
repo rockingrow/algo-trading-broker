@@ -1155,7 +1155,7 @@ async def test_a_chart_is_not_attached_to_an_expired_cycle(repo, monkeypatch):
     return cycle.id
 
   async def chart_state(view):
-    return SimpleNamespace(name="exit.png", png=b"png"), {}
+    return SimpleNamespace(name="exit.png", png=b"png"), {}, None
 
   monkeypatch.setattr(repo, "find_cycle_id", find_cycle_id, raising=False)
   monkeypatch.setattr(dispatcher, "_charts_on", lambda: True)

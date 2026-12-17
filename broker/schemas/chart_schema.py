@@ -22,7 +22,7 @@ import re
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, Field, FiniteFloat, field_validator
 
 from broker.helpers.uxid_helper import UXID_LENGTH, is_valid_uxid
 
@@ -37,6 +37,30 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _NAME_PART = re.compile(r"^[A-Za-z0-9._-]{1,50}$")
 
 
+class ChartRedraw(BaseModel):
+  """A stored close for QTE to draw. The reply must match this exact event."""
+
+  schema_version: Literal[1] = 1
+  strategy: str = Field(min_length=1, max_length=50)
+  symbol: str = Field(min_length=1, max_length=50)
+  signal_uxid: str = Field(pattern=rf"^[0-9A-F]{{{UXID_LENGTH}}}$")
+  action: Literal["SL", "TP", "TP2", "R_SL", "FLAT"]
+  exit_at: AwareDatetime
+  exit_price: FiniteFloat = Field(gt=0, strict=True)
+
+  def matches(self, chart: PositionChartMessage) -> bool:
+    return (
+      chart.kind == "exit"
+      and not chart.demo
+      and chart.strategy == self.strategy
+      and chart.symbol == self.symbol
+      and chart.signal_uxid == self.signal_uxid
+      and chart.action == self.action
+      and chart.exit_at == self.exit_at
+      and chart.exit_price == self.exit_price
+    )
+
+
 class PositionChartMessage(BaseModel):
   """One position chart: which cycle it belongs to, and the picture."""
 
@@ -48,6 +72,9 @@ class PositionChartMessage(BaseModel):
   kind: Literal["entry", "exit"]
   action: str = Field(min_length=1, max_length=10)
   created_at: datetime
+  # The pictured close, independent of when a replay rendered the file.
+  exit_at: AwareDatetime | None = None
+  exit_price: FiniteFloat | None = None
   #: Plain text written by QTE; the broker escapes it before Telegram sees it.
   caption: str = Field(default="", max_length=900)
   #: A drill from ``make demo-chart`` — logged as such, delivered the same way.

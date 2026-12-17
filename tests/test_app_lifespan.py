@@ -118,6 +118,7 @@ async def test_services_stop_in_reverse_start_order(recorder):
   stops = [event[5:] for event in recorder.events if event.startswith("stop:")]
   assert stops == list(reversed(starts))
   # The contract the order encodes.
+  assert starts.index("PositionChartConsumer") < starts.index("broadcast_dispatcher")
   assert stops.index("SignalWorker") < stops.index("broadcast_dispatcher")
   assert stops.index("BroadcastExpiryJob") < stops.index("broadcast_dispatcher")
   assert stops.index("TradeEventConsumer") < stops.index("TradeCardService")

@@ -23,7 +23,8 @@ the store on every pass, so:
 
 **Images live on disk, not in Postgres.** Each one is written to
 ``CHART_DIR`` (git-ignored, a volume in Docker) as
-``<symbol>_<timeframe>_<signal_uxid>_<timestamp>.png``. What each chat's
+``<symbol>_<timeframe>_<signal_uxid>_<timestamp>.png``, with a content suffix
+for exits that may be redrawn during the same second. What each chat's
 message currently carries is kept beside them in
 ``<symbol>_<strategy>_<signal_uxid>.json`` — no table, no migration. The timeframe stays out of that name because the
 dispatcher, which reads it, does not know how QTE spelled it.
@@ -42,17 +43,26 @@ import json
 import re
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import timezone
+from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from typing import Optional, Protocol
 
 from nats.aio.subscription import Subscription
+from nats.errors import NoRespondersError
 from pydantic import ValidationError
 
+from broker.domain.broadcast_status import WORKERS_CLOSE_SOURCE
 from broker.logger import get_logger
-from broker.nats import CHART_SUBJECT_FILTER, NatsClient, nats_client
-from broker.schemas.chart_schema import PositionChartMessage
+from broker.nats import (
+  CHART_REDRAW_SUBJECT,
+  CHART_SUBJECT_FILTER,
+  NatsClient,
+  nats_client,
+)
+from broker.schemas.chart_schema import ChartRedraw, PositionChartMessage
 from broker.settings import settings
 
 log = get_logger(__name__)
@@ -67,6 +77,7 @@ _UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 #: without the index saying which one — the index file was lost. Never a real
 #: file name, so the next chart is still attached.
 UNKNOWN_ATTACHMENT = "?"
+ChartRetry = Callable[[tuple[str, str, str]], None]
 
 
 @dataclass(frozen=True)
@@ -77,10 +88,30 @@ class ChartImage:
   png: bytes
 
 
+def _matches_close(picture: dict, event: dict) -> bool:
+  """A bar inference can be days early, even for the same action."""
+  if picture.get("action") != event.get("action"):
+    return False
+  if not picture.get("exit_at"):
+    # Old strategy charts lack a fill time. Never infer a worker close from one.
+    return event.get("source") != WORKERS_CLOSE_SOURCE
+  try:
+    pictured = datetime.fromisoformat(picture["exit_at"])
+    closed = datetime.fromisoformat(event["timestamp"])
+  except (KeyError, ValueError, TypeError):
+    return False
+  if closed.tzinfo is None:
+    closed = closed.replace(tzinfo=timezone.utc)
+  return pictured == closed and (
+    event.get("price") is None or event["price"] == picture.get("exit_price")
+  )
+
+
 class ChartStore:
   """The chart folder: PNG files, and one small JSON per cycle.
 
-  The JSON holds the cycle's ``latest`` picture and, per chat, the picture
+  The JSON holds the cycle's ``latest`` picture, its ``entry`` for as long as
+  the broker still shows an open position, and, per chat, the picture
   that chat's message carries (``attached``). Both the consumer and the
   dispatcher write it, from worker threads, so every read-modify-write runs
   under one lock.
@@ -128,7 +159,9 @@ class ChartStore:
 
   # ── Writers ─────────────────────────────────────────────────────────
 
-  def save(self, chart: PositionChartMessage, image: bytes) -> Path:
+  def save(
+    self, chart: PositionChartMessage, image: bytes, *, verified: bool = False
+  ) -> Path:
     """Write the PNG and make it the cycle's latest picture.
 
     An entry picture arriving after the cycle's exit picture is stored but
@@ -137,18 +170,41 @@ class ChartStore:
     path = self.image_path(chart)
     with self._lock:
       self.root.mkdir(parents=True, exist_ok=True)
-      path.write_bytes(image)
       index = self._read(chart.symbol, chart.strategy, chart.signal_uxid)
       latest = index.get("latest") if isinstance(index.get("latest"), dict) else None
-      if latest and latest.get("kind") == "exit" and chart.kind == "entry":
-        return path
+      # Migrate an entry written before the index kept both pictures.
+      if latest and latest.get("kind") == "entry":
+        index["entry"] = latest.get("file")
+      # Catch-up can render both pictures within one second. The dispatcher
+      # compares file names to decide whether Telegram needs a media edit.
+      if chart.kind == "exit":
+        # Two renders in the same second may carry different actions or prices.
+        digest = sha256(image).hexdigest()[:12]
+        path = path.with_stem(f"{path.stem}_exit_{digest}")
+      if chart.kind == "entry":
+        if latest and latest.get("kind") == "exit" and path.name == latest.get("file"):
+          path = path.with_stem(f"{path.stem}_entry")
+        index["entry"] = path.name
+      path.write_bytes(image)
+      if chart.kind == "exit" or not latest or latest.get("kind") != "exit":
+        picture = {
+          "file": path.name,
+          "kind": chart.kind,
+          "action": chart.action,
+          "exit_at": chart.exit_at.isoformat() if chart.exit_at else None,
+          "exit_price": chart.exit_price,
+          "demo": chart.demo,
+        }
+        index["latest"] = picture
+        if verified:
+          # A late bar inference must not displace an exact redraw.
+          index["verified"] = picture
       index.update(
         {
           "strategy": chart.strategy,
           "symbol": chart.symbol,
           "timeframe": chart.timeframe,
           "signal_uxid": chart.signal_uxid,
-          "latest": {"file": path.name, "kind": chart.kind},
         }
       )
       index.setdefault("attached", {})
@@ -172,15 +228,65 @@ class ChartStore:
 
   # ── Readers ─────────────────────────────────────────────────────────
 
-  def latest(self, symbol: str, strategy: str, signal_uxid: str) -> ChartImage | None:
-    """The picture the cycle's messages should carry, or None."""
+  def latest(
+    self, symbol: str, strategy: str, signal_uxid: str, *, closed: bool = True
+  ) -> ChartImage | None:
+    """Hold an early exit until the broker has closed the broadcast cycle."""
     with self._lock:
       index = self._read(symbol, strategy, signal_uxid)
     latest = index.get("latest")
     if not isinstance(latest, dict) or not latest.get("file"):
       return None
-    name = str(latest["file"])
-    if _UNSAFE.search(name):
+    if not closed and latest.get("kind") == "exit":
+      if not index.get("entry"):
+        return None
+      name = str(index["entry"])
+    else:
+      name = str(latest["file"])
+    return self._image(name)
+
+  def for_broadcast(
+    self, symbol: str, strategy: str, signal_uxid: str, closing: dict | None
+  ) -> tuple[ChartImage | None, ChartRedraw | None]:
+    """Choose a safe image and, when needed, request the precise broker close."""
+    with self._lock:
+      index = self._read(symbol, strategy, signal_uxid)
+    latest = index.get("latest")
+    if not isinstance(latest, dict):
+      return None, None
+    entry = latest.get("file") if latest.get("kind") == "entry" else index.get("entry")
+    if closing:
+      for picture in (index.get("verified"), latest):
+        if (
+          isinstance(picture, dict)
+          and picture.get("kind") == "exit"
+          and _matches_close(picture, closing)
+        ):
+          image = self._image(picture.get("file"))
+          if image is not None:
+            return image, None
+      # A worker can close independently of QTE. A normal strategy close
+      # has its own chart in flight. Ask only if a conflicting one arrived.
+      if not latest.get("demo") and (
+        closing.get("source") == WORKERS_CLOSE_SOURCE or latest.get("kind") == "exit"
+      ):
+        try:
+          request = ChartRedraw(
+            symbol=symbol,
+            strategy=strategy,
+            signal_uxid=signal_uxid,
+            action=closing.get("action"),
+            exit_at=closing.get("timestamp"),
+            exit_price=closing.get("price"),
+          )
+        except ValidationError:
+          log.warning("No verifiable chart close for %s uxid=%s", symbol, signal_uxid)
+        else:
+          return self._image(entry), request
+    return self._image(entry), None
+
+  def _image(self, name: str | None) -> ChartImage | None:
+    if not isinstance(name, str) or not name or _UNSAFE.search(name):
       return None
     try:
       return ChartImage(name, (self.root / name).read_bytes())
@@ -200,9 +306,11 @@ class ChartStore:
 class ChartAttacher(Protocol):
   """What the consumer needs of ``BroadcastDispatcher``."""
 
+  def set_chart_retry(self, callback: ChartRetry | None) -> None: ...
+
   async def attach_chart(
     self, *, symbol: str, strategy: str, signal_uxid: str
-  ) -> bool: ...
+  ) -> bool | ChartRedraw: ...
 
 
 class PositionChartConsumer:
@@ -237,6 +345,7 @@ class PositionChartConsumer:
     self._sub = await self._conn.nc.subscribe(
       CHART_SUBJECT_FILTER, cb=self.handle_chart
     )
+    self._attacher.set_chart_retry(self.schedule)
     log.info(
       "NATS chart listener subscribed to '%s' (stored in %s)",
       CHART_SUBJECT_FILTER,
@@ -244,6 +353,7 @@ class PositionChartConsumer:
     )
 
   async def stop(self) -> None:
+    self._attacher.set_chart_retry(None)
     if self._sub is not None:
       try:
         await self._sub.unsubscribe()
@@ -314,10 +424,33 @@ class PositionChartConsumer:
       return
     self._tasks[key] = asyncio.create_task(self._attach(key))
 
+  async def _redraw(self, request: ChartRedraw) -> bool:
+    """Wait outside the cycle lock. Always re-read the broadcast after a reply."""
+    try:
+      reply = await self._conn.nc.request(
+        CHART_REDRAW_SUBJECT, request.model_dump_json().encode(), timeout=10
+      )
+    except (TimeoutError, NoRespondersError):
+      log.warning("Chart redraw unavailable uxid=%s", request.signal_uxid)
+      return False
+    parsed = self.parse(reply.data)
+    if parsed is None or not request.matches(parsed[0]):
+      log.warning("Discarded mismatched chart redraw uxid=%s", request.signal_uxid)
+      return False
+    await asyncio.to_thread(self._store.save, *parsed, verified=True)
+    log.info(
+      "Chart redrawn uxid=%s action=%s exit_at=%s",
+      request.signal_uxid,
+      request.action,
+      request.exit_at,
+    )
+    return True
+
   async def _attach(self, key: tuple[str, str, str]) -> None:
     symbol, strategy, signal_uxid = key
     deadline = time.monotonic() + self._retry_seconds
     attempt = 0
+    redrawn: ChartRedraw | None = None
     try:
       while True:
         self._dirty.discard(key)
@@ -325,6 +458,14 @@ class PositionChartConsumer:
           done = await self._attacher.attach_chart(
             symbol=symbol, strategy=strategy, signal_uxid=signal_uxid
           )
+          if isinstance(done, ChartRedraw):
+            # A successful reply gets one immediate pass. Do not spin on
+            # an unreadable index or a cycle that changed during the request.
+            if done != redrawn and await self._redraw(done):
+              redrawn = done
+              continue
+            redrawn = None
+            done = False
         except asyncio.CancelledError:
           raise
         except Exception:

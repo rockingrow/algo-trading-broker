@@ -69,6 +69,7 @@ DEMO_SIGNAL_SUBJECT_FILTER = "SIGNALS_DEMO.>"
 # commands nothing.
 CHART_SUBJECT_PREFIX = "CHARTS"
 CHART_SUBJECT_FILTER = "CHARTS.>"
+CHART_REDRAW_SUBJECT = "CHART_REDRAW"
 
 # Window (seconds) in which JetStream rejects a second message carrying a
 # ``Nats-Msg-Id`` it has already stored. The webhook path retries an enqueue whose
