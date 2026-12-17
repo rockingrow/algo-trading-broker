@@ -48,7 +48,8 @@ OPENAPI_TAGS: List[Dict[str, Any]] = [
   {
     "name": "broadcast",
     "description": (
-      "Signal messages in the Telegram broadcast chats: count and delete them. "
+      "Signal messages in the Telegram broadcast chats: count them, and cut them "
+      "down to one line. "
       "**Requires `X-API-KEY`.**"
     ),
   },

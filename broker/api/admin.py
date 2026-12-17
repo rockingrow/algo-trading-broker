@@ -32,6 +32,7 @@ from broker.providers import (
   get_broadcast_cleaner,
   get_publisher,
   get_setting_repository,
+  get_signal_lookup,
   get_signal_broadcaster,
   get_trade_repository,
 )
@@ -55,6 +56,8 @@ from broker.schemas.admin_schema import (
   BroadcastCleanRequest,
   BroadcastCleanRunResponse,
   BroadcastMessagesResponse,
+  BroadcastSignalChatResponse,
+  BroadcastSignalResponse,
   ClosedMessageExpiryRequest,
   ClosedMessageTtlRequest,
   CreateAccountRequest,
@@ -71,6 +74,7 @@ from broker.schemas.admin_schema import (
   FlatRequest,
   TelegramMessageCountResponse,
 )
+from broker.schemas.core import BroadcastAudienceEnum
 from broker.schemas.publisher_schema import (
   AdminActionEnum,
   SystemActionEnum,
@@ -80,6 +84,7 @@ from broker.services.broadcast_clean_service import (
   CleanInProgressError,
   CleanUnavailableError,
 )
+from broker.services.signal_lookup_service import SignalLookupService
 from broker.services.account_settings_service import (
   parse_account_settings,
   parse_global_max_open_orders,
@@ -626,10 +631,11 @@ def get_admin_router() -> APIRouter:
     """Set CLOSED_MESSAGE_EXPIRY_KEY.
 
     While enabled, a trade that closes has its broadcast message cut down to
-    the compact closed body and stamped with a deadline, and a job deletes the
-    message and its reply notices at the first midnight after that deadline
-    (notification timezone). Disabling it stops both: later closes are left
-    as they are, and messages already stamped are not deleted until it is
+    the compact closed body and stamped with a deadline, and a job edits the
+    message down to a single line at the first midnight after that deadline
+    (notification timezone). Only the public chats are collapsed; the private
+    ones keep the whole trade. Disabling it stops both: later closes are left
+    as they are, and messages already stamped keep their body until it is
     enabled again."""
     return await _set_default_on(
       setting_repo,
@@ -642,14 +648,14 @@ def get_admin_router() -> APIRouter:
   @router.get(
     "/settings/closed-message-ttl",
     tags=["settings"],
-    summary="Get how long a closed broadcast message is kept",
+    summary="Get how long a closed broadcast message keeps its body",
     response_model=SettingValueResponse,
     responses=AUTH_RESPONSES,
   )
   async def get_closed_message_ttl(
     setting_repo: SettingRepository = Depends(get_setting_repository),
   ) -> SettingValueResponse:
-    """Seconds a closed message is kept: CLOSED_MESSAGE_TTL_KEY, or
+    """Seconds a closed message keeps its body: CLOSED_MESSAGE_TTL_KEY, or
     ``BROADCAST_CLOSED_MESSAGE_TTL_SECONDS`` while it is unset."""
     seconds = resolve_ttl_seconds(await setting_repo.get(CLOSED_MESSAGE_TTL_KEY))
     return SettingValueResponse(setting=CLOSED_MESSAGE_TTL_KEY, value=str(seconds))
@@ -657,7 +663,7 @@ def get_admin_router() -> APIRouter:
   @router.post(
     "/settings/closed-message-ttl",
     tags=["settings"],
-    summary="Set how long a closed broadcast message is kept",
+    summary="Set how long a closed broadcast message keeps its body",
     responses={
       **AUTH_RESPONSES,
       500: {"description": "Failed to persist the setting."},
@@ -910,10 +916,11 @@ def get_admin_router() -> APIRouter:
   @router.get(
     "/broadcast-messages",
     tags=["broadcast"],
-    summary="Signal messages still on Telegram",
+    summary="Signal messages still showing in full on Telegram",
     description=(
-      "How many signal messages and reply notices are still in the broadcast chats, "
-      "per clean scope, and how the latest clean run is doing."
+      "How many signal messages still show a whole trade in the public broadcast "
+      "chats, per clean scope, and how the latest clean run is doing. The private "
+      "chats are never collapsed, so they are not counted."
     ),
     response_model=BroadcastMessagesResponse,
     responses={
@@ -926,7 +933,7 @@ def get_admin_router() -> APIRouter:
   ) -> BroadcastMessagesResponse:
     # Taken before the counting, not after: a cycle broadcast while the query
     # runs is newer than the stamp, and a clean bounded by it leaves that cycle
-    # alone rather than deleting a message nobody was shown.
+    # alone rather than collapsing a message nobody was shown.
     counted_at = datetime.now(timezone.utc)
     try:
       counts = await cleaner.counts()
@@ -950,18 +957,23 @@ def get_admin_router() -> APIRouter:
   @router.post(
     "/broadcast-messages/clean",
     tags=["broadcast"],
-    summary="Delete signal messages from Telegram",
+    summary="Cut signal messages down to one line",
     description=(
-      "Start deleting the signal messages and reply notices still in the broadcast "
-      "chats, for closed trades (CLOSED) or for every trade (ALL, which reaches "
-      "the running ones too). "
-      "**Deleted messages cannot be restored**, and nothing more is posted about a "
-      "trade whose messages were deleted.\n\n"
+      "Start cutting the signal messages still in the **public** broadcast chats "
+      "down to the single line `[CLOSED]Signal: <uxid>`, for closed trades "
+      "(CLOSED) or for every trade (ALL, which reaches the running ones too). The "
+      "private chats are never touched — they keep the whole trade. The messages "
+      "are edited, not deleted — Telegram refuses a bot's delete 48 hours after a "
+      "message was posted, which is most of what a clean covers. "
+      "**The body cannot be restored** in the chat, and nothing more is posted "
+      "about a trade a clean has covered. The edit removes charts from Rich "
+      "Messages. Legacy photos keep their pictures with a one-line caption. "
+      "Existing reply notices remain.\n\n"
       "One run takes at most `trades_per_run` trades, the oldest first, and "
       "answers `capped` when it left some out.\n\n"
       "Answers as soon as the run has started; follow it with "
       "`GET /admin/broadcast-messages`. Pass that endpoint's `counted_at` as "
-      "`created_before` to delete exactly what was counted there."
+      "`created_before` to cover exactly what was counted there."
     ),
     status_code=status.HTTP_202_ACCEPTED,
     response_model=BroadcastCleanRunResponse,
@@ -970,7 +982,7 @@ def get_admin_router() -> APIRouter:
       409: {
         "description": "A run is already in progress, or Telegram is switched off."
       },
-      503: {"description": "The messages to delete could not be listed."},
+      503: {"description": "The messages to collapse could not be listed."},
     },
   )
   async def clean_broadcast_messages(
@@ -997,6 +1009,58 @@ def get_admin_router() -> APIRouter:
         detail="Failed to list the broadcast messages",
       ) from exc
     return BroadcastCleanRunResponse.model_validate(run)
+
+  @router.get(
+    "/broadcast-messages/{signal_uxid}",
+    tags=["broadcast"],
+    summary="One trade, by the signal id its message carries",
+    description=(
+      "The trade behind a `signal_uxid` — the id every broadcast carries, and "
+      "all that is left of a message collapsed to `[CLOSED]Signal: <uxid>`.\n\n"
+      "Answers the private body, re-rendered whole from the trade's stored "
+      "events however it ended and whatever its messages were cut down to, and "
+      "one entry per chat it was broadcast to with a `t.me` link straight to "
+      "that chat's copy. Nothing is posted and nothing is changed.\n\n"
+      "The id is matched case-insensitively. Requires the `X-API-KEY` header."
+    ),
+    response_model=BroadcastSignalResponse,
+    responses={
+      **AUTH_RESPONSES,
+      404: {"description": "No trade carries that signal id."},
+      503: {"description": "The trade could not be looked up."},
+    },
+  )
+  async def get_broadcast_signal(
+    signal_uxid: str,
+    lookup: SignalLookupService = Depends(get_signal_lookup),
+  ) -> BroadcastSignalResponse:
+    try:
+      found = await lookup.find(signal_uxid)
+    except Exception as exc:
+      log.exception("Failed to look up signal_uxid=%s: %s", signal_uxid, exc)
+      raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Failed to look up the signal",
+      ) from exc
+    if found is None:
+      raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail=f"No broadcast found for signal {signal_uxid}",
+      )
+    cycle = found.cycle
+    return BroadcastSignalResponse(
+      signal_uxid=cycle.signal_uxid,
+      symbol=cycle.symbol,
+      strategy=cycle.strategy,
+      timeframe=cycle.timeframe,
+      status=cycle.status,
+      latest_action=cycle.latest_action,
+      created_at=getattr(cycle, "createdAt", None),
+      expires_at=cycle.expires_at,
+      cleaned_at=cycle.cleaned_at,
+      body=found.body(BroadcastAudienceEnum.PRIVATE),
+      chats=[BroadcastSignalChatResponse.model_validate(chat) for chat in found.chats],
+    )
 
   @router.get(
     "/strategies",

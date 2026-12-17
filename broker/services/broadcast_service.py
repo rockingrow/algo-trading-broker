@@ -47,31 +47,42 @@ additionally carries the strategy name, signal id, the worker/status table and
 (when enabled) the raw indicator/input dump — each chat stores the exact text
 it holds, so the two can diverge further without a schema change.
 
-**A cycle's message carries QTE's position chart.** When a chart is in the
-:class:`~broker.services.chart_service.ChartStore`, the message is a photo
-whose caption is the body: posted as one if the chart came first, turned into
-one (``editMessageMedia``) if the text went out first, and its picture swapped
-for the exit chart at the close. The dispatcher is the only writer of a
-message, charts included, because a media edit replaces the caption too and
-must carry the current body. A caption holds 1024 characters, not 4096, and a
-photo never becomes text again, so every body a photo receives goes through
-``format_broadcast_caption``.
+**A cycle's message carries QTE's position chart.** A Rich Message holds the
+chart and body in separate blocks. When the text went out first, the dispatcher
+adds those blocks with ``editMessageText``. Each subsequent edit supplies the
+whole message, including the chart until collapse. Older photo messages keep
+their 1024-character captions and use media edits for replacement charts.
 
-**A closed cycle's message does not stay.** The transaction that closes a cycle
-stamps it with ``expires_at`` (unless the feature is switched off), the body is
-cut down to four lines, and once the deadline has passed the dispatcher posts
-nothing new for the cycle — no message, no reply notice, though a message still
-there is edited, so it cannot keep showing the trade as live — and
-``BroadcastExpiryJob`` has it delete the message and its reply notices
-(:meth:`BroadcastDispatcher.delete_expired_cycle`). A chat whose messages were
-deleted is finished, unless the cycle is reopened.
+**A closed cycle's message does not keep the whole trade.** The transaction
+that closes a cycle stamps it with ``expires_at`` (unless the feature is
+switched off) and the body is cut down to four lines; once the deadline has
+passed the dispatcher posts nothing new for the cycle — no message, no reply
+notice, though a message still there is edited, so it cannot keep showing the
+trade as live — and ``BroadcastExpiryJob`` has it **collapse** the message in
+the public chats: one line, ``[CLOSED]Signal: <uxid>``
+(:meth:`BroadcastDispatcher.collapse_expired_cycle`). A chat whose message is
+collapsed is finished, unless the cycle is reopened — the full body is then
+edited back in.
 
-**An operator can take a trade off Telegram.** A clean run has the dispatcher
-delete a cycle's messages, running or closed
+Collapsing, not deleting: Telegram only lets a bot delete a message for 48 hours
+after it was posted, and a closed trade's message is dealt with days later, so
+every delete of a message worth clearing was refused. An edit has no deadline.
+Collapsing removes a Rich Message's chart. A legacy photo keeps its picture
+and only its caption changes. Reply notices stay in both cases.
+
+**An operator can collapse a trade on request.** A clean run has the dispatcher
+cut a cycle's messages down to that line, running or closed
 (:meth:`BroadcastDispatcher.clean_cycle`). The cycle is stamped ``cleaned_at``
-before the first delete call and each chat is recorded ``CLEANED`` as its message
-goes. From then on nothing is posted about that trade in any chat, a reopen
-included; a message that could not be deleted is still edited.
+before the first edit and each chat is recorded ``CLEANED`` as its message goes
+down. From then on nothing is posted about that trade in any chat, a reopen
+included.
+
+**Only the public chats are ever collapsed.** Both paths go through
+:func:`broker.domain.broadcast_expiry.is_collapsible_chat`, which answers for
+public rows alone, and so does the collapsed body an ordinary delivery sends
+once the detail has expired (see :meth:`BroadcastDispatcher._collapse_one`): the
+private chats are the operator's own record of the trade and keep the whole
+thing, which is what ``/signal`` and ``/admin_signal`` lead a reader back to.
 """
 
 from __future__ import annotations
@@ -82,6 +93,7 @@ import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Awaitable, Callable, NamedTuple, Optional
 
 from broker.constants import (
@@ -96,13 +108,20 @@ from broker.constants import (
 from broker.db.listener import BROADCAST_LOG_CHANNEL, PostgresChangeListener
 from broker.db.models import BroadcastMessageChat, Trade
 from broker.domain.broadcast_clean import is_cleaned, is_in_scope
-from broker.domain.broadcast_expiry import is_closed, is_expired, is_expiry_enabled
+from broker.domain.broadcast_expiry import (
+  is_closed,
+  is_collapsed_chat,
+  is_collapsible_chat,
+  is_expired,
+  is_expiry_enabled,
+)
 from broker.domain.broadcast_status import CLOSING_ACTIONS, is_reopen_event
 from broker.domain.trade_status import TradeStatusPolicy
 from broker.helpers.message_formatter import (
   format_broadcast_caption,
   format_broadcast_message,
   format_broadcast_update_notice,
+  format_collapsed_body,
 )
 from broker.interfaces import (
   BroadcastCycleView,
@@ -122,6 +141,7 @@ from broker.schemas.core import (
 from broker.schemas.trade_event_schema import PositionEvent
 from broker.schemas.webhook_schema import WebhookPayload
 from broker.services.chart_service import (
+  RICH_ATTACHMENT_PREFIX,
   UNKNOWN_ATTACHMENT,
   ChartImage,
   ChartRetry,
@@ -130,7 +150,6 @@ from broker.services.chart_service import (
 from broker.services.notification_service import (
   BroadcastNotifier,
   ChatTarget,
-  DeleteOutcome,
   EditOutcome,
   SendOutcome,
   SendResult,
@@ -452,36 +471,36 @@ def _market_of(event: PositionEvent, trade: Trade | None) -> MarketTypeEnum | No
     return None
 
 
-#: Which of two deletion outcomes says more about what to do next: a failure is
-#: worth another try tonight, a refusal waits for an operator.
-_DELETE_PRECEDENCE = {
-  DeleteOutcome.OK: 0,
-  DeleteOutcome.MISSING: 0,
-  DeleteOutcome.REFUSED: 1,
-  DeleteOutcome.FAILED: 2,
-}
+class CollapseOutcome(Enum):
+  """Result of cutting a cycle's messages down to one line.
+
+  A confirmed missing message is settled once its id has been cleared.
+  Refusals keep the id so the edit can resume after permissions are restored.
+  """
+
+  OK = "OK"
+  #: A timeout, a rate limit, or a database that did not answer: try again.
+  FAILED = "FAILED"
 
 
-class CycleDeletion(NamedTuple):
-  """What deleting one cycle's messages came to."""
+class CycleCollapse(NamedTuple):
+  """What collapsing one cycle's messages came to."""
 
-  outcome: DeleteOutcome
-  #: Messages and reply notices taken out of Telegram and recorded as gone,
-  #: counted one by one as the run goes.
-  deleted: int = 0
-  #: Seconds until a chat that held the deletion up takes calls again (a 429's
+  outcome: CollapseOutcome
+  #: Messages cut down to their line and recorded as collapsed, counted one by
+  #: one as the run goes.
+  collapsed: int = 0
+  #: Seconds until a chat that held the run up takes calls again (a 429's
   #: ``retry_after``); 0 when none said.
   retry_after: float = 0.0
 
 
-class _Deletion(NamedTuple):
-  """One message of a cycle to take out of Telegram."""
+class _Collapse(NamedTuple):
+  """One chat's message of a cycle to cut down to its line."""
 
   row: BroadcastMessageChat
   chat: ChatTarget
   message_id: str
-  #: True for the cycle's own message, False for a reply notice under it.
-  is_body: bool
 
 
 class _Announced(NamedTuple):
@@ -489,54 +508,69 @@ class _Announced(NamedTuple):
 
   #: The chat's new ``notified_event_count``.
   count: int
-  #: Ids of the replies posted, for the chat row: they are deleted with the
-  #: cycle's message once it expires.
+  #: Ids of the replies posted, recorded on the chat row so an operator can
+  #: find them in the chat; the broker never edits or deletes them again.
   message_ids: list[str]
 
 
 def _owed_after_reopen(message, chat) -> bool:
-  """Whether *chat*'s message was deleted and the cycle has gone live since.
+  """Whether *chat* lost its message altogether and the cycle has gone live since.
 
-  Deletion stamps the chat with the number of events the cycle had by then, so
-  a reopen past that count is one this chat has never been shown. It is owed a
-  message even if the trade has closed again by the time one can be posted.
+  Only rows the earlier delete flow left behind can answer True: collapsing
+  keeps the ``message_id``, so a reopened cycle has its full body edited back
+  into the message it already has. A row whose message was deleted carries the
+  number of events the cycle had by then, so a reopen past that count is one
+  this chat has never been shown. It is owed a message even if the trade has
+  closed again by the time one can be posted.
   """
-  if getattr(chat, "deleted_at", None) is None or getattr(chat, "message_id", None):
+  if getattr(chat, "collapsed_at", None) is None or getattr(chat, "message_id", None):
     return False
   events = [event for event in (message.events or []) if isinstance(event, dict)]
   seen = getattr(chat, "notified_event_count", None) or 0
   return any(is_reopen_event(event) for event in events[seen:])
 
 
-def _deletion_key(chat_id: str, message_id: str) -> str:
-  """Identity of one message to delete — ids are only unique within a chat."""
-  return f"{chat_id}:{message_id}"
+def _nothing_left_to_deliver(message, chat, *, cleaned: bool) -> bool:
+  """Whether this chat's message is final: nothing a later pass could add.
+
+  True once the message is down to its one line (or, on a row the earlier
+  delete flow left behind, gone) and the trade is over or cleaned by an
+  operator — the collapsed line is all that would be edited in. Only a reopen
+  brings the full body back, and only of a trade nobody cleaned.
+  """
+  collapsed_at = getattr(chat, "collapsed_at", None)
+  if collapsed_at is None:
+    return False
+  if cleaned:
+    return True
+  if not is_closed(message):
+    return False
+  if getattr(chat, "message_id", None):
+    # A reopen clears the old deadline. A second close either stamps a new
+    # one or leaves it unset when expiry is off. Comparing against the time of
+    # the edit also works if silent mode already advanced the notice count.
+    return is_expired(message, collapsed_at)
+  return not _owed_after_reopen(message, chat)
 
 
-def _next_deletion(
-  view: BroadcastCycleView, skip: set[str], stalled: set[str]
-) -> _Deletion | None:
-  """The cycle's next message to delete, or None when none is left to try.
+def _next_collapse(view: BroadcastCycleView, done: set[str]) -> _Collapse | None:
+  """The cycle's next message to cut down, or None when none is left to try.
 
-  *skip* holds the keys of messages Telegram refused this time round and
-  *stalled* the chats whose turn ended early, so each answer moves the run on
-  instead of asking about the same message again.
+  *done* holds the chats this run has already answered for — collapsed, or
+  failed and not worth asking again this pass — so each answer moves the run on
+  instead of putting the same message up again.
 
-  A chat's reply notices go before the message they hang under: deleting that
-  message is what records the chat as finished, and a notice left behind would
-  then be an orphan nothing looks for again.
+  Only the public chats, and only the cycle's own message there: a private
+  chat is never collapsed and the reply notices are left alone (see
+  :meth:`BroadcastDispatcher._collapse_cycle`).
   """
   for row in view.chats or []:
-    if row.chat_id in stalled:
+    if row.chat_id in done or not is_collapsible_chat(row):
       continue
     chats = parse_chat_targets(row.chat_id)
     if not chats:
       continue
-    for notice_id in row.notice_message_ids or []:
-      if _deletion_key(row.chat_id, notice_id) not in skip:
-        return _Deletion(row, chats[0], notice_id, False)
-    if row.message_id and _deletion_key(row.chat_id, row.message_id) not in skip:
-      return _Deletion(row, chats[0], row.message_id, True)
+    return _Collapse(row, chats[0], row.message_id)
   return None
 
 
@@ -707,7 +741,7 @@ class BroadcastDispatcher:
 
   @staticmethod
   def _past_deadline(view: BroadcastCycleView, settings_values: dict[str, str]) -> bool:
-    """Whether the cycle's messages are due for deletion, the feature being on."""
+    """Whether the cycle's body is due to be cut down, the feature being on."""
     return is_expiry_enabled(
       settings_values.get(CLOSED_MESSAGE_EXPIRY_KEY)
     ) and is_expired(view.message, datetime.now(timezone.utc))
@@ -776,7 +810,7 @@ class BroadcastDispatcher:
     *,
     caption: bool,
   ) -> dict[BroadcastAudienceEnum, str]:
-    """The body per audience — cut to a photo caption when *caption*."""
+    """Render a regular delivery. Public collapses go through _collapse_one."""
     timezone_offset = settings_values.get(NOTIFICATION_TIMEZONE_KEY)
     include_raw = settings_values.get(NOTIFICATION_INCLUDE_SIGNAL_RAW) == "1"
     if caption:
@@ -805,8 +839,6 @@ class BroadcastDispatcher:
         include_raw=include_raw,
         include_meta=True,
       ),
-      # Public gets the bare price/level/timeline body — no strategy internals,
-      # no worker execution table.
       BroadcastAudienceEnum.PUBLIC: format_broadcast_message(
         view.message, timezone_offset=timezone_offset
       ),
@@ -819,12 +851,12 @@ class BroadcastDispatcher:
 
     Called by ``PositionChartConsumer`` when a chart arrives. True when there
     is nothing left to do — including when the cycle or a chat's message does
-    not exist yet, because the cycle's first send posts the photo itself. False
+    not exist yet, because the cycle's first send includes the chart. False
     when Telegram refused an edit. A ChartRedraw asks for a replacement PNG
     outside the cycle lock, before the consumer retries.
 
-    Takes the cycle's lock, like :meth:`dispatch`: the media edit replaces the
-    caption, so it must carry the body as it stands, not race a body edit.
+    Takes the cycle's lock like :meth:`dispatch`. A chart edit replaces the
+    entire body and needs the latest state.
     Touches neither the write log nor ``delivered_seq`` — the body is not newer,
     only its picture is.
     """
@@ -849,6 +881,7 @@ class BroadcastDispatcher:
       if self._past_deadline(view, settings_values) or is_cleaned(view.message):
         return True
       chats = {chat.chat_id: chat for chat in view.chats}
+      bodies: dict[BroadcastAudienceEnum, str] | None = None
       captions: dict[BroadcastAudienceEnum, str] | None = None
       done = True
       for audience, chat in self._targets(
@@ -857,30 +890,42 @@ class BroadcastDispatcher:
         stored_chat_id = _raw_id(chat)
         existing = chats.get(stored_chat_id)
         message_id = getattr(existing, "message_id", None)
-        if not message_id or getattr(existing, "deleted_at", None) is not None:
+        # A delayed chart retry replaces the body too. Even if expiry was
+        # disabled since, only a new delivery may restore a collapsed copy.
+        if not message_id or is_collapsed_chat(existing):
           continue
         if redraw is not None:
           return redraw
-        if attached.get(stored_chat_id) == image.name:
+        attachment = attached.get(stored_chat_id)
+        if image.is_attached(attachment):
           continue
-        if captions is None:
+        if bodies is None or captions is None:
+          bodies = self._render(view, settings_values, caption=False)
           captions = self._render(view, settings_values, caption=True)
-        caption = captions[audience]
-        outcome = await self._notifier.edit_photo(chat, message_id, image.png, caption)
-        if outcome is EditOutcome.OK:
-          await self._mark_attached(view, stored_chat_id, image.name)
+        outcome, body, now_carries = await self._edit(
+          chat,
+          message_id,
+          bodies[audience],
+          caption=captions[audience],
+          image=image,
+          attached=attachment,
+          chart_only=True,
+        )
+        if outcome is EditOutcome.OK and now_carries is not None:
+          await self._mark_attached(view, stored_chat_id, now_carries)
           await self._repository.upsert_chat(
             view.message.id,
             audience=audience,
             chat_id=stored_chat_id,
             message_id=None,
-            message=caption,
+            message=body,
           )
         elif outcome is EditOutcome.MISSING:
-          # Deleted from the chat: the next pass re-sends the cycle, as a photo.
-          await self._repository.mark_chat_message_gone(
+          # The next pass sends the cycle again with its chart.
+          if not await self._repository.mark_chat_message_gone(
             view.message.id, chat_id=stored_chat_id
-          )
+          ):
+            done = False
           log.warning(
             "Chart not attached chat_id=%s message_id=%s — message is gone",
             chat.label,
@@ -1023,7 +1068,9 @@ class BroadcastDispatcher:
 
     Either a posted message older than the cycle's latest seq, or a message
     deleted after an earlier close of a cycle that has been reopened since —
-    unless an operator has cleaned the trade, which is owed no new message.
+    unless an operator has cleaned the trade, which is owed no new message. A
+    message already down to its one line is owed nothing either: there is
+    nothing a later pass could edit in (:func:`_nothing_left_to_deliver`).
     """
     seq = view.message.last_seq or 0
     cleaned = is_cleaned(view.message)
@@ -1031,6 +1078,7 @@ class BroadcastDispatcher:
       chat
       for chat in (view.chats or [])
       if (chat.delivered_seq or 0) < seq
+      and not _nothing_left_to_deliver(view.message, chat, cleaned=cleaned)
       and (
         getattr(chat, "message_id", None)
         or (not cleaned and _owed_after_reopen(view.message, chat))
@@ -1092,12 +1140,19 @@ class BroadcastDispatcher:
     seq = view.message.last_seq or 0
     # Past its deadline, or cleaned by an operator, the cycle is only corrected
     # and never posted: an edit that is still owed (the close itself may not
-    # have landed yet, a clean may not have got every message) goes out, a new
-    # message or a reply notice does not.
+    # have landed yet, a clean may not have reached every chat) goes out as the
+    # collapsed line in the public chats, a new message or a reply notice does
+    # not. The private chats keep the whole trade either way — a delivery
+    # collapses exactly what a collapse would, which is the public copy only
+    # (see ``_collapse_one``).
     cleaned = is_cleaned(view.message)
+    # The switch is read for both halves: with collapsing switched off, a
+    # message already past its deadline keeps its body — which is what the
+    # switch promises — and goes on being updated like any other.
     edit_only = cleaned or self._past_deadline(view, settings_values)
     # Whatever the switch says now: a message of this cycle that has gone
-    # missing may be one the nightly job deleted without getting to record it.
+    # missing may be one a collapse took down to its line without recording it,
+    # so an expired cycle never puts a fresh copy of the trade in its place.
     replace_missing = not cleaned and not is_expired(
       view.message, datetime.now(timezone.utc)
     )
@@ -1106,12 +1161,8 @@ class BroadcastDispatcher:
     image, attached, redraw = await self._chart_state(view)
     if redraw and not edit_only:
       self._retry_chart(view)
-    # A photo's caption: for a message that carries a chart or is about to.
-    # Rendered whenever charts are on, because a message may turn out to be a
-    # photo the index forgot (see ``EditOutcome.NOT_TEXT``).
-    captions = (
-      self._render(view, settings_values, caption=True) if self._charts_on() else {}
-    )
+    # Even a missing chart index can hide a legacy Telegram photo.
+    captions = self._render(view, settings_values, caption=True) if view.chats else {}
     chats = {chat.chat_id: chat for chat in view.chats}
 
     # One notice per event of the cycle, same for both audiences: an edit is
@@ -1124,7 +1175,8 @@ class BroadcastDispatcher:
       for index in range(len(events))
     ]
     reply_enabled = {
-      BroadcastAudienceEnum.PRIVATE: settings_values.get(PRIVATE_REPLY_NOTIFY_KEY) != "0",
+      BroadcastAudienceEnum.PRIVATE: settings_values.get(PRIVATE_REPLY_NOTIFY_KEY)
+      != "0",
       BroadcastAudienceEnum.PUBLIC: settings_values.get(PUBLIC_REPLY_NOTIFY_KEY) != "0",
     }
 
@@ -1132,30 +1184,41 @@ class BroadcastDispatcher:
     only_rate_limited = True
     for audience, chat in targets:
       existing = chats.get(_raw_id(chat))
-      if (
-        getattr(existing, "deleted_at", None) is not None
-        and is_closed(view.message)
-        and not _owed_after_reopen(view.message, existing)
-      ):
-        # This chat's message was deleted after the cycle expired. Only a
-        # reopen earns it a new one, even if the trade has closed again since.
+      if _nothing_left_to_deliver(view.message, existing, cleaned=cleaned):
         continue
-      delivered = await self._deliver(
-        record_id=view.message.id,
-        audience=audience,
-        chat=chat,
-        text=bodies[audience],
-        seq=seq,
-        notices=notices,
-        existing=existing,
-        notify_enabled=reply_enabled[audience] and not edit_only,
-        edit_only=edit_only,
-        replace_missing=replace_missing,
-        view=view,
-        caption=captions.get(audience),
-        image=image,
-        attached=attached.get(_raw_id(chat)),
-      )
+      attachment = attached.get(_raw_id(chat))
+      if edit_only and audience == BroadcastAudienceEnum.PUBLIC:
+        # Late deliveries must persist the same final state as the job.
+        # Otherwise a chart retry could restore the body after expiry is off.
+        if not is_collapsible_chat(existing):
+          continue
+        outcome, _ = await self._collapse_one(
+          view,
+          _Collapse(existing, chat, existing.message_id),
+          datetime.now(timezone.utc),
+          BroadcastTelegramStateEnum.CLEANED
+          if cleaned
+          else BroadcastTelegramStateEnum.EXPIRED,
+          attached=attachment,
+        )
+        delivered = outcome is CollapseOutcome.OK
+      else:
+        delivered = await self._deliver(
+          record_id=view.message.id,
+          audience=audience,
+          chat=chat,
+          text=bodies[audience],
+          seq=seq,
+          notices=notices,
+          existing=existing,
+          notify_enabled=reply_enabled[audience] and not edit_only,
+          edit_only=edit_only,
+          replace_missing=replace_missing,
+          view=view,
+          caption=captions.get(audience),
+          image=image,
+          attached=attachment,
+        )
       if delivered:
         continue
       ok = False
@@ -1206,11 +1269,8 @@ class BroadcastDispatcher:
   ) -> bool:
     """Edit this chat's message, or send it a new one when there is none.
 
-    With a chart (*image*) the message is a photo and *caption* its body: a
-    new message is posted as one, a text message is turned into one, and a
-    photo carrying an older chart has its picture swapped. A photo is edited
-    with ``editMessageCaption`` from then on. *attached* is the chart this
-    chat's message carries already, None for a text message.
+    Rich Messages carry the full body alongside the chart. Only an existing
+    photo needs the shorter *caption*. The index records the chart per chat.
 
     Only an edit that reports the message as *gone* (deleted from the channel)
     falls back to a fresh send — a cycle that can no longer be updated is worth
@@ -1257,16 +1317,18 @@ class BroadcastDispatcher:
       outcome, text, now_carries = await self._edit(
         chat, message_id, text, caption=caption, image=image, attached=attached
       )
-      if outcome is EditOutcome.OK and now_carries is not None and view is not None:
-        await self._mark_attached(view, stored_chat_id, now_carries)
       if outcome is EditOutcome.OK:
+        if now_carries is not None and view is not None and self._charts_on():
+          await self._mark_attached(view, stored_chat_id, now_carries)
         if (
           view is not None
           and image is not None
-          and (now_carries if now_carries is not None else attached) != image.name
+          and not image.is_attached(
+            now_carries if now_carries is not None else attached
+          )
           and not edit_only
         ):
-          # The caption succeeded. Once delivered_seq advances there may
+          # The body succeeded. Once delivered_seq advances there may
           # never be another broadcast pass to retry a refused early exit.
           self._retry_chart(view)
         announced = await self._notify_updates(
@@ -1288,7 +1350,7 @@ class BroadcastDispatcher:
           last_error=self._notice_error(chat, announced.count, len(notices)),
         )
         return self._notices_settled(chat, announced.count, len(notices))
-      if outcome is EditOutcome.FAILED:
+      if outcome is not EditOutcome.MISSING:
         log.log(
           self._failure_level(chat),
           "Broadcast edit failed chat_id=%s message_id=%s — retrying next pass",
@@ -1308,9 +1370,11 @@ class BroadcastDispatcher:
         return False
       # Telegram no longer has it: somebody deleted it by hand. Recorded before
       # anything else, because the id and the state have to agree — a row still
-      # naming a dead id counts as a message in the chat, and a later clean run
-      # would "delete" it and report a message removed that was not there.
-      await self._repository.mark_chat_message_gone(record_id, chat_id=stored_chat_id)
+      # naming a dead id would keep the chat on the next clean run's list.
+      if not await self._repository.mark_chat_message_gone(
+        record_id, chat_id=stored_chat_id
+      ):
+        return False
       if edit_only or not replace_missing:
         return True
       log.warning(
@@ -1319,32 +1383,29 @@ class BroadcastDispatcher:
         message_id,
       )
 
-    sent_photo = False
-    if image is not None and caption is not None:
-      outcome, new_message_id = await self._notifier.send_photo(
-        chat, image.png, caption
+    sent_rich = False
+    if image is not None:
+      outcome, new_message_id = await self._notifier.send_rich_message(
+        chat, image.png, text
       )
-      sent_photo = outcome is not SendOutcome.FAILED
+      sent_rich = outcome is not SendOutcome.FAILED
       if outcome is SendOutcome.FAILED:
-        # The cycle matters more than its picture: post the text, and let the
-        # next attach turn it into a photo.
+        # Only an explicit refusal makes a second send safe.
         log.log(
           self._failure_level(chat),
-          "Broadcast photo refused chat_id=%s — posting text",
+          "Rich broadcast refused chat_id=%s — posting text",
           chat.label,
         )
-      else:
-        text = caption
-    if not sent_photo:
+    if not sent_rich:
       outcome, new_message_id = await self._send(chat, text)
     if outcome is SendOutcome.OK and new_message_id and view is not None:
-      if sent_photo:
-        await self._mark_attached(view, stored_chat_id, image.name)
+      if sent_rich and image is not None:
+        await self._mark_attached(view, stored_chat_id, image.rich_attachment)
       elif attached:
         # A fresh text message replaced a photo that was deleted: it carries
         # nothing yet, so its edits go back to editMessageText.
         await self._mark_attached(view, stored_chat_id, "")
-      if image is not None and not sent_photo:
+      if image is not None and not sent_rich:
         self._retry_chart(view)
     if outcome is SendOutcome.UNKNOWN:
       # Telegram never answered, so there is no message id — but the message
@@ -1402,51 +1463,48 @@ class BroadcastDispatcher:
     caption: str | None,
     image: ChartImage | None,
     attached: str | None,
+    chart_only: bool = False,
   ) -> tuple[EditOutcome, str, str | None]:
-    """One edit of an existing message.
+    """Return the outcome, displayed body and index change (empty clears it).
 
-    Returns the outcome, the body sent, and the attachment to record for the
-    chat when the edit changed what its message carries (else None; ``""``
-    records that it carries nothing).
-
-    Text message, no chart → ``editMessageText`` (the path before charts).
-    A chart it does not carry yet → ``editMessageMedia``, picture and caption
-    in one call. A photo already carrying the latest chart → the caption only.
-    A text edit Telegram answers with "no text" means the message is a photo
-    the chart index forgot: the caption is edited instead, so the cycle keeps
-    updating, and the message is recorded as a photo — and the other way
-    round for a caption edit answered with "no caption". A refused picture
-    still lets the body through.
+    A Rich Message edit replaces all blocks, including an unchanged chart.
+    Only use editMessageMedia after Telegram confirms a legacy photo. A stale
+    index must never turn a removable chart into a permanent photo. A chart
+    retry leaves the previous body alone on failure, while a delivery can
+    still advance the body and schedule another chart attempt.
     """
-    if caption is not None and image is not None and attached != image.name:
-      outcome = await self._notifier.edit_photo(chat, message_id, image.png, caption)
+    legacy = bool(attached and not attached.startswith(RICH_ATTACHMENT_PREFIX))
+    if image is not None and (not legacy or attached != image.name):
+      outcome = await self._notifier.edit_message(
+        chat, message_id, text, image_png=image.png
+      )
       if outcome is EditOutcome.OK:
-        return outcome, caption, image.name
-      if outcome is EditOutcome.MISSING:
-        return outcome, caption, None
-      # The picture was refused, not the cycle: the body still goes out below,
-      # and ``attach_chart`` (or the next pass) tries the picture again.
+        return outcome, text, image.rich_attachment
+      if outcome is EditOutcome.NOT_TEXT and caption is not None:
+        legacy = True
+        outcome = await self._notifier.edit_photo(chat, message_id, image.png, caption)
+        if outcome is EditOutcome.OK:
+          return outcome, caption, image.name
+      if outcome is EditOutcome.MISSING or chart_only:
+        return outcome, text, None
       log.log(
         self._failure_level(chat),
         "Chart refused chat_id=%s message_id=%s — updating the body only",
         chat.label,
         message_id,
       )
-    if caption is not None and attached:
+    if caption is not None and legacy:
       outcome = await self._notifier.edit_caption(chat, message_id, caption)
       if outcome is not EditOutcome.NOT_CAPTION:
-        return outcome, caption, None
-      # The index says photo but the message is text: edit it as text, and
-      # record that it carries nothing.
-      outcome = await self._notifier.edit_message(chat, message_id, text)
-      return outcome, text, ""
+        known_photo = attached and not attached.startswith(RICH_ATTACHMENT_PREFIX)
+        return outcome, caption, None if known_photo else UNKNOWN_ATTACHMENT
     outcome = await self._notifier.edit_message(chat, message_id, text)
     if outcome is EditOutcome.NOT_TEXT:
       if caption is None:
         return EditOutcome.FAILED, text, None
       outcome = await self._notifier.edit_caption(chat, message_id, caption)
       return outcome, caption, UNKNOWN_ATTACHMENT
-    return outcome, text, None
+    return outcome, text, "" if attached else None
 
   async def _catch_up_notices(
     self,
@@ -1589,40 +1647,36 @@ class BroadcastDispatcher:
       sent = index + 1
     return _Announced(sent, posted)
 
-  # ── deletion ───────────────────────────────────────────────────────
+  # ── collapsing ─────────────────────────────────────────────────────
 
-  async def delete_expired_cycle(
+  async def collapse_expired_cycle(
     self,
     cycle_id: uuid.UUID,
     *,
     pause_seconds: float = 0.0,
-    refusals: set[uuid.UUID] | None = None,
-  ) -> DeleteOutcome:
-    """Delete an expired cycle's message and reply notices from every chat.
+    stuck: set[uuid.UUID] | None = None,
+  ) -> CollapseOutcome:
+    """Cut an expired cycle's message down to one line in every chat.
 
-    Returns OK when nothing is left to delete (or the cycle turned out not to be
-    expired after all), FAILED when some chat is worth another try tonight — a
-    timeout, a rate limit, a database that did not answer — and REFUSED when
-    what is left is what Telegram will not let this bot delete. FAILED wins when
-    both happened, so a refusal is also reported on its own: the cycle's id is
-    added to *refusals*. A trade that went live again keeps its other messages.
+    Returns OK when every chat's message is down to its line (or the cycle
+    turned out not to be expired after all) and FAILED when a chat is worth
+    another try — a timeout, a rate limit, a database that did not answer. A
+    trade that went live again is left alone.
+
+    *stuck*, when given, collects the cycles holding a message under a chat id
+    this broker cannot address: nothing here can move those on, and the
+    outcome cannot say so — an edit that cannot be addressed is not a failure
+    to retry, nor a message collapsed. The nightly job reports them, because
+    only an operator can fix the setting they came from.
     """
-
-    async def refused(now: datetime) -> None:
-      # The only outcome that starts the give-up clock: a timeout or a rate
-      # limit says nothing about whether the message can be deleted.
-      await self._repository.mark_delete_refused(cycle_id, refused_at=now)
-      if refusals is not None:
-        refusals.add(cycle_id)
-
-    deletion = await self._delete_cycle(
+    collapse = await self._collapse_cycle(
       cycle_id,
       is_due=lambda view, now: is_expired(view.message, now),
       state=BroadcastTelegramStateEnum.EXPIRED,
       pause_seconds=pause_seconds,
-      on_refused=refused,
+      stuck=stuck,
     )
-    return deletion.outcome
+    return collapse.outcome
 
   async def clean_cycle(
     self,
@@ -1630,24 +1684,24 @@ class BroadcastDispatcher:
     *,
     scope: BroadcastCleanScopeEnum,
     pause_seconds: float = 0.0,
-  ) -> CycleDeletion:
-    """Delete a cycle's message and reply notices on an operator's request.
+  ) -> CycleCollapse:
+    """Cut a cycle's message down to one line on an operator's request.
 
-    The cycle is stamped ``cleaned_at`` before the first delete call, and each
-    chat is recorded ``CLEANED`` as its message goes; between them they keep the
-    trade off Telegram from then on. The stamp comes first on purpose: a delete
-    Telegram carries out without answering, or a run cut short by a restart,
-    must not be followed by a fresh message in the deleted one's place.
+    The cycle is stamped ``cleaned_at`` before the first edit, and each chat is
+    recorded ``CLEANED`` as its message goes down to the line; between them they
+    keep the trade's detail off Telegram from then on. The stamp comes first on
+    purpose: an edit Telegram carries out without answering, or a run cut short
+    by a restart, must not be followed by the full body going back up.
 
     *scope* is asked again for every message: a trade that closed while it
     waited its turn has left the running ones. Once the cycle carries the stamp
-    it is cleaned to the end, whatever its status has become.
+    it is collapsed to the end, whatever its status has become.
     """
 
     async def claim(cycle: uuid.UUID, now: datetime) -> bool:
       return await self._repository.mark_cycle_cleaning(cycle, cleaned_at=now)
 
-    return await self._delete_cycle(
+    return await self._collapse_cycle(
       cycle_id,
       is_due=lambda view, _: (
         is_cleaned(view.message) or is_in_scope(view.message, scope)
@@ -1657,7 +1711,7 @@ class BroadcastDispatcher:
       claim=claim,
     )
 
-  async def _delete_cycle(
+  async def _collapse_cycle(
     self,
     cycle_id: uuid.UUID,
     *,
@@ -1665,174 +1719,159 @@ class BroadcastDispatcher:
     state: BroadcastTelegramStateEnum,
     pause_seconds: float,
     claim: Callable[[uuid.UUID, datetime], Awaitable[bool]] | None = None,
-    on_refused: Callable[[datetime], Awaitable[None]] | None = None,
-  ) -> CycleDeletion:
-    """Delete what a cycle has in Telegram, for as long as *is_due* says to.
+    stuck: set[uuid.UUID] | None = None,
+  ) -> CycleCollapse:
+    """Edit what a cycle has in Telegram down to one line, while *is_due* says to.
 
     **One Telegram call per turn of the cycle's lock.** The lock is taken for
-    each message, like :meth:`dispatch`, so a delivery cannot edit or re-send a
-    message while it is being deleted — and released between them, with
+    each chat, like :meth:`dispatch`, so a delivery cannot rewrite a message
+    while it is being collapsed — and released between them, with
     *pause_seconds* waited there rather than inside. Both halves matter: the
     listener hands notifications over one at a time, so a lock held across a
-    chat full of messages stops every *other* cycle's broadcast as well, and a
-    burst of deletes with no gap is what opens the 429 window that the live
+    channel full of messages stops every *other* cycle's broadcast as well, and
+    a burst of edits with no gap is what opens the 429 window that the live
     broadcast shares with this.
 
-    Each message is recorded as it goes, so a run stopped by a rate limit
-    resumes where it left off instead of spending its next allowance on
-    messages that are already gone. The cycle is re-read, and *is_due* asked
+    Each chat is recorded as it goes, so a run stopped by a rate limit resumes
+    where it left off instead of spending its next allowance on messages that
+    are already down to their line. The cycle is re-read, and *is_due* asked
     again, for every one: a reopen or a close is a database write that does not
     take this lock. *claim*, when given, records the operator's decision before
-    anything is deleted, and is what makes the deletion safe to interrupt.
+    anything is edited, and is what makes the run safe to interrupt.
 
     The chats come from the cycle's own rows rather than the configured targets
-    — a chat since removed from the settings still holds its message. *state* is
-    what a chat whose message is gone is recorded as.
+    — a chat since removed from the settings still holds its message — and only
+    the **public** ones: the private chats keep the whole trade, whoever asked
+    for the collapse (see :func:`
+    broker.domain.broadcast_expiry.is_collapsible_chat`). *state* is what a chat
+    whose message is down to its line is recorded as.
+
+    The reply notices under the message are left where they are. They are two
+    lines each and carry no levels, and deleting them is the one thing Telegram
+    stops allowing 48 hours after they were posted — which is exactly the age
+    this whole flow exists for.
     """
-    result = DeleteOutcome.OK
-    deleted = 0
+    outcome = CollapseOutcome.OK
+    collapsed = 0
     retry_after = 0.0
     claimed = claim is None
-    # Messages Telegram refused and chats whose turn ended early. Both are for
-    # this call only: the ids stay on the row, for a later run to try again.
-    skip: set[str] = set()
-    stalled: set[str] = set()
+    # Chats already answered for, this call only: a chat whose edit failed is
+    # not asked again until the next pass, and one that is done is recorded.
+    done: set[str] = set()
     complained: set[str] = set()
-    told_of_refusal: set[str] = set()
-    reported_unaddressable = False
     while True:
       async with self._cycle_lock(cycle_id):
         view = await self._repository.load_cycle(cycle_id)
         if view is None:
           # Unreadable right now, or deleted. Only the first is worth a retry,
           # and a deleted cycle is not listed again, so both can ask for one.
-          return CycleDeletion(DeleteOutcome.FAILED, deleted, retry_after)
+          return CycleCollapse(CollapseOutcome.FAILED, collapsed, retry_after)
         now = datetime.now(timezone.utc)
         if not is_due(view, now):
           break
-        unaddressable = self._unaddressable_chats(view, complained)
-        if unaddressable is DeleteOutcome.REFUSED:
-          result = max(result, unaddressable, key=_DELETE_PRECEDENCE.__getitem__)
-          if on_refused is not None and not reported_unaddressable:
-            # Reported exactly as a refusal from Telegram is, and once per run:
-            # an id nothing can address is as final as a message Telegram will
-            # not delete. Without this the give-up clock never starts, and the
-            # nightly job lists the cycle again every night for ever.
-            reported_unaddressable = True
-            await on_refused(now)
-        target = _next_deletion(view, skip, stalled)
+        if self._warn_unaddressable_chats(view, complained) and stuck is not None:
+          stuck.add(cycle_id)
+        target = _next_collapse(view, done)
         if target is None:
           break
         if not claimed:
           if not await claim(cycle_id, now):
-            # Nothing is deleted before the decision is recorded: a message
-            # Telegram removes without answering must not be able to come back.
-            return CycleDeletion(DeleteOutcome.FAILED, deleted, retry_after)
+            # Nothing is edited before the decision is recorded: a message
+            # Telegram rewrites without answering must not get its body back.
+            return CycleCollapse(CollapseOutcome.FAILED, collapsed, retry_after)
           claimed = True
-        outcome, gone = await self._delete_one(view, target, now, state)
-        if outcome is DeleteOutcome.REFUSED:
-          skip.add(_deletion_key(target.row.chat_id, target.message_id))
-          if target.row.chat_id not in told_of_refusal:
-            # Once per chat: a bot without the right is refused every message
-            # of every cycle, and a line each would bury the real failures.
-            told_of_refusal.add(target.row.chat_id)
-            log.warning(
-              "Telegram refused to delete a broadcast message chat_id=%s "
-              "message_id=%s — check that the bot is an admin there with the "
-              "'Delete messages' right",
-              target.chat.label,
-              target.message_id,
-            )
-          if on_refused is not None:
-            await on_refused(now)
-      deleted += gone
-      result = max(result, outcome, key=_DELETE_PRECEDENCE.__getitem__)
-      if outcome is DeleteOutcome.FAILED:
-        # The rest of this chat would fail the same way, and inside a 429 window
-        # every further call pushes the window out for the live broadcast too.
-        stalled.add(target.row.chat_id)
+        done.add(target.row.chat_id)
+        chat_outcome, cut = await self._collapse_one(view, target, now, state)
+      collapsed += cut
+      if chat_outcome is CollapseOutcome.FAILED:
+        outcome = CollapseOutcome.FAILED
         retry_after = max(retry_after, self._cooldown_remaining(target.chat))
       if pause_seconds > 0:
         await asyncio.sleep(pause_seconds)
-    return CycleDeletion(result, deleted, retry_after)
+    return CycleCollapse(outcome, collapsed, retry_after)
 
-  def _unaddressable_chats(
+  def _warn_unaddressable_chats(
     self, view: BroadcastCycleView, complained: set[str]
-  ) -> DeleteOutcome:
-    """REFUSED when a chat holding messages has an id nothing can address.
+  ) -> bool:
+    """Log once per run each public chat holding a message under an unparseable id.
 
-    Logged once per chat per run: the row is stuck until an operator fixes the
-    setting it came from, and nothing here can move it on.
+    True when the cycle has one. Nothing here can move such a row on: the id
+    came from a setting, and only an operator can fix it. It is a warning
+    rather than an outcome because an edit that cannot be addressed is not a
+    message the channel still shows in full — the row simply cannot be proved
+    either way. The caller passes the answer on to whoever can report it (see
+    ``stuck`` in :meth:`collapse_expired_cycle`), so the cycle is not counted
+    as one whose messages came down.
     """
-    outcome = DeleteOutcome.OK
+    found = False
     for row in view.chats or []:
-      if not (row.message_id or row.notice_message_ids):
+      if not is_collapsible_chat(row):
         continue
       if parse_chat_targets(row.chat_id):
         continue
-      outcome = DeleteOutcome.REFUSED
+      found = True
       if row.chat_id not in complained:
         complained.add(row.chat_id)
         log.warning("Broadcast chat id cannot be parsed: %r", row.chat_id)
-    return outcome
+    return found
 
-  async def _delete_one(
+  async def _collapse_one(
     self,
     view: BroadcastCycleView,
-    target: _Deletion,
+    target: _Collapse,
     now: datetime,
     state: BroadcastTelegramStateEnum,
-  ) -> tuple[DeleteOutcome, int]:
-    """Delete one message of the cycle and record that it is gone.
+    *,
+    attached: str | None = None,
+  ) -> tuple[CollapseOutcome, int]:
+    """Edit one chat's message down to the line and record that it is down.
 
-    Returns the outcome and how many messages the row now agrees have left
-    Telegram — 1 or 0. A message Telegram no longer has (MISSING) counts as
-    deleted: that is the answer a delete repeated after a timeout gives, and
-    either way the row must stop naming it.
+    Count only a confirmed edit with a successful database write. A missing
+    message leaves the work list once its id has been cleared.
 
-    The cycle's own message goes last of a chat's, and taking it out is what
-    marks the chat deleted, whatever became of the notices under it: a row that
-    went on naming a deleted message would have the next edit answer MISSING and
-    post the trade again.
+    A plain text edit drops all rich blocks. A legacy photo keeps its chart
+    and receives the same line as its caption.
     """
-    outcome = await self._notifier.delete_message(target.chat, target.message_id)
-    if outcome is DeleteOutcome.REFUSED:
-      return outcome, 0
-    if outcome is DeleteOutcome.FAILED:
+    body = format_collapsed_body(view.message)
+    if attached is None and self._charts_on():
+      message = view.message
+      attachments = await asyncio.to_thread(
+        self._charts.attached, message.symbol, message.strategy, message.signal_uxid
+      )
+      attached = attachments.get(target.row.chat_id)
+    outcome, text, now_carries = await self._edit(
+      target.chat, target.message_id, body, caption=body, image=None, attached=attached
+    )
+    if outcome is EditOutcome.OK and now_carries is not None and self._charts_on():
+      # A reopened trade may need to restore the same chart from disk.
+      await self._mark_attached(view, target.row.chat_id, now_carries)
+    if outcome is EditOutcome.MISSING:
+      # Somebody deleted it by hand. The row stops naming a dead id, exactly as
+      # a failed delivery edit records it.
+      recorded = await self._repository.mark_chat_message_gone(
+        view.message.id, chat_id=target.row.chat_id
+      )
+      return (CollapseOutcome.OK if recorded else CollapseOutcome.FAILED), 0
+    if outcome is not EditOutcome.OK:
       log.log(
         self._failure_level(target.chat),
-        "Broadcast message not deleted chat_id=%s message_id=%s — retrying later",
+        "Broadcast message not collapsed chat_id=%s message_id=%s — retrying later",
         target.chat.label,
         target.message_id,
       )
-      return outcome, 0
-
-    notices = [
-      notice
-      for notice in (target.row.notice_message_ids or [])
-      if notice != target.message_id
-    ]
-    if target.is_body:
-      events = [
-        event for event in (view.message.events or []) if isinstance(event, dict)
-      ]
-      recorded = await self._repository.mark_chat_deleted(
-        view.message.id,
-        chat_id=target.row.chat_id,
-        deleted_at=now,
-        event_count=len(events),
-        state=state,
-        notice_message_ids=notices,
-      )
-    else:
-      recorded = await self._repository.keep_chat_notices(
-        view.message.id, chat_id=target.row.chat_id, notice_message_ids=notices
-      )
+      return CollapseOutcome.FAILED, 0
+    recorded = await self._repository.mark_chat_collapsed(
+      view.message.id,
+      chat_id=target.row.chat_id,
+      collapsed_at=now,
+      state=state,
+      message=text,
+      event_count=sum(isinstance(event, dict) for event in view.message.events or []),
+      delivered_seq=view.message.last_seq or 0,
+    )
     if not recorded:
-      # The message is gone but the row still names it. Asking again is
-      # harmless — Telegram answers MISSING — so a later pass records it.
-      return DeleteOutcome.FAILED, 0
-    return DeleteOutcome.OK, 1
-
-  # ── internals ──────────────────────────────────────────────────────
-
+      # The message is down to its line but the row still calls it full. Asking
+      # again is harmless — Telegram answers "message is not modified", which
+      # this notifier reads as OK — so a later pass records it.
+      return CollapseOutcome.FAILED, 0
+    return CollapseOutcome.OK, 1

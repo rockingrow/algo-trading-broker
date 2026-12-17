@@ -1,8 +1,8 @@
-"""Deleting signal messages on an operator's request.
+"""Cutting signal messages down to one line on an operator's request.
 
 Three layers: the chat row's ``telegram_state`` as the repository writes it, what
-the dispatcher deletes and stops posting, and the background run that walks the
-trades (``broker/services/broadcast_clean_service.py``).
+the dispatcher collapses and stops posting, and the background run that walks
+the trades (``broker/services/broadcast_clean_service.py``).
 """
 
 from __future__ import annotations
@@ -17,12 +17,7 @@ from sqlalchemy.dialects import postgresql
 from broker.constants import SILENT_SIGNAL
 from broker.db import repository as repositories
 from broker.db.repository import SqlAlchemyBroadcastMessageRepository
-from broker.domain.broadcast_clean import (
-  is_cleaned,
-  is_cleaned_chat,
-  is_in_scope,
-  statuses_in,
-)
+from broker.domain.broadcast_clean import is_cleaned, is_in_scope, statuses_in
 from broker.interfaces.db_protocol import TelegramMessageCount
 from broker.schemas.core import (
   BroadcastCleanRunStateEnum,
@@ -39,9 +34,8 @@ from broker.services.broadcast_clean_service import (
   CleanInProgressError,
   CleanUnavailableError,
 )
-from broker.services.broadcast_service import CycleDeletion
+from broker.services.broadcast_service import CollapseOutcome, CycleCollapse
 from broker.services.notification_service import (
-  DeleteOutcome,
   EditOutcome,
   SendOutcome,
   SendResult,
@@ -51,6 +45,7 @@ from tests.test_broadcast_expiry import (
   _Telegram,
   _chat_row,
   _closed_cycle,
+  _collapsing,
   _dispatcher,
   _event,
   _future,
@@ -122,21 +117,13 @@ def test_scope_membership_reads_the_enum_or_its_value(status):
 def test_the_trade_is_cleaned_from_the_moment_it_is_stamped():
   """The cycle's own flag, not a reading of its chats.
 
-  It is stamped before the first delete call, so it already holds while
+  It is stamped before the first edit, so it already holds while
   Telegram is being asked — which is the window a per-chat answer misses.
   """
   from types import SimpleNamespace
 
   assert not is_cleaned(SimpleNamespace(cleaned_at=None))
   assert is_cleaned(SimpleNamespace(cleaned_at=_past()))
-
-
-def test_a_chat_says_for_itself_whether_its_own_message_was_cleaned():
-  from types import SimpleNamespace
-
-  assert not is_cleaned_chat(SimpleNamespace(telegram_state=State.ON_TELEGRAM))
-  assert not is_cleaned_chat(SimpleNamespace(telegram_state=State.EXPIRED))
-  assert is_cleaned_chat(SimpleNamespace(telegram_state=State.CLEANED))
 
 
 # ── Repository: what each write records ─────────────────────────────
@@ -222,7 +209,7 @@ async def test_an_upsert_moves_the_state_with_the_message(
 
 
 @pytest.mark.parametrize(
-  ("before", "deleted_by", "expected"),
+  ("before", "collapsed_by", "expected"),
   [
     (State.ON_TELEGRAM, State.EXPIRED, State.EXPIRED),
     (State.ON_TELEGRAM, State.CLEANED, State.CLEANED),
@@ -230,18 +217,20 @@ async def test_an_upsert_moves_the_state_with_the_message(
     (State.CLEANED, State.EXPIRED, State.CLEANED),
   ],
 )
-async def test_a_deletion_records_who_deleted_and_cleaned_is_final(
-  monkeypatch, before, deleted_by, expected
+async def test_a_collapse_records_who_asked_and_cleaned_is_final(
+  monkeypatch, before, collapsed_by, expected
 ):
   row = _chat_row(telegram_state=before)
   _patch_session(monkeypatch, [[row]])
 
-  assert await SqlAlchemyBroadcastMessageRepository().mark_chat_deleted(
+  assert await SqlAlchemyBroadcastMessageRepository().mark_chat_collapsed(
     row.broadcast_message_id,
     chat_id="-100",
-    deleted_at=_now(),
+    collapsed_at=_now(),
+    state=collapsed_by,
+    message="[CLOSED]Signal: AB",
     event_count=2,
-    state=deleted_by,
+    delivered_seq=3,
   )
 
   assert row.telegram_state is expected
@@ -250,11 +239,11 @@ async def test_a_deletion_records_who_deleted_and_cleaned_is_final(
 # ── Repository: the clean run's queries ─────────────────────────────
 
 
-async def test_the_listing_asks_for_cycles_in_scope_that_hold_messages(monkeypatch):
+async def test_the_listing_asks_for_cycles_in_scope_showing_in_full(monkeypatch):
   cycle_id = uuid.uuid4()
   session = _patch_session(monkeypatch, [[cycle_id]])
 
-  found = await SqlAlchemyBroadcastMessageRepository().list_cycle_ids_on_telegram(
+  found = await SqlAlchemyBroadcastMessageRepository().list_cycle_ids_to_collapse(
     statuses=statuses_in(ALL)
   )
 
@@ -264,7 +253,8 @@ async def test_the_listing_asks_for_cycles_in_scope_that_hold_messages(monkeypat
   assert "broadcast_messages.status IN " in sql
   assert "EXISTS (SELECT" in sql
   assert "broadcast_message_chats.message_id IS NOT NULL" in sql
-  assert "jsonb_array_length(broadcast_message_chats.notice_message_ids) > " in sql
+  assert "broadcast_message_chats.telegram_state NOT IN " in sql
+  assert "notice_message_ids" not in sql
   assert 'ORDER BY broadcast_messages."createdAt" ASC' in sql
   assert "expires_at <=" not in sql
 
@@ -274,7 +264,7 @@ async def test_the_listing_can_be_bounded_to_what_was_already_broadcast(monkeypa
   cycle_id = uuid.uuid4()
   session = _patch_session(monkeypatch, [[cycle_id]])
 
-  found = await SqlAlchemyBroadcastMessageRepository().list_cycle_ids_on_telegram(
+  found = await SqlAlchemyBroadcastMessageRepository().list_cycle_ids_to_collapse(
     statuses=statuses_in(ALL), created_before=_now()
   )
 
@@ -287,7 +277,7 @@ async def test_the_listing_takes_no_more_than_it_is_asked_for(monkeypatch):
   """The cap reaches the query, so neither it nor the id list grows unbounded."""
   session = _patch_session(monkeypatch, [[uuid.uuid4()]])
 
-  await SqlAlchemyBroadcastMessageRepository().list_cycle_ids_on_telegram(
+  await SqlAlchemyBroadcastMessageRepository().list_cycle_ids_to_collapse(
     statuses=statuses_in(ALL), limit=500
   )
 
@@ -309,19 +299,6 @@ async def test_the_first_clean_stamp_stands(monkeypatch):
 
   assert await repository.mark_cycle_cleaning(cycle.id, cleaned_at=_future())
   assert cycle.cleaned_at is first
-
-
-async def test_a_notice_that_is_gone_leaves_the_row_naming_the_rest(monkeypatch):
-  """Replaces the list — the writer for a notice deleted, not one added."""
-  row = _chat_row()
-  row.notice_message_ids = ["801", "802", "803"]
-  _patch_session(monkeypatch, [[row]])
-
-  assert await SqlAlchemyBroadcastMessageRepository().keep_chat_notices(
-    row.broadcast_message_id, chat_id="-100", notice_message_ids=["802", "803"]
-  )
-
-  assert row.notice_message_ids == ["802", "803"]
 
 
 @pytest.mark.parametrize(
@@ -371,7 +348,7 @@ async def test_the_counts_are_grouped_by_status(monkeypatch):
 
   monkeypatch.setattr(repositories.broadcast_message._session, "get_session", session)
 
-  counts = await SqlAlchemyBroadcastMessageRepository().count_messages_on_telegram()
+  counts = await SqlAlchemyBroadcastMessageRepository().count_full_messages()
 
   assert counts == {
     BroadcastStatusEnum.RUNNING: TelegramMessageCount(
@@ -384,9 +361,13 @@ async def test_the_counts_are_grouped_by_status(monkeypatch):
   sql = str(statements[0].compile(dialect=postgresql.dialect()))
   assert "JOIN broadcast_message_chats ON " in sql
   assert "count(DISTINCT CASE WHEN" in sql
-  assert "jsonb_array_length(broadcast_message_chats.notice_message_ids)" in sql
+  assert "broadcast_message_chats.telegram_state NOT IN " in sql
   assert "broadcast_message_chats.telegram_state = " in sql
+  assert "notice_message_ids" not in sql
   assert "GROUP BY broadcast_messages.status" in sql
+  # Both halves are public: the unconfirmed sends an operator is warned about
+  # are the ones a clean cannot reach, and a private message is not one.
+  assert sql.count("broadcast_message_chats.audience = ") == 5
 
 
 async def test_a_database_error_while_counting_is_raised(monkeypatch):
@@ -400,49 +381,56 @@ async def test_a_database_error_while_counting_is_raised(monkeypatch):
   monkeypatch.setattr(repositories.broadcast_message._session, "get_session", broken)
 
   with pytest.raises(RuntimeError):
-    await SqlAlchemyBroadcastMessageRepository().count_messages_on_telegram()
+    await SqlAlchemyBroadcastMessageRepository().count_full_messages()
 
 
-# ── Dispatcher: what a clean deletes ────────────────────────────────
+# ── Dispatcher: what a clean collapses ──────────────────────────────
+
+_LINE = "[CLOSED]Signal: 9F2C4B7E18A3D605"
 
 
-async def test_cleaning_a_running_trade_deletes_its_message(repo):
-  dispatcher, telegram = _dispatcher(repo)
+async def test_cleaning_a_running_trade_collapses_its_message(repo):
+  dispatcher, telegram = _collapsing(repo)
   cycle = await _open_cycle(repo, dispatcher)
+  telegram.edited.clear()
 
-  deletion = await dispatcher.clean_cycle(cycle.id, scope=ALL)
+  collapse = await dispatcher.clean_cycle(cycle.id, scope=ALL)
 
-  assert deletion == CycleDeletion(DeleteOutcome.OK, deleted=1)
-  assert telegram.deleted == [("-100", "101")]
+  assert collapse == CycleCollapse(CollapseOutcome.OK, collapsed=1)
+  assert telegram.edited == [("-100", "101", _LINE)]
   chat = repo.chats[cycle.id]["-100"]
-  assert chat.message_id is None
+  assert chat.message_id == "101"
+  assert chat.message == _LINE
   assert chat.telegram_state is State.CLEANED
 
 
-async def test_the_reply_notices_go_with_the_message(repo):
-  dispatcher, telegram = _dispatcher(repo)
+async def test_the_reply_notices_are_left_where_they_are(repo):
+  """Telegram would refuse to delete them, and they carry no levels."""
+  dispatcher, telegram = _collapsing(repo)
   cycle = await _closed_cycle(repo, dispatcher)
+  telegram.edited.clear()
 
-  deletion = await dispatcher.clean_cycle(cycle.id, scope=CLOSED)
+  collapse = await dispatcher.clean_cycle(cycle.id, scope=CLOSED)
 
-  assert deletion == CycleDeletion(DeleteOutcome.OK, deleted=2)
-  assert telegram.deleted == [("-100", "501"), ("-100", "101")]
-  assert repo.chats[cycle.id]["-100"].notice_message_ids == []
+  assert collapse == CycleCollapse(CollapseOutcome.OK, collapsed=1)
+  assert telegram.edited == [("-100", "101", _LINE)]
+  assert repo.chats[cycle.id]["-100"].notice_message_ids == ["501"]
 
 
 async def test_a_trade_closed_before_expiry_existed_is_cleaned(repo):
-  dispatcher, telegram = _dispatcher(repo)
+  dispatcher, telegram = _collapsing(repo)
   cycle = await _closed_cycle(repo, dispatcher)
   cycle.expires_at = None
+  telegram.edited.clear()
 
   await dispatcher.clean_cycle(cycle.id, scope=CLOSED)
 
-  assert ("-100", "101") in telegram.deleted
+  assert telegram.edited == [("-100", "101", _LINE)]
 
 
 @pytest.mark.parametrize("deadline", [_past, _future], ids=["overdue", "not-due-yet"])
 async def test_the_deadline_of_a_closed_trade_does_not_matter(repo, deadline):
-  dispatcher, telegram = _dispatcher(repo)
+  dispatcher, telegram = _collapsing(repo)
   cycle = await _closed_cycle(repo, dispatcher)
   cycle.expires_at = deadline()
 
@@ -452,40 +440,43 @@ async def test_the_deadline_of_a_closed_trade_does_not_matter(repo, deadline):
 
 
 async def test_a_running_trade_is_left_alone_by_the_closed_scope(repo):
-  dispatcher, telegram = _dispatcher(repo)
+  dispatcher, telegram = _collapsing(repo)
   cycle = await _open_cycle(repo, dispatcher)
+  telegram.edited.clear()
 
-  deletion = await dispatcher.clean_cycle(cycle.id, scope=CLOSED)
+  collapse = await dispatcher.clean_cycle(cycle.id, scope=CLOSED)
 
-  assert deletion == CycleDeletion(DeleteOutcome.OK)
-  assert telegram.deleted == []
+  assert collapse == CycleCollapse(CollapseOutcome.OK)
+  assert telegram.edited == []
   assert repo.chats[cycle.id]["-100"].telegram_state is State.ON_TELEGRAM
 
 
 async def test_a_trade_at_tp1_is_taken_by_the_all_scope(repo):
-  dispatcher, telegram = _dispatcher(repo)
+  dispatcher, telegram = _collapsing(repo)
   cycle = await _open_cycle(repo, dispatcher)
   cycle.status = BroadcastStatusEnum.TP1
+  telegram.edited.clear()
 
   await dispatcher.clean_cycle(cycle.id, scope=ALL)
 
-  assert telegram.deleted == [("-100", "101")]
+  assert telegram.edited == [("-100", "101", _LINE)]
 
 
 async def test_a_trade_at_tp1_is_left_alone_by_the_closed_scope(repo):
   """A partial take-profit leaves the rest of the position live."""
-  dispatcher, telegram = _dispatcher(repo)
+  dispatcher, telegram = _collapsing(repo)
   cycle = await _open_cycle(repo, dispatcher)
   cycle.status = BroadcastStatusEnum.TP1
+  telegram.edited.clear()
 
   await dispatcher.clean_cycle(cycle.id, scope=CLOSED)
 
-  assert telegram.deleted == []
+  assert telegram.edited == []
   assert repo.chats[cycle.id]["-100"].telegram_state is State.ON_TELEGRAM
 
 
 async def test_the_all_scope_takes_running_and_closed_trades(repo):
-  dispatcher, telegram = _dispatcher(repo)
+  dispatcher, telegram = _collapsing(repo)
   closed = await _closed_cycle(repo, dispatcher)
   running = await repo.record_event(
     strategy="strat",
@@ -497,90 +488,149 @@ async def test_the_all_scope_takes_running_and_closed_trades(repo):
   )
   running.expires_at = None
   await dispatcher.dispatch(running.id)
+  telegram.edited.clear()
 
   await dispatcher.clean_cycle(closed.id, scope=ALL)
   await dispatcher.clean_cycle(running.id, scope=ALL)
 
-  assert telegram.deleted == [("-100", "501"), ("-100", "101"), ("-100", "102")]
+  assert [message_id for _, message_id, _ in telegram.edited] == ["101", "102"]
 
 
-async def test_both_audiences_are_cleaned(repo):
+async def test_every_public_chat_of_the_trade_is_cleaned(repo):
+  dispatcher, telegram = _collapsing(repo, public="-100,-200")
+  cycle = await _open_cycle(repo, dispatcher)
+  telegram.edited.clear()
+
+  collapse = await dispatcher.clean_cycle(cycle.id, scope=ALL)
+
+  assert collapse.collapsed == 2
+  assert [chat for chat, _, _ in telegram.edited] == ["-100", "-200"]
+
+
+async def test_a_clean_leaves_the_private_chat_whole(repo):
+  """A clean clears the channel, not the operator's own record of the trade.
+
+  The private message is what ``/admin_signal`` links back into and ``/signal``
+  re-renders from, and an edit cannot be undone — so the request reaches the
+  public chats only, and the trade's own ``cleaned_at`` stamp is what keeps it
+  from being posted about again.
+  """
   dispatcher, telegram = _dispatcher(repo, public="-200")
   cycle = await _open_cycle(repo, dispatcher)
+  telegram.edited.clear()
 
-  deletion = await dispatcher.clean_cycle(cycle.id, scope=ALL)
+  collapse = await dispatcher.clean_cycle(cycle.id, scope=ALL)
 
-  assert deletion.deleted == 2
-  assert telegram.deleted == [("-100", "101"), ("-200", "102")]
+  assert collapse == CycleCollapse(CollapseOutcome.OK, collapsed=1)
+  assert [chat for chat, _, _ in telegram.edited] == ["-200"]
+  private = repo.chats[cycle.id]["-100"]
+  assert private.telegram_state is State.ON_TELEGRAM
+  assert private.collapsed_at is None
+  assert "XAGUSD" in private.message
+  assert is_cleaned(cycle)
 
 
-async def test_a_message_deleted_by_hand_counts_as_cleaned(repo):
-  telegram = _Telegram()
-  telegram.delete_outcomes = {"101": DeleteOutcome.MISSING}
-  dispatcher, _ = _dispatcher(repo, telegram=telegram)
+async def test_the_trades_next_event_leaves_the_cleaned_private_chat_whole(repo):
+  """The operator's copy survives the trade's next event, not just the clean.
+
+  The clean itself reaches the public chats only, but every delivery after it
+  renders the cycle collapsed — and one line rendered for both audiences would
+  edit the private message down to it on the trade's very next event, undoing
+  by the back door what the clean deliberately left alone.
+  """
+  dispatcher, telegram = _dispatcher(repo, public="-200")
+  cycle = await _open_cycle(repo, dispatcher)
+  await dispatcher.clean_cycle(cycle.id, scope=ALL)
+  telegram.edited.clear()
+  telegram.replied.clear()
+
+  closed = await _event(repo, SignalActionEnum.TP2, 5, price=44.233)
+  closed.expires_at = _future()
+  await dispatcher.dispatch(closed.id)
+
+  # Only the private chat is edited: the public one is down to its line and the
+  # trade is cleaned, so there is nothing left to deliver there.
+  assert [chat for chat, _, _ in telegram.edited] == ["-100"]
+  private = repo.chats[cycle.id]["-100"]
+  assert "XAGUSD" in private.message
+  assert "TP2" in private.message
+  assert private.collapsed_at is None
+  assert private.telegram_state is State.ON_TELEGRAM
+  assert repo.chats[cycle.id]["-200"].message == "[CLOSED]Signal: 9F2C4B7E18A3D605"
+  # Cleaned means nothing more is posted about the trade, in either chat.
+  assert telegram.replied == []
+
+
+async def test_a_trade_with_only_private_messages_is_not_listed_for_a_clean(repo):
+  """Nothing there to collapse, so an operator is not offered it."""
+  dispatcher, _ = _dispatcher(repo)
   cycle = await _open_cycle(repo, dispatcher)
 
-  deletion = await dispatcher.clean_cycle(cycle.id, scope=ALL)
+  assert await repo.list_cycle_ids_to_collapse(statuses=statuses_in(ALL)) == []
+  assert await repo.count_full_messages() == {}
+  assert repo.chats[cycle.id]["-100"].message_id == "101"
 
-  assert deletion == CycleDeletion(DeleteOutcome.OK, deleted=1)
-  assert repo.chats[cycle.id]["-100"].telegram_state is State.CLEANED
 
-
-async def test_a_message_telegram_refuses_to_delete_stays_recorded_as_posted(repo):
-  telegram = _Telegram()
-  telegram.delete_outcomes = {"101": DeleteOutcome.REFUSED}
-  dispatcher, _ = _dispatcher(repo, telegram=telegram)
+async def test_a_missing_message_is_retired_without_counting_an_edit(repo):
+  dispatcher, telegram = _collapsing(repo)
   cycle = await _open_cycle(repo, dispatcher)
+  telegram.edit_outcomes = {"101": EditOutcome.MISSING}
 
-  deletion = await dispatcher.clean_cycle(cycle.id, scope=ALL)
+  collapse = await dispatcher.clean_cycle(cycle.id, scope=ALL)
 
-  assert deletion == CycleDeletion(DeleteOutcome.REFUSED)
+  assert collapse == CycleCollapse(CollapseOutcome.OK, collapsed=0)
+  chat = repo.chats[cycle.id]["-100"]
+  assert chat.message_id is None
+  assert chat.telegram_state is State.GONE
+  # The operator's decision still holds for the trade as a whole.
+  assert is_cleaned(cycle)
+
+
+async def test_a_missing_message_is_retried_if_its_id_could_not_be_cleared(
+  repo, monkeypatch
+):
+  dispatcher, telegram = _collapsing(repo)
+  cycle = await _open_cycle(repo, dispatcher)
+  telegram.edit_outcomes = {"101": EditOutcome.MISSING}
+  with monkeypatch.context() as failed_write:
+    failed_write.setattr(repo, "mark_chat_message_gone", _never)
+    result = await dispatcher.clean_cycle(cycle.id, scope=ALL)
+    assert result == CycleCollapse(CollapseOutcome.FAILED)
+    assert repo.chats[cycle.id]["-100"].message_id == "101"
+
+  assert await dispatcher.clean_cycle(cycle.id, scope=ALL) == CycleCollapse(
+    CollapseOutcome.OK, collapsed=0
+  )
+  assert repo.chats[cycle.id]["-100"].telegram_state is State.GONE
+
+
+async def test_a_message_that_could_not_be_edited_stays_recorded_as_posted(repo):
+  dispatcher, telegram = _collapsing(repo)
+  cycle = await _open_cycle(repo, dispatcher)
+  telegram.edit_outcomes = {"101": EditOutcome.FAILED}
+
+  collapse = await dispatcher.clean_cycle(cycle.id, scope=ALL)
+
+  assert collapse == CycleCollapse(CollapseOutcome.FAILED)
   chat = repo.chats[cycle.id]["-100"]
   assert chat.message_id == "101"
   assert chat.telegram_state is State.ON_TELEGRAM
+  # Still listed, so the next run picks it up again.
+  assert await repo.list_cycle_ids_to_collapse(statuses=statuses_in(ALL)) == [cycle.id]
 
 
-async def test_a_refused_clean_does_not_start_the_expiry_give_up_clock(repo):
-  telegram = _Telegram()
-  telegram.delete_outcomes = {"101": DeleteOutcome.REFUSED}
-  dispatcher, _ = _dispatcher(repo, telegram=telegram)
-  cycle = await _closed_cycle(repo, dispatcher)
-
-  await dispatcher.clean_cycle(cycle.id, scope=CLOSED)
-
-  assert getattr(cycle, "delete_first_refused_at", None) is None
-
-
-async def test_a_notice_telegram_refuses_is_kept_for_the_next_run(repo):
-  telegram = _Telegram()
-  telegram.delete_outcomes = {"501": DeleteOutcome.REFUSED}
-  dispatcher, _ = _dispatcher(repo, telegram=telegram)
-  cycle = await _closed_cycle(repo, dispatcher)
-
-  deletion = await dispatcher.clean_cycle(cycle.id, scope=CLOSED)
-
-  assert deletion == CycleDeletion(DeleteOutcome.REFUSED, deleted=1)
-  chat = repo.chats[cycle.id]["-100"]
-  assert chat.telegram_state is State.CLEANED
-  assert chat.notice_message_ids == ["501"]
-  assert await repo.list_cycle_ids_on_telegram(statuses=statuses_in(CLOSED)) == [
-    cycle.id
-  ]
-
-
-async def test_a_rate_limited_delete_says_how_long_to_wait(repo):
+async def test_a_rate_limited_edit_says_how_long_to_wait(repo):
   class Limited(_Telegram):
     def cooldown_remaining(self, chat):
-      return 7.0 if self.deleted else 0.0
+      return 7.0
 
-  telegram = Limited()
-  telegram.delete_outcomes = {"101": DeleteOutcome.FAILED}
-  dispatcher, _ = _dispatcher(repo, telegram=telegram)
+  telegram = Limited(edit_outcomes={"101": EditOutcome.FAILED})
+  dispatcher, _ = _collapsing(repo, telegram=telegram)
   cycle = await _open_cycle(repo, dispatcher)
 
-  deletion = await dispatcher.clean_cycle(cycle.id, scope=ALL)
+  collapse = await dispatcher.clean_cycle(cycle.id, scope=ALL)
 
-  assert deletion == CycleDeletion(DeleteOutcome.FAILED, retry_after=7.0)
+  assert collapse == CycleCollapse(CollapseOutcome.FAILED, retry_after=7.0)
   assert repo.chats[cycle.id]["-100"].telegram_state is State.ON_TELEGRAM
 
 
@@ -588,51 +638,49 @@ async def test_a_trade_that_closes_between_two_chats_is_cleaned_in_both(repo):
   """One cleaned chat has silenced it already, so the other must not stay."""
 
   class ClosesMidway(_Telegram):
-    async def delete_message(self, chat, message_id):
+    async def edit_message(self, chat, message_id, text):
       for cycle in repo.by_id.values():
         cycle.status = BroadcastStatusEnum.CLOSED
-      return await super().delete_message(chat, message_id)
+      return await super().edit_message(chat, message_id, text)
 
-  dispatcher, telegram = _dispatcher(repo, telegram=ClosesMidway(), public="-200")
+  dispatcher, telegram = _collapsing(repo, telegram=ClosesMidway(), public="-100,-200")
   cycle = await _open_cycle(repo, dispatcher)
+  telegram.edited.clear()
 
   await dispatcher.clean_cycle(cycle.id, scope=ALL)
 
-  assert telegram.deleted == [("-100", "101"), ("-200", "102")]
+  assert [chat for chat, _, _ in telegram.edited] == ["-100", "-200"]
 
 
 async def test_an_unreadable_trade_is_worth_another_try(repo):
-  dispatcher, _ = _dispatcher(repo)
+  dispatcher, _ = _collapsing(repo)
 
-  deletion = await dispatcher.clean_cycle(uuid.uuid4(), scope=ALL)
+  collapse = await dispatcher.clean_cycle(uuid.uuid4(), scope=ALL)
 
-  assert deletion.outcome is DeleteOutcome.FAILED
+  assert collapse.outcome is CollapseOutcome.FAILED
 
 
-async def test_the_expiry_job_records_its_own_deletions_as_expired(repo):
-  dispatcher, _ = _dispatcher(repo)
+async def test_the_expiry_job_records_its_own_collapses_as_expired(repo):
+  dispatcher, _ = _collapsing(repo)
   cycle = await _closed_cycle(repo, dispatcher)
   cycle.expires_at = _past()
 
-  assert await dispatcher.delete_expired_cycle(cycle.id) is DeleteOutcome.OK
+  assert await dispatcher.collapse_expired_cycle(cycle.id) is CollapseOutcome.OK
 
   assert repo.chats[cycle.id]["-100"].telegram_state is State.EXPIRED
 
 
-async def test_the_expiry_job_finishing_off_notices_leaves_the_trade_cleaned(repo):
+async def test_the_nightly_job_does_not_take_a_cleaned_trade_back(repo):
+  """It would otherwise make a trade an operator cleaned postable again."""
   telegram = _Telegram()
-  telegram.delete_outcomes = {"501": DeleteOutcome.REFUSED}
-  dispatcher, _ = _dispatcher(repo, telegram=telegram)
+  dispatcher, _ = _collapsing(repo, telegram=telegram)
   cycle = await _closed_cycle(repo, dispatcher)
   await dispatcher.clean_cycle(cycle.id, scope=CLOSED)
 
-  telegram.delete_outcomes = {}
   cycle.expires_at = _past()
-  assert await dispatcher.delete_expired_cycle(cycle.id) is DeleteOutcome.OK
+  assert await dispatcher.collapse_expired_cycle(cycle.id) is CollapseOutcome.OK
 
-  chat = repo.chats[cycle.id]["-100"]
-  assert chat.notice_message_ids == []
-  assert chat.telegram_state is State.CLEANED
+  assert repo.chats[cycle.id]["-100"].telegram_state is State.CLEANED
 
 
 # ── Dispatcher: what a cleaned trade no longer gets ─────────────────
@@ -642,9 +690,16 @@ async def test_the_expiry_job_finishing_off_notices_leaves_the_trade_cleaned(rep
   "action", [SignalActionEnum.TP1, SignalActionEnum.TP2, SignalActionEnum.SL]
 )
 async def test_a_cleaned_trade_stays_silent_on_its_next_event(repo, action):
-  dispatcher, telegram = _dispatcher(repo)
+  """Its message is down to its line and stays there, event after event.
+
+  Nothing is even edited: the line is what a cleaned cycle renders as, so a
+  chat that already holds it is skipped. Editing it again would cost a Telegram
+  call per event and record the chat as showing the trade in full once more.
+  """
+  dispatcher, telegram = _collapsing(repo)
   cycle = await _open_cycle(repo, dispatcher)
   await dispatcher.clean_cycle(cycle.id, scope=ALL)
+  telegram.edited.clear()
 
   await _event(repo, action, 5)
   await dispatcher.dispatch(cycle.id)
@@ -653,26 +708,30 @@ async def test_a_cleaned_trade_stays_silent_on_its_next_event(repo, action):
   assert telegram.edited == []
   assert telegram.replied == []
   assert _settled(repo)
-  assert repo.chats[cycle.id]["-100"].telegram_state is State.CLEANED
+  chat = repo.chats[cycle.id]["-100"]
+  assert chat.telegram_state is State.CLEANED
+  assert chat.message == _LINE
 
 
 async def test_a_cleaned_trade_stays_silent_when_a_late_holder_reopens_it(repo):
-  dispatcher, telegram = _dispatcher(repo)
+  dispatcher, telegram = _collapsing(repo)
   cycle = await _closed_cycle(repo, dispatcher)
   await dispatcher.clean_cycle(cycle.id, scope=CLOSED)
+  telegram.edited.clear()
 
   _reopen(repo, cycle)
   await dispatcher.dispatch(cycle.id)
 
   assert len(telegram.sent) == 1
+  assert telegram.edited == []
   assert _settled(repo)
 
 
 async def test_a_chat_added_after_the_clean_is_not_told_about_the_trade(repo):
-  dispatcher, telegram = _dispatcher(repo)
+  dispatcher, telegram = _collapsing(repo)
   cycle = await _open_cycle(repo, dispatcher)
   await dispatcher.clean_cycle(cycle.id, scope=ALL)
-  dispatcher, telegram = _dispatcher(repo, telegram=telegram, public="-200")
+  dispatcher, telegram = _collapsing(repo, telegram=telegram, public="-100,-200")
 
   await _event(repo, SignalActionEnum.TP2, 5)
   await dispatcher.dispatch(cycle.id)
@@ -681,65 +740,52 @@ async def test_a_chat_added_after_the_clean_is_not_told_about_the_trade(repo):
   assert "-200" not in repo.chats[cycle.id]
 
 
-async def test_a_message_that_could_not_be_deleted_is_still_edited(repo):
-  """It is up, so it must not keep showing the trade as running."""
-  telegram = _Telegram()
-  telegram.delete_outcomes = {"102": DeleteOutcome.REFUSED}
-  dispatcher, _ = _dispatcher(repo, telegram=telegram, public="-200")
-  cycle = await _open_cycle(repo, dispatcher)
-  await dispatcher.clean_cycle(cycle.id, scope=ALL)
+async def test_a_message_that_could_not_be_collapsed_is_cut_down_by_the_next_event(
+  repo,
+):
+  """It is up, so it must not keep showing the trade as running.
 
-  await _event(repo, SignalActionEnum.TP2, 5)
-  await dispatcher.dispatch(cycle.id)
-
-  assert [(chat, message_id) for chat, message_id, _ in telegram.edited] == [
-    ("-200", "102")
-  ]
-  assert telegram.replied == []
-  assert len(telegram.sent) == 2
-  assert _settled(repo)
-
-
-async def test_a_message_that_could_not_be_deleted_is_not_replaced_once_gone(repo):
-  class Gone(_Telegram):
-    async def edit_message(self, chat, message_id, text):
-      return EditOutcome.MISSING
-
-  telegram = Gone()
-  telegram.delete_outcomes = {"102": DeleteOutcome.REFUSED}
-  dispatcher, _ = _dispatcher(repo, telegram=telegram, public="-200")
-  cycle = await _open_cycle(repo, dispatcher)
-  await dispatcher.clean_cycle(cycle.id, scope=ALL)
-
-  await _event(repo, SignalActionEnum.TP2, 5)
-  await dispatcher.dispatch(cycle.id)
-
-  assert len(telegram.sent) == 2
-  assert _settled(repo)
-
-
-async def test_a_message_that_survived_a_clean_is_corrected_but_not_announced(repo):
-  """Telegram would not delete it, so it stays — and stays truthful.
-
-  The trade is cleaned from the stamp on whatever became of the message, so the
-  body is edited to match the new event but nothing is posted about it: a reply
-  notice is a new message, and a cleaned trade posts none.
+  The delivery renders the cleaned cycle as its line, so the chat the clean run
+  could not reach is cut down here instead — silently, because a reply notice is
+  a new message and a cleaned trade posts none. The delivery also retires it
+  from the next clean run.
   """
-  telegram = _Telegram()
-  telegram.delete_outcomes = {"101": DeleteOutcome.REFUSED}
-  dispatcher, _ = _dispatcher(repo, telegram=telegram)
+  telegram = _Telegram(edit_outcomes={"102": EditOutcome.FAILED})
+  dispatcher, _ = _collapsing(repo, telegram=telegram, public="-100,-200")
   cycle = await _open_cycle(repo, dispatcher)
   await dispatcher.clean_cycle(cycle.id, scope=ALL)
+  telegram.edit_outcomes = {}
+  telegram.edited.clear()
 
   await _event(repo, SignalActionEnum.TP2, 5)
   await dispatcher.dispatch(cycle.id)
 
-  assert len(telegram.edited) == 1
+  assert telegram.edited == [("-200", "102", _LINE)]
+  assert repo.chats[cycle.id]["-200"].telegram_state is State.CLEANED
+  assert await repo.count_full_messages() == {}
   assert telegram.replied == []
+  assert len(telegram.sent) == 2
+  assert _settled(repo)
+
+
+async def test_a_message_gone_after_a_clean_is_not_replaced(repo):
+  """A cleaned trade gets no new message, whatever became of the old one."""
+  telegram = _Telegram(edit_outcomes={"102": EditOutcome.FAILED})
+  dispatcher, _ = _collapsing(repo, telegram=telegram, public="-100,-200")
+  cycle = await _open_cycle(repo, dispatcher)
+  await dispatcher.clean_cycle(cycle.id, scope=ALL)
+  telegram.edit_outcomes = {"102": EditOutcome.MISSING}
+
+  await _event(repo, SignalActionEnum.TP2, 5)
+  await dispatcher.dispatch(cycle.id)
+
+  assert len(telegram.sent) == 2
+  assert repo.chats[cycle.id]["-200"].message_id is None
+  assert _settled(repo)
 
 
 async def test_a_new_trade_after_a_clean_is_broadcast_as_usual(repo):
-  dispatcher, telegram = _dispatcher(repo)
+  dispatcher, telegram = _collapsing(repo)
   cycle = await _open_cycle(repo, dispatcher)
   await dispatcher.clean_cycle(cycle.id, scope=ALL)
 
@@ -760,14 +806,16 @@ async def test_a_new_trade_after_a_clean_is_broadcast_as_usual(repo):
 
 async def test_silent_mode_does_not_hold_a_cleaned_trade_for_later(repo):
   """An expired chat of a reopened trade is normally owed a message."""
-  dispatcher, _ = _dispatcher(repo, public="-200")
+  dispatcher, _ = _collapsing(repo, public="-100,-200")
   cycle = await _closed_cycle(repo, dispatcher)
   cycle.expires_at = _past()
-  await dispatcher.delete_expired_cycle(cycle.id)
+  await dispatcher.collapse_expired_cycle(cycle.id)
   _reopen(repo, cycle)
   cycle.cleaned_at = _past()
 
-  silenced, _ = _dispatcher(repo, settings_values={SILENT_SIGNAL: "1"}, public="-200")
+  silenced, _ = _collapsing(
+    repo, settings_values={SILENT_SIGNAL: "1"}, public="-100,-200"
+  )
   await silenced.dispatch(cycle.id)
 
   assert _settled(repo)
@@ -781,21 +829,21 @@ async def _never(*_args, **_kwargs) -> bool:
   return False
 
 
-async def test_the_clean_is_recorded_before_the_very_first_delete(repo):
+async def test_the_clean_is_recorded_before_the_very_first_edit(repo):
   """The stamp is what makes an interrupted clean safe.
 
-  Telegram can carry a delete out and never answer, and the broker can stop
+  Telegram can carry an edit out and never answer, and the broker can stop
   between the answer and the row that records it. The cycle is stamped first,
-  so neither leaves a trade that would be posted again.
+  so neither leaves a trade whose full body goes back up.
   """
   stamps: list = []
 
   class _Watching(_Telegram):
-    async def delete_message(self, chat, message_id):
+    async def edit_message(self, chat, message_id, text):
       stamps.append(repo.by_id[cycle.id].cleaned_at)
-      return await super().delete_message(chat, message_id)
+      return await super().edit_message(chat, message_id, text)
 
-  dispatcher, _ = _dispatcher(repo, telegram=_Watching())
+  dispatcher, _ = _collapsing(repo, telegram=_Watching())
   cycle = await _open_cycle(repo, dispatcher)
 
   await dispatcher.clean_cycle(cycle.id, scope=ALL)
@@ -803,93 +851,80 @@ async def test_the_clean_is_recorded_before_the_very_first_delete(repo):
   assert stamps and all(stamp is not None for stamp in stamps)
 
 
-async def test_nothing_is_deleted_until_the_clean_could_be_recorded(repo, monkeypatch):
+async def test_nothing_is_collapsed_until_the_clean_could_be_recorded(
+  repo, monkeypatch
+):
   telegram = _Telegram()
-  dispatcher, _ = _dispatcher(repo, telegram=telegram)
+  dispatcher, _ = _collapsing(repo, telegram=telegram)
   cycle = await _open_cycle(repo, dispatcher)
   monkeypatch.setattr(repo, "mark_cycle_cleaning", _never)
 
-  deletion = await dispatcher.clean_cycle(cycle.id, scope=ALL)
+  collapse = await dispatcher.clean_cycle(cycle.id, scope=ALL)
 
-  assert telegram.deleted == []
-  assert deletion.outcome is DeleteOutcome.FAILED
+  assert telegram.edited == []
+  assert collapse.outcome is CollapseOutcome.FAILED
 
 
-async def test_a_delete_the_row_never_heard_about_is_not_posted_again(
+async def test_a_collapse_the_row_never_heard_about_is_not_posted_again(
   repo, monkeypatch
 ):
-  """Telegram deleted it; the write that records it failed.
+  """Telegram cut the message down; the write that records it failed.
 
-  The row still names the message, so the next delivery edits it and Telegram
-  answers MISSING. Before the cycle carried the clean itself, that was a fresh
-  message in place of the one an operator had just taken down.
+  The row goes on calling the message full, so the next pass edits it again —
+  which Telegram answers with "message is not modified" — rather than putting a
+  fresh copy of the trade in the chat.
   """
-
-  class _Gone(_Telegram):
-    async def edit_message(self, chat, message_id, text):
-      if (chat.chat_id, message_id) in self.deleted:
-        return EditOutcome.MISSING
-      return await super().edit_message(chat, message_id, text)
-
-  telegram = _Gone()
-  dispatcher, _ = _dispatcher(repo, telegram=telegram)
+  telegram = _Telegram()
+  dispatcher, _ = _collapsing(repo, telegram=telegram)
   cycle = await _open_cycle(repo, dispatcher)
-  monkeypatch.setattr(repo, "mark_chat_deleted", _never)
+  monkeypatch.setattr(repo, "mark_chat_collapsed", _never)
 
-  await dispatcher.clean_cycle(cycle.id, scope=ALL)
-  assert telegram.deleted == [("-100", "101")]
+  collapse = await dispatcher.clean_cycle(cycle.id, scope=ALL)
 
-  await _event(repo, SignalActionEnum.SL, 5)
-  await dispatcher.dispatch(cycle.id)
-
-  assert telegram.sent == [("-100", telegram.sent[0][1])]  # the first send, no more
+  assert collapse == CycleCollapse(CollapseOutcome.FAILED)
+  assert telegram.edited == [("-100", "101", _LINE)]
+  assert len(telegram.sent) == 1
+  # The trade carries the operator's decision all the same.
+  assert is_cleaned(cycle)
+  assert repo.chats[cycle.id]["-100"].message_id == "101"
 
 
 async def test_a_run_stopped_halfway_resumes_where_it_left_off(repo):
-  """Every message is recorded as it goes, not the whole chat at the end.
+  """Every chat is recorded as it goes, not the whole cycle at the end.
 
-  A chat holding several notices used to start over on the next run and spend
-  its next allowance re-deleting what was already gone.
+  A run a rate limit cut short used to start the cycle over and spend its next
+  allowance on messages that were already down to their line.
   """
-  telegram = _Telegram()
-  telegram.delete_outcomes = {"802": DeleteOutcome.FAILED}
-  dispatcher, _ = _dispatcher(repo, telegram=telegram)
+  telegram = _Telegram(edit_outcomes={"102": EditOutcome.FAILED})
+  dispatcher, _ = _collapsing(repo, telegram=telegram, public="-100,-200")
   cycle = await _open_cycle(repo, dispatcher)
-  row = repo.chats[cycle.id]["-100"]
-  row.message_id, row.notice_message_ids = "800", ["801", "802", "803"]
+  telegram.edited.clear()
 
   first = await dispatcher.clean_cycle(cycle.id, scope=ALL)
 
-  assert first.outcome is DeleteOutcome.FAILED
-  assert first.deleted == 1
-  assert telegram.deleted == [("-100", "801"), ("-100", "802")]
-  # 801 is gone from the row; the message and the notices behind it are not.
-  assert row.notice_message_ids == ["802", "803"]
-  assert row.message_id == "800"
+  assert first == CycleCollapse(CollapseOutcome.FAILED, collapsed=1)
+  assert [message_id for _, message_id, _ in telegram.edited] == ["101", "102"]
+  assert repo.chats[cycle.id]["-100"].telegram_state is State.CLEANED
+  assert repo.chats[cycle.id]["-200"].telegram_state is State.ON_TELEGRAM
 
-  telegram.delete_outcomes = {}
+  telegram.edit_outcomes = {}
   second = await dispatcher.clean_cycle(cycle.id, scope=ALL)
 
-  assert second.outcome is DeleteOutcome.OK
-  assert telegram.deleted[2:] == [
-    ("-100", "802"),
-    ("-100", "803"),
-    ("-100", "800"),
-  ]
-  assert row.message_id is None
-  assert row.telegram_state is State.CLEANED
+  assert second == CycleCollapse(CollapseOutcome.OK, collapsed=1)
+  # Only the chat still showing the trade in full is asked again.
+  assert [message_id for _, message_id, _ in telegram.edited[2:]] == ["102"]
+  assert repo.chats[cycle.id]["-200"].telegram_state is State.CLEANED
 
 
 async def test_a_clean_pauses_between_every_call_with_the_lock_free(repo, monkeypatch):
-  """A burst of deletes is what opens the 429 window the live broadcast shares.
+  """A burst of edits is what opens the 429 window the live broadcast shares.
 
   The gap goes between calls rather than between chats, and outside the cycle's
   lock — the listener hands notifications over one at a time, so a lock held
-  across a chat full of messages stops every other trade's broadcast too.
+  across every chat of a trade stops every other trade's broadcast too.
   """
-  dispatcher, _ = _dispatcher(repo, public="-200")
+  dispatcher, _ = _collapsing(repo, public="-100,-200")
   cycle = await _open_cycle(repo, dispatcher)
-  repo.chats[cycle.id]["-100"].notice_message_ids = ["801"]
   pauses: list[tuple[float, bool]] = []
 
   async def fake_sleep(seconds):
@@ -899,15 +934,15 @@ async def test_a_clean_pauses_between_every_call_with_the_lock_free(repo, monkey
 
   await dispatcher.clean_cycle(cycle.id, scope=ALL, pause_seconds=1.0)
 
-  # Two messages private (notice, body), one public.
-  assert pauses == [(1.0, False)] * 3
+  # One message per audience: the private body and the public one.
+  assert pauses == [(1.0, False)] * 2
 
 
 async def test_a_message_deleted_by_hand_stops_being_counted(repo):
   """Telegram only ever says so by refusing an edit — and that is recorded.
 
   A row that went on naming a dead id would count as a message in the chat, and
-  a later clean would report deleting one that was never there.
+  a later clean would report cutting down one that was never there.
   """
 
   class _Gone(_Telegram):
@@ -918,13 +953,13 @@ async def test_a_message_deleted_by_hand_stops_being_counted(repo):
       await super().send_message(chat, text)
       return SendResult(SendOutcome.UNKNOWN, None)
 
-  dispatcher, _ = _dispatcher(repo)
+  dispatcher, _ = _collapsing(repo)
   cycle = await _open_cycle(repo, dispatcher)
   row = repo.chats[cycle.id]["-100"]
   assert row.telegram_state is State.ON_TELEGRAM
 
   await _event(repo, SignalActionEnum.TP1, 5)
-  gone, _ = _dispatcher(repo, telegram=_Gone())
+  gone, _ = _collapsing(repo, telegram=_Gone())
   await gone.dispatch(cycle.id)
 
   # The re-send went unanswered, so there is no id either way — but the chat
@@ -940,13 +975,13 @@ async def test_a_message_deleted_by_hand_after_a_clean_is_recorded_as_gone(repo)
     async def edit_message(self, chat, message_id, text):
       return EditOutcome.MISSING
 
-  dispatcher, _ = _dispatcher(repo)
+  dispatcher, _ = _collapsing(repo)
   cycle = await _closed_cycle(repo, dispatcher)
   cycle.expires_at = _past()
   row = repo.chats[cycle.id]["-100"]
 
   await _event(repo, SignalActionEnum.FLAT, 6)
-  gone, _ = _dispatcher(repo, telegram=_Gone())
+  gone, _ = _collapsing(repo, telegram=_Gone())
   await gone.dispatch(cycle.id)
 
   assert row.message_id is None
@@ -967,7 +1002,7 @@ class _Trades:
     self.cutoffs: list = []
     self.limits: list = []
 
-  async def list_cycle_ids_on_telegram(
+  async def list_cycle_ids_to_collapse(
     self, *, statuses, created_before=None, limit=None
   ):
     self.asked.append(tuple(statuses))
@@ -977,12 +1012,12 @@ class _Trades:
       raise self.error
     return list(self.cycle_ids) if limit is None else list(self.cycle_ids)[:limit]
 
-  async def count_messages_on_telegram(self):
+  async def count_full_messages(self):
     return self.counts
 
 
 class _Cleaner:
-  """A dispatcher that answers each call with the next scripted deletion."""
+  """A dispatcher that answers each call with the next scripted collapse."""
 
   def __init__(self, *answers):
     self.answers = list(answers)
@@ -993,7 +1028,9 @@ class _Cleaner:
     self.calls.append(cycle_id)
     if self.gate is not None:
       await self.gate.wait()
-    answer = self.answers.pop(0) if self.answers else CycleDeletion(DeleteOutcome.OK, 1)
+    answer = (
+      self.answers.pop(0) if self.answers else CycleCollapse(CollapseOutcome.OK, 1)
+    )
     if isinstance(answer, Exception):
       raise answer
     return answer
@@ -1024,7 +1061,7 @@ async def _finished(service: BroadcastCleanService):
   return service.latest_run
 
 
-_FAILED = CycleDeletion(DeleteOutcome.FAILED)
+_FAILED = CycleCollapse(CollapseOutcome.FAILED)
 
 
 async def test_a_run_takes_at_most_its_share_and_says_there_is_more():
@@ -1048,7 +1085,7 @@ async def test_a_run_takes_at_most_its_share_and_says_there_is_more():
 
 
 async def test_a_run_of_no_trades_is_refused_rather_than_started():
-  """Nothing is deleted and ``capped`` would say there is more: not a run.
+  """Nothing is collapsed and ``capped`` would say there is more: not a run.
 
   A negative one is worse — the database raises on it — so the limit is checked
   before anything is claimed.
@@ -1124,7 +1161,7 @@ async def test_a_run_cleans_every_listed_trade():
   assert trades.asked == [(BroadcastStatusEnum.CLOSED,)]
   assert cleaner.calls == trades.cycle_ids
   assert run.state is BroadcastCleanRunStateEnum.FINISHED
-  assert (run.processed, run.deleted, run.refused, run.failed) == (3, 3, 0, 0)
+  assert (run.processed, run.collapsed, run.failed) == (3, 3, 0)
   assert run.finished_at is not None
 
 
@@ -1140,11 +1177,11 @@ async def test_the_management_chat_is_told_how_the_run_ended():
   assert "FINISHED" in report
   assert "<code>ALL</code>" in report
   assert "<b>2/2</b>" in report
-  assert "Refused" not in report
+  assert "Collapsed: <b>2</b>" in report
   assert "Failed" not in report
 
 
-async def test_a_run_with_nothing_to_delete_finishes_at_once():
+async def test_a_run_with_nothing_to_collapse_finishes_at_once():
   service = _service(_Trades(0))
 
   await service.start_clean(ALL)
@@ -1171,7 +1208,7 @@ async def test_a_request_arriving_while_the_trades_are_listed_is_refused():
   listing = asyncio.Event()
 
   class Slow(_Trades):
-    async def list_cycle_ids_on_telegram(
+    async def list_cycle_ids_to_collapse(
       self, *, statuses, created_before=None, limit=None
     ):
       await listing.wait()
@@ -1250,8 +1287,8 @@ async def test_a_listing_that_fails_keeps_the_previous_run_on_show():
 
 async def test_a_trade_is_tried_again_after_a_rate_limit():
   cleaner = _Cleaner(
-    CycleDeletion(DeleteOutcome.FAILED, deleted=2, retry_after=0.01),
-    CycleDeletion(DeleteOutcome.OK, deleted=1),
+    CycleCollapse(CollapseOutcome.FAILED, collapsed=2, retry_after=0.01),
+    CycleCollapse(CollapseOutcome.OK, collapsed=1),
   )
   trades = _Trades(1)
   service = _service(trades, cleaner)
@@ -1260,14 +1297,14 @@ async def test_a_trade_is_tried_again_after_a_rate_limit():
   run = await _finished(service)
 
   assert cleaner.calls == trades.cycle_ids * 2
-  assert (run.processed, run.deleted, run.failed) == (1, 3, 0)
+  assert (run.processed, run.collapsed, run.failed) == (1, 3, 0)
 
 
 async def test_the_wait_is_the_longer_of_the_rate_limit_and_the_retry_gap(monkeypatch):
   waits: list[float] = []
   cleaner = _Cleaner(
-    CycleDeletion(DeleteOutcome.FAILED, retry_after=42.0),
-    CycleDeletion(DeleteOutcome.FAILED, retry_after=1.0),
+    CycleCollapse(CollapseOutcome.FAILED, retry_after=42.0),
+    CycleCollapse(CollapseOutcome.FAILED, retry_after=1.0),
   )
   service = _service(_Trades(1), cleaner, retry_wait_seconds=5.0)
 
@@ -1292,7 +1329,7 @@ async def test_a_trade_that_keeps_failing_is_counted_and_the_run_moves_on():
   run = await _finished(service)
 
   assert run.state is BroadcastCleanRunStateEnum.FINISHED
-  assert (run.processed, run.failed, run.deleted) == (2, 1, 1)
+  assert (run.processed, run.failed, run.collapsed) == (2, 1, 1)
   assert "Failed: <b>1</b>" in reports.messages[0]
 
 
@@ -1315,7 +1352,7 @@ async def test_a_success_in_between_resets_the_failure_streak():
   failing_trade = [_FAILED] * clean_module.ATTEMPTS_PER_TRADE
   cleaner = _Cleaner(
     *failing_trade * (limit - 1),
-    CycleDeletion(DeleteOutcome.OK, 1),
+    CycleCollapse(CollapseOutcome.OK, 1),
     *failing_trade * (limit - 1),
   )
   service = _service(_Trades(2 * limit - 1), cleaner)
@@ -1327,19 +1364,6 @@ async def test_a_success_in_between_resets_the_failure_streak():
   assert run.failed == 2 * (limit - 1)
 
 
-async def test_a_refusal_is_not_retried_and_is_reported():
-  cleaner = _Cleaner(CycleDeletion(DeleteOutcome.REFUSED))
-  trades, reports = _Trades(1), _Reports()
-  service = _service(trades, cleaner, reports)
-
-  await service.start_clean(ALL)
-  run = await _finished(service)
-
-  assert cleaner.calls == trades.cycle_ids
-  assert (run.refused, run.failed) == (1, 0)
-  assert "Delete messages" in reports.messages[0]
-
-
 async def test_an_error_on_one_trade_does_not_end_the_run():
   cleaner = _Cleaner(RuntimeError("boom"))
   service = _service(_Trades(2), cleaner)
@@ -1348,7 +1372,7 @@ async def test_an_error_on_one_trade_does_not_end_the_run():
   run = await _finished(service)
 
   assert run.state is BroadcastCleanRunStateEnum.FINISHED
-  assert (run.processed, run.failed, run.deleted) == (2, 1, 1)
+  assert (run.processed, run.failed, run.collapsed) == (2, 1, 1)
 
 
 async def test_a_report_that_cannot_be_sent_does_not_fail_the_run():
@@ -1364,7 +1388,7 @@ async def test_a_report_that_cannot_be_sent_does_not_fail_the_run():
 
 
 async def test_shutdown_ends_a_run_that_is_waiting_to_retry():
-  cleaner = _Cleaner(CycleDeletion(DeleteOutcome.FAILED, retry_after=300.0))
+  cleaner = _Cleaner(CycleCollapse(CollapseOutcome.FAILED, retry_after=300.0))
   reports = _Reports()
   service = _service(_Trades(3), cleaner, reports)
   await service.start_clean(ALL)
@@ -1412,8 +1436,8 @@ async def test_an_empty_channel_counts_as_zero_in_every_scope():
   }
 
 
-async def test_a_run_over_the_real_dispatcher_deletes_only_its_scope(repo):
-  dispatcher, telegram = _dispatcher(repo)
+async def test_a_run_over_the_real_dispatcher_collapses_only_its_scope(repo):
+  dispatcher, telegram = _collapsing(repo)
   await _closed_cycle(repo, dispatcher)
   running = await repo.record_event(
     strategy="strat",
@@ -1425,12 +1449,13 @@ async def test_a_run_over_the_real_dispatcher_deletes_only_its_scope(repo):
   )
   running.expires_at = None
   await dispatcher.dispatch(running.id)
+  telegram.edited.clear()
   service = _service(repo, dispatcher)
 
   await service.start_clean(CLOSED)
   run = await _finished(service)
 
-  assert (run.trades, run.deleted) == (1, 2)
-  assert telegram.deleted == [("-100", "501"), ("-100", "101")]
+  assert (run.trades, run.collapsed) == (1, 1)
+  assert telegram.edited == [("-100", "101", _LINE)]
   assert repo.chats[running.id]["-100"].telegram_state is State.ON_TELEGRAM
   assert (await service.counts())[ALL] == TelegramMessageCount(trades=1, messages=1)

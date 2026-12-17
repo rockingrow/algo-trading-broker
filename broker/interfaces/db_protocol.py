@@ -46,13 +46,19 @@ class BroadcastCycleView:
 
 @dataclass(frozen=True)
 class TelegramMessageCount:
-  """What the broadcast cycles of one status still have in Telegram."""
+  """What one status still shows in full in the *public* broadcast chats.
 
-  #: Cycles with at least one message or reply notice that can be deleted.
+  Public only, because that is all a collapse ever touches: the private chats
+  keep the whole trade (see
+  :func:`broker.domain.broadcast_expiry.is_collapsible_chat`).
+  """
+
+  #: Cycles with at least one public message that still shows the whole trade.
   trades: int = 0
-  #: Messages and reply notices that can be deleted, over every chat.
+  #: Such messages, over every public chat. The reply notices are not counted:
+  #: they stay in the chat whatever happens to the message they hang under.
   messages: int = 0
-  #: Chats whose message is probably posted, but with no id to delete it by.
+  #: Chats whose message is probably posted, but with no id to edit it by.
   unconfirmed: int = 0
 
 
@@ -315,6 +321,8 @@ class BroadcastMessageRepository(Protocol):
     self, broadcast_message_id: uuid.UUID
   ) -> BroadcastCycleView | None: ...
 
+  async def find_cycle_by_uxid(self, signal_uxid: str) -> BroadcastCycleView | None: ...
+
   async def find_cycle_id(
     self, *, symbol: str, strategy: str, signal_uxid: str
   ) -> uuid.UUID | None: ...
@@ -335,28 +343,21 @@ class BroadcastMessageRepository(Protocol):
 
   async def mark_broadcast(self, broadcast_message_id: uuid.UUID) -> bool: ...
 
-  async def list_expired_cycle_ids(
-    self, *, now: datetime, give_up_before: datetime
-  ) -> list[uuid.UUID]: ...
+  async def list_expired_cycle_ids(self, *, now: datetime) -> list[uuid.UUID]: ...
 
-  async def mark_delete_refused(
-    self, broadcast_message_id: uuid.UUID, *, refused_at: datetime
-  ) -> bool: ...
-
-  async def clear_delete_refusals(self) -> bool: ...
-
-  async def mark_chat_deleted(
+  async def mark_chat_collapsed(
     self,
     broadcast_message_id: uuid.UUID,
     *,
     chat_id: str,
-    deleted_at: datetime,
-    event_count: int,
+    collapsed_at: datetime,
     state: BroadcastTelegramStateEnum,
-    notice_message_ids: list[str] | None = None,
+    message: str,
+    event_count: int,
+    delivered_seq: int,
   ) -> bool: ...
 
-  async def list_cycle_ids_on_telegram(
+  async def list_cycle_ids_to_collapse(
     self,
     *,
     statuses: Sequence[BroadcastStatusEnum],
@@ -368,19 +369,11 @@ class BroadcastMessageRepository(Protocol):
     self, broadcast_message_id: uuid.UUID, *, cleaned_at: datetime
   ) -> bool: ...
 
-  async def keep_chat_notices(
-    self,
-    broadcast_message_id: uuid.UUID,
-    *,
-    chat_id: str,
-    notice_message_ids: list[str],
-  ) -> bool: ...
-
   async def mark_chat_message_gone(
     self, broadcast_message_id: uuid.UUID, *, chat_id: str
   ) -> bool: ...
 
-  async def count_messages_on_telegram(
+  async def count_full_messages(
     self,
   ) -> dict[BroadcastStatusEnum, TelegramMessageCount]: ...
 
@@ -404,9 +397,7 @@ class TradeNotificationRepository(Protocol):
     platform: BotPlatformTypeEnum = BotPlatformTypeEnum.TELEGRAM,
   ) -> bool: ...
 
-  async def mark_status(
-    self, card_id: uuid.UUID, status: TradeStatusEnum
-  ) -> bool: ...
+  async def mark_status(self, card_id: uuid.UUID, status: TradeStatusEnum) -> bool: ...
 
   async def delete(self, card_id: uuid.UUID) -> bool: ...
 

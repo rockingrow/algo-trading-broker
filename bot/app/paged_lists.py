@@ -48,6 +48,10 @@ SWITCH_ACCOUNTS: PagedList[Any] = PagedList(
 ADMIN_ACCOUNTS: PagedList[Any] = PagedList(
   "aacc", ScreenLayout(fixed_lines=7, lines_per_item=2)
 )
+# Signal id, range and one state, link and optional button per chat.
+SIGNAL_CHATS: PagedList[dict[str, Any]] = PagedList(
+  "asig", ScreenLayout(fixed_lines=4, lines_per_item=3, buttons_per_item=1)
+)
 SETTINGS: PagedList[Any] = PagedList(
   "asetpg", ScreenLayout(fixed_lines=8, lines_per_item=1, buttons_per_item=1)
 )

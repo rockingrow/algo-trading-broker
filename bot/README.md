@@ -50,9 +50,9 @@ refreshed.
 ### Enduser commands
 
 `/start` (link), `/status`, `/trades`, `/flat`, `/prevent`, `/allow`,
-`/maxorders`, `/myaccounts`, `/link`, `/switch`, `/unlink`, `/subscribe`,
-`/unsubscribe`, `/subscribeall`, `/unsubscribeall`, `/help` — all but `/start`
-require a linked account, and are hidden until there is one.
+`/maxorders`, `/signal`, `/myaccounts`, `/link`, `/switch`, `/unlink`,
+`/subscribe`, `/unsubscribe`, `/subscribeall`, `/unsubscribeall`, `/help` — all
+but `/start` require a linked account, and are hidden until there is one.
 
 `FLAT`/`PREVENT`/`ALLOW` each require a confirmation tap. `/maxorders` is a
 short prompt-and-reply flow instead — it needs a number, not a yes/no, and it
@@ -72,6 +72,27 @@ currently running (``is_running``) on the active account — and, whenever
 that count is above zero, the same trade table `/trades` renders, filtered
 to just those open positions. Backed by `GET
 /v1/telegram/{telegram_user_id}/positions`.
+
+#### `/signal` — one trade back, by the id its message carries
+
+Every broadcast carries a `Signal: <id>` line, and a trade whose message has
+been cut down to `[CLOSED]Signal: <id>` carries nothing else. `/signal
+4330216F2E02A8B9` turns that id back into the trade: the broker re-renders the
+body from the events it stored, so the position block and the whole action
+timeline come back however old the trade is and whatever its message in the
+channel now shows.
+
+The id is read leniently — paste the whole `[CLOSED]Signal: …` line or just the
+id, in upper or lower case. Sent bare, the command asks for an id and takes the
+next message (`/cancel` to stop); a message that is not an id leaves the prompt
+open so it can be corrected.
+
+The answer is text. Looking up a trade leaves the original message alone.
+The body is the **public** one — no strategy name, no
+worker table, no chat ids — whoever asks. Backed by `GET
+/v1/telegram/{telegram_user_id}/signals/{signal_uxid}`; see
+[`/admin_signal`](#admin-commands) for the operator's form, which adds the chats
+and a link into each.
 
 #### `/maxorders` — the account's open-position cap
 
@@ -174,9 +195,10 @@ The handlers also still accept the old un-prefixed names (`/accounts`, `/rotate`
 | `/admin_public_chats` | View + replace the chats the **public** signal broadcast goes to (comma-separated; `-` turns it off) | `GET` + `POST /admin/settings/public-broadcast-chat-ids` |
 | `/admin_private_reply_notify [enable\|disable]` | View, or set whether the **private** broadcast posts a reply notice on each new action (default enabled) | `GET` + `POST /admin/settings/private-reply-notify` |
 | `/admin_public_reply_notify [enable\|disable]` | View, or set whether the **public** broadcast posts a reply notice on each new action (default enabled) | `GET` + `POST /admin/settings/public-reply-notify` |
-| `/admin_closed_expiry [enable\|disable]` | View, or set whether the broadcast message of a closed trade is shortened and later deleted (default enabled) | `GET` + `POST /admin/settings/closed-message-expiry` |
-| `/admin_closed_ttl [seconds]` | View, or set how many seconds a closed trade's broadcast message is kept before the nightly job deletes it (default `259200`, 3 days) | `GET` + `POST /admin/settings/closed-message-ttl` |
-| `/admin_clean_signals` | Delete the signal messages still in the broadcast chats: pick **Only CLOSED** or **All** (which reaches the running trades too, and says so), confirm, then follow the run with **Refresh**. One run takes the oldest 500 trades — the confirmation says when there are more, and the progress message asks to run it again. Cannot be undone; nothing more is posted about the cleaned trades | `GET /admin/broadcast-messages`, `POST /admin/broadcast-messages/clean` |
+| `/admin_closed_expiry [enable\|disable]` | View, or set whether the broadcast message of a closed trade is shortened and later cut down to one line (default enabled) | `GET` + `POST /admin/settings/closed-message-expiry` |
+| `/admin_closed_ttl [seconds]` | View, or set how many seconds a closed trade's broadcast message keeps its body before the nightly job cuts it down to one line (default `259200`, 3 days) | `GET` + `POST /admin/settings/closed-message-ttl` |
+| `/admin_signal [id]` | In a private chat with the bot, show the private trade history and browse its chat copies, states and available `t.me` links. Paste a `[CLOSED]Signal: <id>` line or send the command alone to get a prompt. Long histories arrive in several messages. | `GET /admin/broadcast-messages/{signal_uxid}` |
+| `/admin_clean_signals` | Cut the signal messages still in the public broadcast chats down to one line (`[CLOSED]Signal: <id>`): pick **Only CLOSED** or **All** (which reaches the running trades too, and says so), confirm, then follow the run with **Refresh**. One run takes the oldest 500 trades — the confirmation says when there are more, and the progress message asks to run it again. Cannot be undone; nothing more is posted about the cleaned trades. The private chats are left whole — `/signal` and `/admin_signal` bring any of these trades back in full | `GET /admin/broadcast-messages`, `POST /admin/broadcast-messages/clean` |
 
 ### Link-token semantics
 
@@ -265,6 +287,7 @@ as fit on an **iPhone 14 Pro** screen beside the nav row. At the time of writing
 | Account pickers, `/admin_flat` account picker | 10 |
 | `/admin_flat` strategy, market and gateway pickers (plus **All** on every page) | 9 |
 | `/switch`, `/admin_settings` (table row plus button) | 6 |
+| `/admin_signal` chat copies and links | 4 |
 | `/trades`, `/admin_accounts` | 11 |
 | `/admin_trades` | 10 |
 | `/status` open positions | 7 |
@@ -305,12 +328,13 @@ app/
 │                      # menu.py — applies the link-aware command menu
 ├── middlewares/       # deps.py (DI), auth.py (require-linked guard),
 │                      # menu.py (re-check link status on every update)
-├── handlers/          # start, link, trades, commands, account, admin
+├── handlers/          # start, link, trades, commands, account, signals, admin
 ├── keyboards/         # inline keyboards (confirm, pagination, pickers, settings)
 ├── presenters/        # render API payloads → Telegram HTML
 └── utils/             # table (monospace tables), timezone (local time),
                        # telegram (safe_edit_text), pagination,
-                       # invite (link code ↔ /start deep-link payload)
+                       # invite (link code ↔ /start deep-link payload),
+                       # signal_id (the id out of a pasted Signal: line)
 ```
 
 ## Configuration (env / `.env`)

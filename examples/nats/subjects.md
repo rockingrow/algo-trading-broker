@@ -289,27 +289,27 @@ PNG in base64 and the cycle key (`symbol` + `strategy` + `signal_uxid`).
 - writes the PNG to `CHART_DIR` as
   `<symbol>_<timeframe>_<signal_uxid>_<timestamp>.png` with an additional
   `_exit_<digest>` suffix on exit images;
-- hands it to `BroadcastDispatcher.attach_chart`, which puts it **into** the
-  cycle's broadcast message in every PRIVATE and PUBLIC chat: the text message
-  becomes a photo (`editMessageMedia`) whose caption is the cycle's body, and
-  at the close the exit picture replaces the entry one. Later bodies edit the
-  caption (`editMessageCaption`). What each chat's message carries is kept in
-  `<symbol>_<strategy>_<signal_uxid>.json` beside the PNGs.
+- hands it to `BroadcastDispatcher.attach_chart`, which adds a photo block
+  to the cycle's message in each PRIVATE and PUBLIC chat. `editMessageText`
+  supplies the current chart and body together. At the close the exit
+  chart replaces the entry chart. The JSON index beside the PNGs records
+  the file name per chat with a `rich:` prefix for Rich Messages. Existing
+  bare file names identify legacy Telegram photos.
 
 QTE publishes the chart right behind the signal, so it normally arrives before
 the dispatcher has posted the broadcast message. Nothing waits for it: the
-cycle's first send finds the chart on disk and posts the message as a photo.
+cycle's first send includes the chart using `sendRichMessage` if available.
 The dispatcher is the only writer of a message, so a picture edit always
 carries the current body and never puts back an older one.
 
-A caption holds **1024** characters (after entity parsing), not the 4096 of a
-text message, and a photo cannot become text again. Every body a photo
-receives is cut to fit (`CHART_CAPTION_LIMIT`): the raw dump goes first, then
-the worker table, the settings line and the oldest actions.
+Expiry and admin cleanup replace the public Rich Message with one line.
+Legacy photos keep their chart. Only those messages need the caption
+budget (`CHART_CAPTION_LIMIT`, at most 1024 characters). The raw dump goes
+first, then the worker table, the settings line and the oldest actions.
 
 A separate first token, so it is captured by no stream; the consumer holds no
 publisher and no signal repository. The envelope's `caption` is not shown by
-the broker (the cycle's body is the caption); QTE uses it for its own chats.
+the broker. QTE uses it for its own chats.
 QTE publishes only cycles the broker accepted (`sent` or `sent_pending`), and
 `make demo-chart` publishes a drill with `"demo": true`.
 

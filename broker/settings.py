@@ -143,7 +143,9 @@ class TelegramSettings(BaseSettings):
   # ``-1002173777783_924584`` sends with ``message_thread_id`` so the message
   # lands in that topic instead of General.
   BROKER_LOG_CHAT_IDS: str = ""  # management: NATS events, service start/stop
-  PRIVATE_BROADCAST_CHAT_IDS: str = ""  # signals: private/operator signal-cycle broadcast
+  PRIVATE_BROADCAST_CHAT_IDS: str = (
+    ""  # signals: private/operator signal-cycle broadcast
+  )
 
   # Per-request timeout (seconds) on api.telegram.org. On networks where
   # Telegram is throttled or filtered the TCP connection is accepted and then
@@ -199,9 +201,9 @@ class BroadcastSettings(BaseSettings):
 
   model_config = _config("BROADCAST_")
 
-  # How long (seconds) the message of a closed cycle stays in Telegram before
-  # the nightly job deletes it. This is the default only: a value set from the
-  # admin API or the bot's /admin_closed_ttl is stored in ``broker_settings``
+  # How long (seconds) the message of a closed cycle keeps its body before the
+  # nightly job cuts it down to one line. This is the default only: a value set
+  # from the admin API or the bot's /admin_closed_ttl is stored in ``broker_settings``
   # and wins over it. Bounded like that value: it is added to the current time
   # inside the transaction that closes a trade, so a typo has to fail at startup
   # rather than overflow there and take the close with it.
@@ -276,9 +278,9 @@ class ChartSettings(BaseSettings):
   DIR: str = "data/charts"
   # How long attaching a chart keeps retrying after Telegram refused the edit.
   # A chart that arrives before its broadcast message needs no retry: the
-  # dispatcher posts that message as a photo once the chart is on disk.
+  # dispatcher includes it in the first Rich Message.
   REPLY_RETRY_SECONDS: float = 600.0
-  # Visible characters a photo message's caption may hold. Telegram's hard
+  # Visible characters a legacy photo's caption may hold. Telegram's hard
   # limit is 1024; a higher value is clamped to it, a value under 300 (the
   # position box, never shed) is raised to 300.
   CAPTION_LIMIT: int = 1024

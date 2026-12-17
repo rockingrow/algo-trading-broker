@@ -1,9 +1,9 @@
 """Tests for /admin_clean_signals: the scope buttons, the confirmation and the
 progress message, and the two broker calls behind them.
 
-Deleting messages cannot be undone, so most of what is covered is what must
-*not* start a run: a cancel, a second tap, a Confirm button from an older
-message, a scope with nothing in it.
+Cutting a message down to its line cannot be undone, so most of what is covered
+is what must *not* start a run: a cancel, a second tap, a Confirm button from an
+older message, a scope with nothing in it.
 """
 
 from __future__ import annotations
@@ -52,8 +52,7 @@ def _run(state: str = "RUNNING", **overrides) -> dict[str, Any]:
     "state": state,
     "trades": 10,
     "processed": 4,
-    "deleted": 17,
-    "refused": 0,
+    "collapsed": 17,
     "failed": 0,
   }
   run.update(overrides)
@@ -141,7 +140,7 @@ async def test_the_command_shows_what_is_left_and_the_three_scopes(state):
   ]
 
 
-async def test_messages_that_cannot_be_deleted_are_pointed_out(state):
+async def test_messages_that_cannot_be_edited_are_pointed_out(state):
   message = FakeMessage()
 
   await cmd_clean_signals(message, state, FakeAdminBroker(_overview(unconfirmed=2)))
@@ -155,7 +154,7 @@ async def test_a_run_in_progress_is_shown_instead_of_the_scopes(state):
   await cmd_clean_signals(message, state, FakeAdminBroker(_overview(run=_run())))
 
   text, markup = message.answers[-1]
-  assert "Deleting signal messages" in text
+  assert "Collapsing signal messages" in text
   assert "<b>4/10</b>" in text
   assert _buttons(markup) == ["aclean:status"]
 
@@ -185,8 +184,15 @@ async def test_an_unreachable_broker_offers_no_buttons(state):
 @pytest.mark.parametrize(
   ("scope", "expected"),
   [
-    ("ALL", "Delete <b>48</b> message(s) of <b>13</b> trade(s), running and closed"),
-    ("CLOSED", "Delete <b>41</b> message(s) of <b>10</b> closed trade(s)"),
+    (
+      "ALL",
+      "Cut <b>48</b> message(s) of <b>13</b> trade(s), running and closed down to "
+      "one line",
+    ),
+    (
+      "CLOSED",
+      "Cut <b>41</b> message(s) of <b>10</b> closed trade(s) down to one line",
+    ),
   ],
 )
 async def test_picking_a_scope_asks_for_confirmation_with_its_numbers(
@@ -201,6 +207,8 @@ async def test_picking_a_scope_asks_for_confirmation_with_its_numbers(
   assert expected in text
   assert "can't be undone" in text
   assert "no position is closed" in text
+  assert "Charts are removed from Rich Messages" in text
+  assert "Older photo messages keep their pictures" in text
   assert _buttons(markup) == ["aclean:confirm", "aclean:cancel"]
   assert broker.started == []
 
@@ -225,7 +233,7 @@ async def test_a_scope_with_nothing_in_it_is_not_offered_for_confirmation(state)
   await cb_clean_pick(call, state, FakeAdminBroker(overview))
 
   assert call.message.edits == []
-  assert call.alerts == ["Nothing to delete for CLOSED."]
+  assert call.alerts == ["Nothing to collapse for CLOSED."]
   assert not (await state.get_data()).get("aclean_scope")
 
 
@@ -256,18 +264,20 @@ async def test_a_pick_the_broker_cannot_count_asks_nothing(state):
 @pytest.mark.parametrize("scope", ["ALL", "CLOSED"])
 async def test_confirm_starts_the_run_for_the_picked_scope(state, scope):
   message = await _picked(state, scope)
-  broker = FakeAdminBroker(start=CleanStart(_run(scope=scope, processed=0, deleted=0)))
+  broker = FakeAdminBroker(
+    start=CleanStart(_run(scope=scope, processed=0, collapsed=0))
+  )
 
   await cb_clean(FakeCall("aclean:confirm", message), state, broker)
 
   assert broker.started == [scope]
   text, markup = message.edits[-1]
-  assert "Deleting signal messages" in text
+  assert "Collapsing signal messages" in text
   assert f"<code>{scope}</code>" in text
   assert _buttons(markup) == ["aclean:status"]
 
 
-async def test_the_run_deletes_only_what_the_operator_was_shown(state):
+async def test_the_run_collapses_only_what_the_operator_was_shown(state):
   """The broker's own count time goes back as the run's cutoff.
 
   Without it a confirmation answered later would cover whatever has been
@@ -283,7 +293,7 @@ async def test_the_run_deletes_only_what_the_operator_was_shown(state):
 
 
 async def test_a_confirmation_left_sitting_too_long_starts_nothing(state, monkeypatch):
-  """The number on screen is a snapshot, and deleting cannot be undone."""
+  """The number on screen is a snapshot, and a collapse cannot be undone."""
   message = await _picked(state)
   broker = FakeAdminBroker(start=CleanStart(_run()))
   # Captured first: the handler's ``time`` is the module itself, so a lambda
@@ -298,7 +308,7 @@ async def test_a_confirmation_left_sitting_too_long_starts_nothing(state, monkey
 
 
 async def test_an_answer_that_never_came_is_not_reported_as_nothing_done(state):
-  """The broker may be deleting right now — say so, and offer a refresh."""
+  """The broker may be editing right now — say so, and offer a refresh."""
   message = await _picked(state)
   broker = FakeAdminBroker(
     start=CleanStart(None, "the broker did not answer in time", unsure=True)
@@ -318,8 +328,8 @@ async def test_the_confirmation_says_when_one_run_will_not_cover_it_all(state):
   await cb_clean_pick(call, state, FakeAdminBroker(_overview(trades_per_run=5)))
 
   text = call.message.edits[-1][0]
-  # The question names what this run deletes; the totals follow it.
-  assert "Delete the messages of the oldest <b>5</b> trade(s)" in text
+  # The question names what this run collapses; the totals follow it.
+  assert "Cut the messages of the oldest <b>5</b> trade(s)" in text
   assert "<b>13</b> trade(s), running and closed with <b>48</b> message(s)" in text
   assert "has to be run again" in text
 
@@ -420,12 +430,12 @@ async def test_refresh_keeps_the_button_while_the_run_goes():
 
 async def test_refresh_after_the_run_shows_the_result_without_a_button():
   call = FakeCall("aclean:status")
-  run = _run("FINISHED", processed=10, deleted=41)
+  run = _run("FINISHED", processed=10, collapsed=41)
 
   await cb_clean_status(call, FakeAdminBroker(_overview(run=run)))
 
   text, markup = call.message.edits[-1]
-  assert "Signal messages deleted" in text
+  assert "Signal messages collapsed" in text
   assert "<b>41</b> message(s)" in text
   assert "again" not in text
   assert markup is None
@@ -434,12 +444,11 @@ async def test_refresh_after_the_run_shows_the_result_without_a_button():
 @pytest.mark.parametrize(
   ("run", "expected"),
   [
-    (_run("FINISHED", processed=10, refused=2), "Delete messages right"),
     (_run("FINISHED", processed=10, failed=1), "Run /admin_clean_signals again"),
     (_run("FAILED", failed=5), "The clean stopped early"),
     (_run("STOPPED"), "The clean was interrupted"),
   ],
-  ids=["refused", "some-failed", "gave-up", "interrupted"],
+  ids=["some-failed", "gave-up", "interrupted"],
 )
 async def test_a_run_that_left_messages_behind_says_so(run, expected):
   call = FakeCall("aclean:status")
@@ -551,7 +560,7 @@ async def test_client_reports_an_unreachable_broker():
 
 
 async def test_client_is_unsure_when_only_the_answer_went_missing():
-  """A read timeout: the broker has the request and may be deleting already."""
+  """A read timeout: the broker has the request and may be editing already."""
 
   def handler(request: httpx.Request) -> httpx.Response:
     raise httpx.ReadTimeout("too slow", request=request)

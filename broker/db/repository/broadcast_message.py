@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import and_, case, distinct, func, or_, select, update
+from sqlalchemy import and_, case, distinct, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,7 +23,11 @@ from broker.db.models import (
   BroadcastMessageWorker,
   BrokerSetting,
 )
-from broker.domain.broadcast_expiry import is_expiry_enabled, resolve_ttl_seconds
+from broker.domain.broadcast_expiry import (
+  COLLAPSED_STATES,
+  is_expiry_enabled,
+  resolve_ttl_seconds,
+)
 from broker.domain.broadcast_status import (
   REOPEN_KEY,
   WORKERS_CLOSE_SOURCE,
@@ -498,10 +502,9 @@ class SqlAlchemyBroadcastMessageRepository:
       status=restored,
     )
     # The trade is live again, so it no longer has a deadline; its next close
-    # stamps a new one. Chats whose message was already deleted get a fresh
-    # one from the dispatcher.
+    # stamps a new one. Chats whose message was already collapsed have the full
+    # body edited back in by the dispatcher.
     row.expires_at = None
-    row.delete_first_refused_at = None
     log.info(
       "broadcast cycle reopened by a late holder symbol=%s strategy=%s "
       "signal_uxid=%s worker_id=%s status=%s",
@@ -819,6 +822,50 @@ class SqlAlchemyBroadcastMessageRepository:
       )
       return None
 
+  async def find_cycle_by_uxid(self, signal_uxid: str) -> BroadcastCycleView | None:
+    """The cycle a reader quoted by its ``signal_uxid``, or None if there is none.
+
+    The uxid is the only handle a reader has on a trade — the public body
+    carries it, and so does the one line a collapsed message is cut down to — so
+    it is what ``/signal`` and ``/admin_signal`` look a cycle up by, with no
+    symbol or strategy to narrow it. The table's key is
+    ``(symbol, strategy, signal_uxid)``, so a uxid could in principle name more
+    than one cycle; the newest wins, which is the one whoever is asking just
+    copied out of a message.
+
+    Errors are raised rather than answered as None, so a caller can tell "no
+    such signal" from "could not look" — a 404 for a database outage would have
+    an operator hunting for a trade that is there.
+
+    ``signal_uxid`` carries its own index, so this is one lookup however many
+    trades the table holds.
+    """
+    async with _session.get_session() as session:
+      result = await session.execute(
+        select(BroadcastMessage)
+        .where(BroadcastMessage.signal_uxid == signal_uxid)
+        .order_by(BroadcastMessage.createdAt.desc())
+        .limit(1)
+      )
+      message: Optional[BroadcastMessage] = result.scalars().first()
+      if message is None:
+        return None
+
+      result = await session.execute(
+        select(BroadcastMessageChat)
+        .where(BroadcastMessageChat.broadcast_message_id == message.id)
+        .order_by(BroadcastMessageChat.createdAt.asc())
+      )
+      chats = list(result.scalars().all())
+
+      result = await session.execute(
+        select(BroadcastMessageWorker)
+        .where(BroadcastMessageWorker.broadcast_message_id == message.id)
+        .order_by(BroadcastMessageWorker.createdAt.asc())
+      )
+      workers = list(result.scalars().all())
+      return BroadcastCycleView(message=message, chats=chats, workers=workers)
+
   async def find_cycle_id(
     self, *, symbol: str, strategy: str, signal_uxid: str
   ) -> uuid.UUID | None:
@@ -904,10 +951,11 @@ class SqlAlchemyBroadcastMessageRepository:
         elif delivered_seq is not None and row.message_id is None:
           row.telegram_state = BroadcastTelegramStateEnum.UNCONFIRMED
         if message_id is not None or delivered_seq is not None:
-          # A body went out again after the chat's message had been deleted: a
-          # reopened cycle. That includes a send Telegram never answered, which
-          # has no id but is probably in the chat and owed the trade's close.
-          row.deleted_at = None
+          # A full body went out again after the chat's message had been cut
+          # down (or, on an older row, deleted): a reopened cycle. That includes
+          # a send Telegram never answered, which has no id but is probably in
+          # the chat and owed the trade's close.
+          row.collapsed_at = None
         if notice_message_ids:
           # Reassigned, not extended: SQLAlchemy does not track in-place
           # mutation of a JSONB list.
@@ -956,19 +1004,17 @@ class SqlAlchemyBroadcastMessageRepository:
 
   # ── Expiry ─────────────────────────────────────────────────────────
 
-  async def list_expired_cycle_ids(
-    self, *, now: datetime, give_up_before: datetime
-  ) -> list[uuid.UUID]:
-    """Closed cycles due for deletion that still have something in Telegram.
+  async def list_expired_cycle_ids(self, *, now: datetime) -> list[uuid.UUID]:
+    """Closed cycles whose public message is due to be cut down to one line.
 
-    Due means ``expires_at`` has passed. A cycle Telegram first refused to let
-    go of before *give_up_before* is left out: such a message is retried night
-    after night until then, and not for ever. One never refused is always due,
-    however old its deadline — the feature may have been off, or Telegram
-    unreachable. Oldest deadline first. Errors are raised, so the job can tell
-    "nothing to delete" from "could not look".
+    Due means ``expires_at`` has passed and some public chat still shows the
+    trade in full. A cycle is due however old its deadline — the feature may
+    have been off, or Telegram unreachable — and stays listed until every public
+    message is collapsed, because an edit, unlike a delete, never stops being
+    allowed. The private chats are never counted: they keep the whole trade, so
+    a cycle that has only those left is done. Oldest deadline first. Errors are
+    raised, so the job can tell "nothing to collapse" from "could not look".
     """
-    holds_messages = _cycle_has_deletable_messages()
     async with _session.get_session() as session:
       result = await session.execute(
         select(BroadcastMessage.id)
@@ -976,84 +1022,35 @@ class SqlAlchemyBroadcastMessageRepository:
           BroadcastMessage.status == BroadcastStatusEnum.CLOSED,
           BroadcastMessage.expires_at.is_not(None),
           BroadcastMessage.expires_at <= now,
-          or_(
-            BroadcastMessage.delete_first_refused_at.is_(None),
-            BroadcastMessage.delete_first_refused_at > give_up_before,
-          ),
-          holds_messages,
+          _cycle_has_full_messages(),
         )
         .order_by(BroadcastMessage.expires_at.asc())
       )
       return list(result.scalars().all())
 
-  async def mark_delete_refused(
-    self, broadcast_message_id: uuid.UUID, *, refused_at: datetime
-  ) -> bool:
-    """Start the cycle's give-up clock: Telegram refused to delete a message of it.
-
-    Later refusals leave it where it is. False when it could not be written
-    (logged).
-    """
-    try:
-      async with _session.get_session() as session:
-        result = await session.execute(
-          select(BroadcastMessage).where(BroadcastMessage.id == broadcast_message_id)
-        )
-        row: Optional[BroadcastMessage] = result.scalars().first()
-        if row is None:
-          return False
-        if row.delete_first_refused_at is None:
-          row.delete_first_refused_at = refused_at
-      return True
-    except Exception as exc:
-      log.exception(
-        "Failed to record a refused delete broadcast_message_id=%s: %s",
-        broadcast_message_id,
-        exc,
-      )
-      return False
-
-  async def clear_delete_refusals(self) -> bool:
-    """Stop every cycle's give-up clock; its next refusal starts a new one.
-
-    For a night on which no delete is tried: the days a refused message is
-    retried for must not run out while the feature is switched off. False when
-    it could not be written (logged).
-    """
-    try:
-      async with _session.get_session() as session:
-        await session.execute(
-          update(BroadcastMessage)
-          .where(BroadcastMessage.delete_first_refused_at.is_not(None))
-          .values(delete_first_refused_at=None)
-        )
-      return True
-    except Exception as exc:
-      log.exception("Failed to clear the refused-delete clocks: %s", exc)
-      return False
-
-  async def mark_chat_deleted(
+  async def mark_chat_collapsed(
     self,
     broadcast_message_id: uuid.UUID,
     *,
     chat_id: str,
-    deleted_at: datetime,
-    event_count: int,
+    collapsed_at: datetime,
     state: BroadcastTelegramStateEnum,
-    notice_message_ids: list[str] | None = None,
+    message: str,
+    event_count: int,
+    delivered_seq: int,
   ) -> bool:
-    """Record that a chat no longer holds the cycle's message.
+    """Record that a chat's message is down to its one line.
 
-    *state* says who deleted it. ``CLEANED`` is never replaced: the nightly job
-    finishing off reply notices a clean run left behind must not turn the trade
-    back into one that is posted again when it reopens.
+    *state* says who cut it down — the nightly job (``EXPIRED``) or an
+    operator's clean run (``CLEANED``). ``CLEANED`` is never replaced: an
+    operator's decision outlives a later nightly pass, because it is what keeps
+    the trade from being posted again if it reopens.
 
-    *event_count* is how many events the cycle had by then: after an expiry, a
-    reopen recorded after them is what earns the chat a new message.
-    *notice_message_ids* are reply notices Telegram would not delete; they stay
-    on the row for a later try. Every other id goes, so nothing later edits or
-    deletes a message that is gone. False when the row could not be updated
-    (logged).
+    The ``message_id`` stays: the message is still in the chat, and a reopen
+    edits the full body back into that same message rather than posting a new
+    one. Advance both delivery counters through the snapshot that was collapsed
+    so a reopen never replays notices from the previous close. Existing reply
+    ids stay intact. False when the row could not be updated (logged).
     """
     try:
       async with _session.get_session() as session:
@@ -1066,17 +1063,18 @@ class SqlAlchemyBroadcastMessageRepository:
         row: Optional[BroadcastMessageChat] = result.scalars().first()
         if row is None:
           return False
-        row.message_id = None
-        row.notice_message_ids = list(notice_message_ids or [])
-        row.notified_event_count = event_count
-        row.deleted_at = deleted_at
+        row.message = message
+        row.collapsed_at = collapsed_at
+        row.notified_event_count = max(row.notified_event_count or 0, event_count)
+        row.delivered_seq = max(row.delivered_seq or 0, delivered_seq)
         if row.telegram_state != BroadcastTelegramStateEnum.CLEANED:
           row.telegram_state = state
         row.last_error = None
       return True
     except Exception as exc:
       log.exception(
-        "Failed to mark broadcast chat deleted broadcast_message_id=%s chat_id=%s: %s",
+        "Failed to mark broadcast chat collapsed broadcast_message_id=%s "
+        "chat_id=%s: %s",
         broadcast_message_id,
         chat_id,
         exc,
@@ -1085,17 +1083,17 @@ class SqlAlchemyBroadcastMessageRepository:
 
   # ── Clean runs ─────────────────────────────────────────────────────
 
-  async def list_cycle_ids_on_telegram(
+  async def list_cycle_ids_to_collapse(
     self,
     *,
     statuses: Sequence[BroadcastStatusEnum],
     created_before: datetime | None = None,
     limit: int | None = None,
   ) -> list[uuid.UUID]:
-    """Cycles in *statuses* with a message or reply notice to delete.
+    """Cycles in *statuses* whose public message still shows the trade in full.
 
     *created_before* bounds the list to cycles that already existed at a given
-    moment — the moment an operator was shown what a clean would delete. Without
+    moment — the moment an operator was shown what a clean would cover. Without
     it, a confirmation left on screen would cover whatever has been broadcast
     since, which for ``ALL`` means trades that were not even open then.
 
@@ -1106,11 +1104,11 @@ class SqlAlchemyBroadcastMessageRepository:
 
     Oldest first — so a capped run clears the oldest trades and the next one
     carries on where it stopped. Errors are raised, so a clean run can tell
-    "nothing to delete" from "could not look".
+    "nothing to collapse" from "could not look".
     """
     conditions = [
       BroadcastMessage.status.in_(statuses),
-      _cycle_has_deletable_messages(),
+      _cycle_has_full_messages(),
     ]
     if created_before is not None:
       conditions.append(BroadcastMessage.createdAt <= created_before)
@@ -1128,14 +1126,14 @@ class SqlAlchemyBroadcastMessageRepository:
   async def mark_cycle_cleaning(
     self, broadcast_message_id: uuid.UUID, *, cleaned_at: datetime
   ) -> bool:
-    """Record that an operator has asked for this cycle to leave Telegram.
+    """Record that an operator has asked for this cycle to be cut to one line.
 
-    Written before the first delete call of a clean run, and the reason the run
-    is safe to repeat: from here on the cycle is only ever corrected, never
-    posted again, so a delete Telegram carries out without answering cannot be
-    followed by a fresh message. The first stamp stands — a second run is not a
-    second decision. False when it could not be written (logged), which holds
-    the deletion back.
+    Written before the first edit of a clean run, and the reason the run is safe
+    to repeat: from here on the cycle is only ever corrected, never posted
+    again, and its body renders as the collapsed line, so an edit Telegram
+    carries out without answering cannot be followed by the full body going back
+    up. The first stamp stands — a second run is not a second decision. False
+    when it could not be written (logged), which holds the collapse back.
     """
     try:
       async with _session.get_session() as session:
@@ -1156,45 +1154,6 @@ class SqlAlchemyBroadcastMessageRepository:
       )
       return False
 
-  async def keep_chat_notices(
-    self,
-    broadcast_message_id: uuid.UUID,
-    *,
-    chat_id: str,
-    notice_message_ids: list[str],
-  ) -> bool:
-    """Leave a chat holding exactly *notice_message_ids* of reply notices.
-
-    Replaces the list rather than adding to it (which is what ``upsert_chat``
-    does), because this is the writer for the other direction: a notice that has
-    just been deleted from Telegram, one of several, recorded before the next
-    one is tried. Without it a run stopped by a rate limit would start the chat's
-    deletions over and spend its next allowance on messages that are already
-    gone. False when the row is missing or could not be updated (logged).
-    """
-    try:
-      async with _session.get_session() as session:
-        result = await session.execute(
-          select(BroadcastMessageChat).where(
-            BroadcastMessageChat.broadcast_message_id == broadcast_message_id,
-            BroadcastMessageChat.chat_id == chat_id,
-          )
-        )
-        row: Optional[BroadcastMessageChat] = result.scalars().first()
-        if row is None:
-          return False
-        row.notice_message_ids = list(notice_message_ids)
-      return True
-    except Exception as exc:
-      log.exception(
-        "Failed to update broadcast chat notices broadcast_message_id=%s "
-        "chat_id=%s: %s",
-        broadcast_message_id,
-        chat_id,
-        exc,
-      )
-      return False
-
   async def mark_chat_message_gone(
     self, broadcast_message_id: uuid.UUID, *, chat_id: str
   ) -> bool:
@@ -1203,9 +1162,10 @@ class SqlAlchemyBroadcastMessageRepository:
     Telegram says so by answering an edit with "message to edit not found" —
     somebody deleted it by hand. The stored id is dropped with the state,
     because the two have to agree: a row that went on naming a dead id would
-    count as a message still in the chat, and a later clean run would "delete"
-    it and report a message removed that was never there. The reply notices are
-    kept: deleting a message does not take the replies under it.
+    count as a message still showing the trade in full, and a later clean run
+    would "collapse" it and report a message cut down that was never there. The
+    reply notices are kept: deleting a message does not take the replies under
+    it.
 
     ``CLEANED`` is not overwritten — an operator's decision outlives this.
     False when the row is missing or could not be updated (logged).
@@ -1235,34 +1195,36 @@ class SqlAlchemyBroadcastMessageRepository:
       )
       return False
 
-  async def count_messages_on_telegram(
+  async def count_full_messages(
     self,
   ) -> dict[BroadcastStatusEnum, TelegramMessageCount]:
-    """What is still in Telegram, per cycle status.
+    """What still shows a trade in full in the public chats, per cycle status.
 
     A status with nothing is absent from the result. Errors are raised: zeros
-    would read as an empty channel.
+    would read as an empty channel. What a clean run leaves alone is not counted:
+    the private chats, which keep the whole trade, and the reply notices. The
+    unconfirmed sends are public as well — an operator is told about them so
+    they can deal with the ones a clean cannot reach, and a private message is
+    not one of those.
     """
-    deletable = _chat_has_deletable_messages()
-    unconfirmed = (
-      BroadcastMessageChat.telegram_state == BroadcastTelegramStateEnum.UNCONFIRMED
+    full = _chat_has_full_message()
+    unconfirmed = and_(
+      BroadcastMessageChat.audience == BroadcastAudienceEnum.PUBLIC,
+      BroadcastMessageChat.telegram_state == BroadcastTelegramStateEnum.UNCONFIRMED,
     )
-    messages = case(
-      (BroadcastMessageChat.message_id.is_not(None), 1), else_=0
-    ) + func.jsonb_array_length(BroadcastMessageChat.notice_message_ids)
     async with _session.get_session() as session:
       result = await session.execute(
         select(
           BroadcastMessage.status,
-          func.count(distinct(case((deletable, BroadcastMessage.id)))),
-          func.coalesce(func.sum(messages), 0),
+          func.count(distinct(case((full, BroadcastMessage.id)))),
+          func.coalesce(func.sum(case((full, 1), else_=0)), 0),
           func.coalesce(func.sum(case((unconfirmed, 1), else_=0)), 0),
         )
         .join(
           BroadcastMessageChat,
           BroadcastMessageChat.broadcast_message_id == BroadcastMessage.id,
         )
-        .where(or_(deletable, unconfirmed))
+        .where(or_(full, unconfirmed))
         .group_by(BroadcastMessage.status)
       )
       return {
@@ -1300,21 +1262,32 @@ class SqlAlchemyBroadcastMessageRepository:
     return result.scalars().first()
 
 
-def _chat_has_deletable_messages():
-  """A chat row naming something in Telegram that can be deleted by id."""
-  return or_(
+def _chat_has_full_message():
+  """A chat row naming a message a collapse may still cut down to one line.
+
+  The SQL half of :func:`broker.domain.broadcast_expiry.is_collapsible_chat`:
+  public, an id to edit by, and a state that is not one of the two collapses.
+
+  **Public only.** A private chat keeps the whole trade for ever, so counting
+  one here would leave every closed cycle on the nightly list and in the clean
+  run's numbers for ever — work neither of them will ever do. The reply notices
+  are not part of it either: they stay in the chat whatever happens to the
+  message they hang under.
+  """
+  return and_(
+    BroadcastMessageChat.audience == BroadcastAudienceEnum.PUBLIC,
     BroadcastMessageChat.message_id.is_not(None),
-    func.jsonb_array_length(BroadcastMessageChat.notice_message_ids) > 0,
+    BroadcastMessageChat.telegram_state.not_in(COLLAPSED_STATES),
   )
 
 
-def _cycle_has_deletable_messages():
+def _cycle_has_full_messages():
   """A cycle with at least one such chat row."""
   return (
     select(BroadcastMessageChat.id)
     .where(
       BroadcastMessageChat.broadcast_message_id == BroadcastMessage.id,
-      _chat_has_deletable_messages(),
+      _chat_has_full_message(),
     )
     .exists()
   )
@@ -1458,10 +1431,10 @@ def _append_event(
 
 
 async def _stamp_expiry(session: AsyncSession, rows: list[BroadcastMessage]) -> None:
-  """Give the cycles in *rows*, closed by this transaction, their deletion time.
+  """Give the cycles in *rows*, closed by this transaction, their expiry time.
 
   Written in the same transaction as the close, so a cycle is never seen closed
-  without the deadline it is rendered and deleted by. The switch and the TTL
+  without the deadline its body is cut down at. The switch and the TTL
   are read here rather than cached: an operator's change applies to the next
   trade that closes. With the feature off nothing is stamped, and the cycle's
   messages stay as they always did.
@@ -1480,10 +1453,6 @@ async def _stamp_expiry(session: AsyncSession, rows: list[BroadcastMessage]) -> 
   expires_at = datetime.now(timezone.utc) + ttl
   for row in rows:
     row.expires_at = expires_at
-    # A new deadline gets a new give-up period. A delete for the previous one
-    # can still be in flight when the trade reopens, and its refusal is then
-    # recorded after the reopen has cleared this.
-    row.delete_first_refused_at = None
 
 
 def _log_entry(

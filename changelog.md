@@ -9,36 +9,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Signal messages can be deleted from the broadcast chats on request.**
-  `/admin_clean_signals` in the bot, or `POST /admin/broadcast-messages/clean`,
-  deletes the messages and reply notices of the closed trades (`CLOSED`) or of
-  every trade (`ALL`), in the background; `GET /admin/broadcast-messages`
-  reports what is left and how the run is doing. There is no scope for the
-  running trades alone — a cleaned trade never updates again, so `ALL` is the
-  only way to one, and its confirmation says what that costs. Nothing more is
-  posted about a trade whose messages were deleted this way, from the moment the
-  run claims it. One run takes the oldest 500 trades (`limit`, at most 5000) and
-  answers `capped` when it left more behind, so a channel years deep is cleared
-  in runs an operator can wait out. The run is bounded to the trades counted on
-  the confirmation screen (`created_before`, the `counted_at` of the overview),
-  and a confirmation older than five minutes is not acted on.
-  `broadcast_message_chats.telegram_state` records per chat whether the message
-  is still on Telegram, `broadcast_messages.cleaned_at` that an admin asked for
-  the trade to leave it. Migration `e9d2a7c4b351` adds and backfills both: run
-  `make db-upgrade` before the broker restarts on this code.
+- **New broadcast charts are removable.** The broker sends a Rich Message
+  when a chart is ready and adds a late chart to the existing text message.
+  Expiry and admin cleanup replace the whole public message with one line,
+  keeping its ID and link. Legacy photos keep their picture and receive the
+  line as a caption. No database change is required.
 
-- **The broadcast message of a closed trade expires.** A cycle that closes has
-  its message edited down to four lines (`[CLOSED] TP2`, symbol · timeframe ·
-  side, entry and levels, signal id) and is stamped with
-  `broadcast_messages.expires_at`. A new job deletes the message and its reply
-  notices at the first midnight (notification timezone) after that moment. On
-  by default with a 3-day time to live (`BROADCAST_CLOSED_MESSAGE_TTL_SECONDS`);
-  switched and tuned at runtime with `/admin_closed_expiry` and
-  `/admin_closed_ttl`, or `GET`/`POST /admin/settings/closed-message-expiry` and
-  `/admin/settings/closed-message-ttl`. Trades that closed before the upgrade
-  are untouched. Migration `c4b8e2f6a190` adds the columns behind it: run
-  `make db-upgrade` before the broker restarts on this code. The broadcast bot
-  needs the "Delete messages" admin right in the broadcast chats.
+- The bot accepts `/admin_signal` and `/find_signal` only in private chats
+  with admins. Chat links page alongside their status rows. Both lookup
+  commands split long histories into complete Telegram messages.
+
+- **A collapsed trade can be read back by its signal id.** `/signal <id>` in the
+  bot shows any linked user the trade again — the position block and the whole
+  action timeline, re-rendered from the events the broker stored, however old
+  the trade is and whatever its message in the channel now shows. `/admin_signal
+  <id>` answers an admin with the private body instead, plus every chat the
+  trade was broadcast to, what each chat's message is now, and a `t.me` link
+  into each, so one tap lands on the message that still shows the trade. Both
+  read a pasted `[CLOSED]Signal: <id>` line as the id, and both ask for one when
+  sent bare. Behind them: `GET
+  /v1/telegram/{telegram_user_id}/signals/{signal_uxid}` (the public body) and
+  `GET /admin/broadcast-messages/{signal_uxid}` (the private body and the
+  chats). Both lookups return text and leave the broadcast untouched.
+
+- **Signal messages can be cut down to one line on request.**
+  `/admin_clean_signals` in the bot, or `POST /admin/broadcast-messages/clean`,
+  edits the messages of the closed trades (`CLOSED`) or of every trade (`ALL`)
+  down to `[CLOSED]Signal: <id>`, in the background; `GET
+  /admin/broadcast-messages` reports what still shows in full and how the run is
+  doing. There is no scope for the running trades alone — a cleaned trade never
+  updates again, so `ALL` is the only way to one, and its confirmation says what
+  that costs. Nothing more is posted about a trade a clean has claimed, from the
+  moment it claims it. One run takes the oldest 500 trades (`limit`, at most
+  5000) and answers `capped` when it left more behind, so a channel years deep is
+  cleared in runs an operator can wait out. The run is bounded to the trades
+  counted on the confirmation screen (`created_before`, the `counted_at` of the
+  overview), and a confirmation older than five minutes is not acted on.
+  `broadcast_message_chats.telegram_state` records per chat what its message is,
+  `broadcast_messages.cleaned_at` that an admin asked for the trade to be cut
+  down. Migration `e9d2a7c4b351` adds and backfills both: run `make db-upgrade`
+  before the broker restarts on this code.
+
+- **The broadcast message of a closed trade collapses to one line.** A cycle that
+  closes has its message edited down to four lines (`[CLOSED] TP2`, symbol ·
+  timeframe · side, entry and levels, signal id) and is stamped with
+  `broadcast_messages.expires_at`. A new job edits the message down to the single
+  line `[CLOSED]Signal: <id>` at the first midnight (notification timezone) after
+  that moment. On by default with a 3-day time to live
+  (`BROADCAST_CLOSED_MESSAGE_TTL_SECONDS`); switched and tuned at runtime with
+  `/admin_closed_expiry` and `/admin_closed_ttl`, or `GET`/`POST
+  /admin/settings/closed-message-expiry` and
+  `/admin/settings/closed-message-ttl`. Trades that closed before the upgrade are
+  untouched. Migration `c4b8e2f6a190` adds the columns behind it: run `make
+  db-upgrade` before the broker restarts on this code.
+
+  The messages are **edited, not deleted**: the Bot API only lets a bot delete a
+  message for 48 hours after it was posted, and with any sensible time to live
+  every message is older than that when its turn comes, so deleting them was
+  always refused. A refused edit retains the message id for retry. Only a
+  confirmed missing message loses its id. Charts disappear from Rich Messages.
+  Legacy photos and existing reply notices remain.
+  `broadcast_messages.delete_first_refused_at` is now unused.
+
+  **Only the public chats are collapsed** by this job and the clean run.
+  Private copies keep the closing summary. Late charts cannot restore a
+  collapsed message. A reopened trade that closes before delivery updates
+  its original message with the new close unless an admin cleaned it.
 
 - **A new `LONG` / `SHORT` is only taken on while its `timestamp` is fresh, and
   a refusal is now a row.** An entry whose payload `timestamp` is more than

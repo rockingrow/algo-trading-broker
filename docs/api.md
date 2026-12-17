@@ -565,7 +565,7 @@ Returns the default `"7"` when the setting is unset or holds an unparseable valu
 
 ## GET / POST `/admin/settings/closed-message-expiry`
 
-Reads or sets whether the broadcast message of a closed trade expires: cut down to four lines when the trade closes, then deleted with its reply notices by a nightly job (see [Closed messages expire](telegram.md#closed-messages-expire)). Requires the `X-API-KEY` header.
+Reads or sets whether the broadcast message of a closed trade expires: cut down to four lines when the trade closes, then edited down to the single line `[CLOSED]Signal: <id>` by a nightly job (see [Closed messages collapse to one line](telegram.md#closed-messages-collapse-to-one-line)). Requires the `X-API-KEY` header.
 
 **Request Body** (`POST`):
 
@@ -585,13 +585,13 @@ Reads or sets whether the broadcast message of a closed trade expires: cut down 
 }
 ```
 
-Enabled when unset. While disabled, trades that close are left as they are and nothing is deleted; messages that were already given a deadline are deleted once it is enabled again.
+Enabled when unset. While disabled, trades that close are left as they are and nothing is collapsed; messages that were already given a deadline are collapsed once it is enabled again.
 
 ---
 
 ## GET / POST `/admin/settings/closed-message-ttl`
 
-Reads or sets how long, in seconds, the message of a closed trade is kept before it is due for deletion. Requires the `X-API-KEY` header.
+Reads or sets how long, in seconds, the message of a closed trade keeps its body before it is due to be cut down to one line. Requires the `X-API-KEY` header.
 
 **Request Body** (`POST`):
 
@@ -616,7 +616,7 @@ Reads or sets how long, in seconds, the message of a closed trade is kept before
 
 ## GET `/admin/broadcast-messages`
 
-How many signal messages are still in the Telegram broadcast chats, per clean scope, and how the latest [clean run](telegram.md#deleting-signal-messages) is doing. Requires the `X-API-KEY` header.
+How many signal messages still show a whole trade in the Telegram broadcast chats, per clean scope, and how the latest [clean run](telegram.md#collapsing-signal-messages-on-request) is doing. Requires the `X-API-KEY` header.
 
 **Response:**
 
@@ -625,8 +625,8 @@ How many signal messages are still in the Telegram broadcast chats, per clean sc
   "counted_at": "2026-12-17T03:21:04Z",
   "trades_per_run": 500,
   "scopes": {
-    "ALL": { "trades": 13, "messages": 48, "unconfirmed": 2 },
-    "CLOSED": { "trades": 10, "messages": 41, "unconfirmed": 2 }
+    "ALL": { "trades": 13, "messages": 26, "unconfirmed": 2 },
+    "CLOSED": { "trades": 10, "messages": 20, "unconfirmed": 2 }
   },
   "run": {
     "scope": "CLOSED",
@@ -634,8 +634,7 @@ How many signal messages are still in the Telegram broadcast chats, per clean sc
     "trades": 10,
     "capped": false,
     "processed": 4,
-    "deleted": 17,
-    "refused": 0,
+    "collapsed": 8,
     "failed": 0,
     "started_at": "2026-12-17T03:21:09Z",
     "finished_at": null
@@ -645,17 +644,17 @@ How many signal messages are still in the Telegram broadcast chats, per clean sc
 
 | Field | Meaning |
 | --- | --- |
-| `counted_at` | When the counts were taken. Send it back as the clean's `created_before` so the run deletes what was counted here and nothing broadcast since |
+| `counted_at` | When the counts were taken. Send it back as the clean's `created_before` so the run covers what was counted here and nothing broadcast since |
 | `trades_per_run` | How many trades one clean run takes unless the request asks for another number. A scope with more than this needs several runs |
-| `scopes.*.trades` | Trades with at least one message or reply notice that can be deleted |
-| `scopes.*.messages` | Messages and reply notices that can be deleted, over every chat |
-| `scopes.*.unconfirmed` | Messages probably posted but never confirmed by Telegram. There is no id to delete them by |
+| `scopes.*.trades` | Trades with at least one **public** message that still shows the whole trade |
+| `scopes.*.messages` | Such messages, over every public chat. What a clean leaves alone is not counted: the private chats, which keep the whole trade, and the reply notices |
+| `scopes.*.unconfirmed` | Messages probably posted but never confirmed by Telegram. There is no id to edit them by |
 | `run` | The run in progress, else the last one since the broker started; `null` if there has been none |
 | `run.state` | `RUNNING`, `FINISHED`, `FAILED` (gave up before the end) or `STOPPED` (the broker shut down) |
 | `run.trades` / `run.processed` | Trades listed when the run started / trades it has been through |
-| `run.capped` | Whether the limit left trades out. `true` means there is more to delete: run the clean again and it carries on from the oldest trade left |
-| `run.deleted` | Messages and reply notices deleted |
-| `run.refused` / `run.failed` | Trades left with a message Telegram would not delete / because a call did not get through |
+| `run.capped` | Whether the limit left trades out. `true` means there is more to collapse: run the clean again and it carries on from the oldest trade left |
+| `run.collapsed` | Confirmed one-line edits recorded in the database. Missing messages are excluded |
+| `run.failed` | Trades with an unresolved edit or database write after retries |
 
 `503` if the messages cannot be counted.
 
@@ -663,7 +662,7 @@ How many signal messages are still in the Telegram broadcast chats, per clean sc
 
 ## POST `/admin/broadcast-messages/clean`
 
-Starts deleting the signal messages and reply notices still in the broadcast chats, private and public. **Deleted messages cannot be restored.** Requires the `X-API-KEY` header.
+Starts cutting the signal messages still in the **public** broadcast chats down to the single line `[CLOSED]Signal: <id>`. The private chats are never touched. The messages are edited, not deleted — Telegram refuses a bot's delete 48 hours after a message was posted. **The body cannot be restored** in the chat, though [`GET /v1/telegram/{telegram_user_id}/signals/{signal_uxid}`](#get-v1telegramtelegram_user_idsignalssignal_uxid) re-renders it from the stored events. Requires the `X-API-KEY` header.
 
 **Request Body:**
 
@@ -675,26 +674,111 @@ Starts deleting the signal messages and reply notices still in the broadcast cha
 }
 ```
 
-| `scope` | Trades whose messages are deleted |
+| `scope` | Trades whose messages are collapsed |
 | --- | --- |
 | `CLOSED` | Closed, including those closed before messages could expire |
 | `ALL` | Those, and the ones still running (`RUNNING` or `TP1`) |
 
 There is no scope for the running trades alone. A cleaned trade is silent from then on — its message stops updating and its close is never posted — so the live ones are reached only as part of `ALL`, never as a group of their own.
 
-`created_before` is optional and bounds the run to the trades broadcast before that moment: normally the `counted_at` of the `GET /admin/broadcast-messages` whose numbers the operator agreed to, so what is deleted is what was counted. Leave it out to delete whatever is there when the run starts. A reply notice posted since under a trade that was in scope still goes — the bound is on the trade, not on each message.
+`created_before` is optional and bounds the run to the trades broadcast before that moment: normally the `counted_at` of the `GET /admin/broadcast-messages` whose numbers the operator agreed to, so what is collapsed is what was counted. Leave it out to cover whatever is there when the run starts.
 
-`limit` is optional and caps how many trades this run takes, the oldest first; left out, the broker's own `trades_per_run` (500) applies. A trade averages three messages and every message is a paced call, so a full run is around half an hour: the cap is what keeps one run to a length an operator can wait out, whatever the table has grown to. The run answers `capped: true` when it left trades behind — run the clean again for the rest. At most 5000.
+`limit` caps the run at 5000 trades and defaults to `trades_per_run` (500).
+The broker takes the oldest trades first. The duration depends on how many
+public copies each trade has. If the response includes `capped: true`, run
+the clean again for the remaining trades.
 
-**Response** `202`, the run that just started (the `run` object of `GET /admin/broadcast-messages`). The deleting happens in the background, about one message a second.
+**Response** `202`, the run that just started (the `run` object of `GET /admin/broadcast-messages`). The editing happens in the background, about one message a second.
 
 | Status | When |
 | --- | --- |
 | `409` | A run is already in progress, or Telegram is switched off on the broker (`detail` says which) |
 | `422` | `scope` is missing or neither of the two, `created_before` is not a timestamp, or `limit` is outside 1–5000 |
-| `503` | The messages to delete could not be listed |
+| `503` | The messages to collapse could not be listed |
 
-This deletes messages only: no position is touched and nothing is published to NATS.
+Cleanup edits messages in place without touching positions or publishing to NATS. The single line replaces all Rich Message blocks, including the chart. Legacy photo messages keep their picture and receive the line as a caption. Existing reply notices remain.
+
+---
+
+## GET `/admin/broadcast-messages/{signal_uxid}`
+
+One trade, by the `signal_uxid` its broadcast carries — and all that is left of a message collapsed to `[CLOSED]Signal: <id>`. The operator's way back to the copy that still shows the trade. Requires the `X-API-KEY` header.
+
+The id is matched case-insensitively. Nothing is posted and nothing is changed.
+
+**Response:**
+
+```json
+{
+  "signal_uxid": "4330216F2E02A8B9",
+  "symbol": "XAGUSD",
+  "strategy": "momentum",
+  "timeframe": "15",
+  "status": "CLOSED",
+  "latest_action": "TP2",
+  "created_at": "2026-12-14T08:15:00Z",
+  "expires_at": "2026-12-17T08:15:00Z",
+  "cleaned_at": null,
+  "body": "[CLOSED]\n🟩 LONG XAGUSD (M15)\n-----------\n…",
+  "chats": [
+    {
+      "audience": "PRIVATE",
+      "chat_id": "-1002173777783",
+      "message_id": "4821",
+      "telegram_state": "ON_TELEGRAM",
+      "link": "https://t.me/c/2173777783/4821"
+    },
+    {
+      "audience": "PUBLIC",
+      "chat_id": "@my_channel",
+      "message_id": "915",
+      "telegram_state": "EXPIRED",
+      "link": "https://t.me/my_channel/915"
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `body` | The **private** body, re-rendered whole from the trade's stored events: the position block, the action timeline, the strategy and the worker table. Rendered however the trade ended and whatever its messages were cut down to — this is the detail a collapsed message no longer carries |
+| `expires_at` | When this closed trade's public messages become due to be cut down. `null` while it is open, or if it closed with [the feature](#get--post-adminsettingsclosed-message-expiry) off |
+| `cleaned_at` | When an operator asked for this trade's messages to go, `null` if nobody did |
+| `chats[].telegram_state` | What that chat's message is: `NOT_SENT`, `ON_TELEGRAM`, `UNCONFIRMED`, `GONE`, or the two collapsed states `EXPIRED` (the nightly job) and `CLEANED` (a clean run) |
+| `chats[].link` | `t.me` link that opens the message itself. `null` when Telegram publishes no link to the chat (a conversation with the bot) or nothing was posted there |
+
+| Status | When |
+| --- | --- |
+| `404` | No trade carries that signal id |
+| `503` | The trade could not be looked up |
+
+---
+
+## GET `/v1/telegram/{telegram_user_id}/signals/{signal_uxid}`
+
+The same trade, for an end user: what `/signal` in the bot answers with. Requires the `X-API-KEY` header, and the Telegram user must be linked to an account.
+
+**Response:**
+
+```json
+{
+  "signal_uxid": "4330216F2E02A8B9",
+  "symbol": "XAGUSD",
+  "timeframe": "15",
+  "status": "CLOSED",
+  "latest_action": "TP2",
+  "body": "[CLOSED]\n🟩 LONG XAGUSD (M15)\n-----------\n…"
+}
+```
+
+`body` is the **public** body — price, levels and the action timeline, the same content the broadcast channel was given, re-rendered however the trade ended. What only the operator's copy carries stays out of it: no strategy name, no worker table, no raw payload, no chat ids.
+
+The trade itself is not scoped to the caller's account, because a broadcast is not either: it goes to the channel, and the id was read off a message anyone there can see.
+
+| Status | When |
+| --- | --- |
+| `404` | No trade carries that signal id, or the Telegram user has no linked account |
+| `503` | The trade could not be looked up |
 
 ---
 

@@ -489,7 +489,7 @@ class BroadcastMessage(Base):
       "signal_uxid",
       name="uq_broadcast_messages_symbol_strategy_signal_uxid",
     ),
-    # Partial: the nightly deletion job only ever looks for rows that have one.
+    # Partial: the nightly collapse job only ever looks for rows that have one.
     Index(
       "ix_broadcast_messages_expires_at",
       "expires_at",
@@ -540,27 +540,29 @@ class BroadcastMessage(Base):
     DateTime(timezone=True), nullable=True
   )
 
-  # When the closed cycle's Telegram messages become due for deletion. Stamped
-  # in the transaction that closes the cycle, cleared if the cycle is reopened.
-  # NULL means never: the cycle is still open, it closed while the feature was
-  # off, or it closed before the feature existed. A closed cycle that has one
-  # also renders as the compact closed body.
+  # When the closed cycle's Telegram messages become due to be cut down to one
+  # line. Stamped in the transaction that closes the cycle, cleared if the cycle
+  # is reopened. NULL means never: the cycle is still open, it closed while the
+  # feature was off, or it closed before the feature existed. A closed cycle
+  # that has one also renders as the compact closed body.
   expires_at: Mapped[datetime | None] = mapped_column(
     DateTime(timezone=True), nullable=True
   )
-  # When Telegram first refused to delete one of the cycle's messages. The
-  # deletion job gives the cycle up some days after this. Not counted from
-  # ``expires_at`` or from the first try: a deadline can pass by weeks while the
-  # feature is switched off, and a timeout or a rate limit is no reason to stop.
+  # Legacy: when Telegram first refused to *delete* one of the cycle's messages,
+  # back when the closed-message job deleted them. Nothing reads or writes it
+  # any more — collapsing a message is an edit, which Telegram allows whatever
+  # the message's age, so there is no refusal to give up on. Kept declared so
+  # the model still matches the table; a later migration drops the column.
   delete_first_refused_at: Mapped[datetime | None] = mapped_column(
     DateTime(timezone=True), nullable=True
   )
-  # When an operator asked for this cycle to be taken off Telegram. Stamped
-  # *before* the first delete call, which is the point: from then on the cycle
-  # is only ever corrected, never posted again, so a delete Telegram carried out
-  # without answering cannot be followed by a fresh message. It stays set
-  # whatever becomes of the individual messages — including a reopen — because
-  # an operator asking for a trade to go is not something a later event undoes.
+  # When an operator asked for this cycle's messages to be cut down to one line.
+  # Stamped *before* the first edit, which is the point: from then on the cycle
+  # is only ever corrected, never posted again, and its body renders as that one
+  # line, so an edit Telegram carried out without answering cannot be followed by
+  # the full body going back up. It stays set whatever becomes of the individual
+  # messages — including a reopen — because an operator asking for a trade to go
+  # is not something a later event undoes.
   cleaned_at: Mapped[datetime | None] = mapped_column(
     DateTime(timezone=True), nullable=True
   )
@@ -581,9 +583,10 @@ class BroadcastMessageChat(Base):
   A cycle fans out to several chats — the private channel(s) and the public
   one(s) — and each chat gets its **own** ``message_id``, because editing a
   message is per-chat. ``message`` keeps the exact body last delivered to that
-  chat: today private and public render identically, and storing the text per
-  chat is what makes it cheap to diverge them later (a trimmed public body,
-  say) without a schema change.
+  chat, and the two audiences do diverge: the private copy carries the strategy
+  name, the signal id and the worker table, and once a closed trade's detail
+  expires the public copy is cut down to one line while the private one keeps
+  the trade.
 
   ``message_id`` is NULL when the first send failed; the next signal of the
   cycle retries it as a fresh send rather than an edit.
@@ -631,28 +634,32 @@ class BroadcastMessageChat(Base):
   # current event count on the next delivery so an in-flight cycle does not
   # suddenly announce its whole history at once.
   notified_event_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
-  # Ids of the reply notices posted under this chat's message. They are kept
-  # for one reader: the deletion of an expired cycle, which has to take the
-  # replies with the message or leave them pointing at nothing.
+  # Ids of the reply notices posted under this chat's message, so an operator
+  # can find them in the chat. The broker never edits or deletes them again:
+  # deleting is what Telegram stops allowing 48 hours after a message was
+  # posted, which is exactly the age at which a closed trade is dealt with.
   notice_message_ids: Mapped[list] = mapped_column(
     JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
   )
-  # Whether this chat's message is on Telegram: posted, never posted, or
-  # deleted and by whom. See ``BroadcastTelegramStateEnum``.
+  # What this chat's message is: posted in full, never posted, cut down to one
+  # line and by whom, or gone. See ``BroadcastTelegramStateEnum``.
   telegram_state: Mapped[BroadcastTelegramStateEnum] = mapped_column(
     Enum(BroadcastTelegramStateEnum),
     nullable=False,
     default=BroadcastTelegramStateEnum.NOT_SENT,
     server_default=BroadcastTelegramStateEnum.NOT_SENT.value,
   )
-  # When this chat's message was deleted *by the broker*. After an expiry the
-  # chat is finished (no edit, no re-send, no notice) unless the cycle is
-  # reopened; ``notified_event_count`` then says which reopen is new to it.
-  # After an operator's clean run it is finished for good
-  # (``BroadcastMessage.cleaned_at``). NULL for a message deleted by hand, which
-  # the broker only ever learns about from a failed edit (``GONE``).
-  deleted_at: Mapped[datetime | None] = mapped_column(
-    DateTime(timezone=True), nullable=True
+  # When the broker last took this chat's message out of the running: today the
+  # moment its body was cut down to one line, and on rows written before that
+  # flow the moment the message was deleted. After an expiry the chat is
+  # finished (no new body, no notice) unless the cycle is reopened, which clears
+  # this and edits the full body back in; after an operator's clean run it is
+  # finished for good (``BroadcastMessage.cleaned_at``). NULL for a message
+  # deleted by hand, which the broker only ever learns about from a failed edit
+  # (``GONE``). The column is still named ``deleted_at`` in the table, from the
+  # flow that deleted; renaming it needs a migration nobody needs yet.
+  collapsed_at: Mapped[datetime | None] = mapped_column(
+    "deleted_at", DateTime(timezone=True), nullable=True
   )
   # Last delivery error for this chat (e.g. "bot was kicked"), for debugging a
   # channel that silently stopped updating. Cleared on the next success.

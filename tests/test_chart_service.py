@@ -4,11 +4,9 @@ tests/test_chart_service.py — QTE's position charts, inside the broadcast mess
 What is pinned:
 - the envelope is validated before anything touches disk or Telegram;
 - the picture lands in the chart folder under its cycle name;
-- a cycle whose chart is in hand is posted as a photo, its body the caption;
-- a text message is turned into a photo when the chart arrives;
-- the exit chart swaps the picture;
-- later bodies edit the caption;
-- every caption fits Telegram's 1024 characters.
+- rich blocks carry the chart on first send, later attachment and updates;
+- a plain edit removes the blocks on public expiry or manual cleanup;
+- legacy photos keep their caption limit and media replacement flow.
 
 Telegram and Postgres are replaced by recorders, the same ones the dispatcher
 tests use.
@@ -20,12 +18,15 @@ import asyncio
 import base64
 import json
 from datetime import datetime, timedelta, timezone
+from email import policy
+from email.parser import BytesParser
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from broker.constants import (
+  CLOSED_MESSAGE_EXPIRY_KEY,
   NOTIFICATION_INCLUDE_SIGNAL_RAW,
   PUBLIC_BROADCAST_CHAT_IDS_KEY,
   SILENT_SIGNAL,
@@ -38,7 +39,12 @@ from broker.helpers.message_formatter import (
 )
 from broker.nats import CHART_SUBJECT_FILTER, CHART_SUBJECT_PREFIX
 from broker.schemas.chart_schema import ChartRedraw, PNG_SIGNATURE, PositionChartMessage
-from broker.schemas.core import SignalActionEnum
+from broker.schemas.core import (
+  BroadcastCleanScopeEnum,
+  BroadcastStatusEnum,
+  BroadcastTelegramStateEnum,
+  SignalActionEnum,
+)
 from broker.services import broadcast_service as bs
 from broker.services.broadcast_service import BroadcastDispatcher
 from broker.services.chart_service import (
@@ -108,32 +114,36 @@ class ChartRepository(FakeBroadcastRepository):
 
 
 class ChartTelegram(FakeTelegram):
-  """Adds the photo calls; ``text_outcome`` drives ``editMessageText``."""
+  """Record rich, text and legacy edits separately."""
 
-  def __init__(self, *, photo_outcome=EditOutcome.OK, text_outcome=None, **keywords):
+  def __init__(self, *, rich_outcome=EditOutcome.OK, text_outcome=None, **keywords):
     super().__init__(**keywords)
-    self.photos_sent: list[tuple[str, bytes, str]] = []
-    self.media_edits: list[tuple[str, str, bytes, str]] = []
+    self.rich_sent: list[tuple[str, bytes, str]] = []
+    self.legacy_edits: list[tuple[str, str, bytes, str]] = []
+    self.rich_edits: list[tuple[str, str, bytes, str]] = []
     self.caption_edits: list[tuple[str, str, str]] = []
-    self.photo_outcome = photo_outcome
+    self.rich_outcome = rich_outcome
     self.text_outcome = text_outcome
-    self.photo_send_fails = False
+    self.rich_send_fails = False
     self.caption_outcome = EditOutcome.OK
 
-  async def edit_message(self, chat, message_id, text):
+  async def edit_message(self, chat, message_id, text, *, image_png=None):
+    if image_png is not None:
+      self.rich_edits.append((chat.chat_id, message_id, image_png, text))
+      return self.text_outcome or self.rich_outcome
     self.edited.append((chat.chat_id, message_id, text))
     return self.text_outcome or self.edit_outcome
 
-  async def send_photo(self, chat, image_png, caption, *, reply_to_message_id=None):
-    self.photos_sent.append((chat.chat_id, image_png, caption))
-    if self.photo_send_fails:
+  async def send_rich_message(self, chat, image_png, text):
+    self.rich_sent.append((chat.chat_id, image_png, text))
+    if self.rich_send_fails:
       return SendResult(SendOutcome.FAILED, None)
     self._next_id += 1
     return SendResult(SendOutcome.OK, str(self._next_id))
 
   async def edit_photo(self, chat, message_id, image_png, caption):
-    self.media_edits.append((chat.chat_id, message_id, image_png, caption))
-    return self.photo_outcome
+    self.legacy_edits.append((chat.chat_id, message_id, image_png, caption))
+    return self.rich_outcome
 
   async def edit_caption(self, chat, message_id, caption):
     self.caption_edits.append((chat.chat_id, message_id, caption))
@@ -369,14 +379,14 @@ async def test_a_chart_that_came_first_is_posted_as_the_message(tmp_path):
   await dispatcher.dispatch(cycle.id)
 
   assert channel.sent == []
-  [(chat_id, image, caption)] = channel.photos_sent
+  [(chat_id, image, caption)] = channel.rich_sent
   assert (chat_id, image) == ("-100", ENTRY_IMAGE)
   assert "LONG XAUUSD" in caption
   assert repo.chats[cycle.id]["-100"].message == caption
-  assert store.attached("XAUUSD", "strat", CYCLE_UXID) == {"-100": path.name}
+  assert store.attached("XAUUSD", "strat", CYCLE_UXID) == {"-100": f"rich:{path.name}"}
 
 
-async def test_a_chart_turns_the_text_message_into_a_photo(tmp_path):
+async def test_a_late_chart_turns_the_text_message_into_a_rich_message(tmp_path):
   writer, repo, store, dispatcher, channel = _setup(tmp_path)
   await writer.broadcast(_payload())
   cycle = _cycle_of(repo)
@@ -387,19 +397,19 @@ async def test_a_chart_turns_the_text_message_into_a_photo(tmp_path):
   path = store.save(_chart(), ENTRY_IMAGE)
   assert await _attach(dispatcher) is True
 
-  [(chat_id, message_id, image, caption)] = channel.media_edits
+  [(chat_id, message_id, image, caption)] = channel.rich_edits
   assert (chat_id, message_id, image) == ("-100", chat.message_id, ENTRY_IMAGE)
   assert "LONG XAUUSD" in caption
   assert chat.message == caption
   # The body is not newer, only its picture: the write log is not involved.
   assert chat.delivered_seq == seq_before
-  assert store.attached("XAUUSD", "strat", CYCLE_UXID) == {"-100": path.name}
+  assert store.attached("XAUUSD", "strat", CYCLE_UXID) == {"-100": f"rich:{path.name}"}
   # Nothing left to attach: a second call touches nothing.
   assert await _attach(dispatcher) is True
-  assert len(channel.media_edits) == 1
+  assert len(channel.rich_edits) == 1
 
 
-async def test_a_photo_message_is_updated_through_its_caption(tmp_path):
+async def test_a_rich_update_keeps_the_entry_chart(tmp_path):
   writer, repo, store, dispatcher, channel = _setup(tmp_path)
   store.save(_chart(), ENTRY_IMAGE)
   await writer.broadcast(_payload())
@@ -410,7 +420,8 @@ async def test_a_photo_message_is_updated_through_its_caption(tmp_path):
   await dispatcher.dispatch(cycle.id)
 
   assert channel.edited == []
-  [(chat_id, _, caption)] = channel.caption_edits
+  [(chat_id, _, image, caption)] = channel.rich_edits
+  assert image == ENTRY_IMAGE and not channel.caption_edits
   assert chat_id == "-100"
   assert "TP1" in caption
   # The edit still gets its reply notice, under the same message.
@@ -429,10 +440,13 @@ async def test_the_exit_chart_replaces_the_picture_with_the_latest_body(tmp_path
   exit_path = store.save(_chart("exit"), EXIT_IMAGE)
   assert await _attach(dispatcher) is True
 
-  [(_, _, image, caption)] = channel.media_edits
+  [entry_update, (_, _, image, caption)] = channel.rich_edits
+  assert entry_update[2] == ENTRY_IMAGE
   assert image == EXIT_IMAGE
   assert "TP2" in caption
-  assert store.attached("XAUUSD", "strat", CYCLE_UXID)["-100"] == exit_path.name
+  assert (
+    store.attached("XAUUSD", "strat", CYCLE_UXID)["-100"] == f"rich:{exit_path.name}"
+  )
 
 
 async def test_an_early_exit_waits_for_closed_in_private_and_public_chats(tmp_path):
@@ -441,25 +455,26 @@ async def test_an_early_exit_waits_for_closed_in_private_and_public_chats(tmp_pa
   await writer.broadcast(_payload())
   cycle = _cycle_of(repo)
   await dispatcher.dispatch(cycle.id)
-  assert len(channel.photos_sent) == 2
+  assert len(channel.rich_sent) == 2
   original_ids = {chat: row.message_id for chat, row in repo.chats[cycle.id].items()}
 
   store.save(_chart("exit", action="R_SL"), EXIT_IMAGE)
   assert await _attach(dispatcher) is True
   await writer.broadcast(_payload(action=SignalActionEnum.TP1))
   await dispatcher.dispatch(cycle.id)
-  assert channel.media_edits == []
-  assert len(channel.caption_edits) == 2
+  assert [edit[2] for edit in channel.rich_edits] == [ENTRY_IMAGE, ENTRY_IMAGE]
+  assert not channel.caption_edits
+  channel.rich_edits.clear()
 
   await writer.broadcast(_payload(action=SignalActionEnum.R_SL))
   await dispatcher.dispatch(cycle.id)
   assert await _attach(dispatcher) is True
-  assert len(channel.media_edits) == 2
-  for chat, message_id, picture, caption in channel.media_edits:
+  assert len(channel.rich_edits) == 2
+  for chat, message_id, picture, caption in channel.rich_edits:
     assert message_id == original_ids[chat]
     assert picture == EXIT_IMAGE
     assert "CLOSED" in caption and "R_SL" in caption
-  assert len(channel.photos_sent) == 2
+  assert len(channel.rich_sent) == 2
 
 
 async def test_exit_before_first_message_does_not_advertise_an_open_trade_as_closed(
@@ -470,12 +485,12 @@ async def test_exit_before_first_message_does_not_advertise_an_open_trade_as_clo
   await writer.broadcast(_payload())
   cycle = _cycle_of(repo)
   await dispatcher.dispatch(cycle.id)
-  assert not channel.photos_sent
-  assert not channel.media_edits
+  assert not channel.rich_sent
+  assert not channel.rich_edits
 
   await writer.broadcast(_payload(action=SignalActionEnum.TP2))
   await dispatcher.dispatch(cycle.id)
-  [(_, _, image, caption)] = channel.media_edits
+  [(_, _, image, caption)] = channel.rich_edits
   assert image == EXIT_IMAGE and "CLOSED" in caption
 
 
@@ -520,7 +535,7 @@ async def test_worker_close_uses_its_own_action_time_and_price(
   if early and inferred:
     await consumer.handle_chart(stale)
     await _drain(consumer)
-    assert not channel.media_edits and not requests
+    assert not channel.rich_edits and not requests
 
   closed = datetime(2026, 12, 17, 9, 27, tzinfo=timezone.utc)
   await writer.broadcast(_payload(action=SignalActionEnum(actual), timestamp=closed))
@@ -534,8 +549,9 @@ async def test_worker_close_uses_its_own_action_time_and_price(
   assert len(requests) == 1
   assert requests[0].action == actual and requests[0].exit_at == closed
   assert requests[0].exit_price == 95.25
-  assert len(channel.photos_sent) == len(channel.media_edits) == 2
-  for _, _, image, caption in channel.media_edits:
+  assert len(channel.rich_sent) == 2
+  assert [edit[2] for edit in channel.rich_edits] == [ENTRY_IMAGE] * 2 + [corrected] * 2
+  for _, _, image, caption in channel.rich_edits[-2:]:
     assert image == corrected
     assert "CLOSED" in caption and actual in caption
   await consumer.stop()
@@ -576,8 +592,8 @@ async def test_refuse_incorrect_redraw_and_keep_closed_caption(tmp_path, mismatc
   await dispatcher.dispatch(cycle.id)
   await _drain(consumer)
   assert len(replies) == 1
-  assert not channel.media_edits
-  assert "CLOSED" in channel.caption_edits[-1][-1]
+  assert [edit[2] for edit in channel.rich_edits] == [ENTRY_IMAGE]
+  assert "CLOSED" in channel.rich_edits[-1][-1]
   assert len(list(tmp_path.glob("*.png"))) == 2
   await consumer.stop()
 
@@ -593,7 +609,8 @@ async def test_missing_worker_price_never_substitutes_an_inferred_result(tmp_pat
   cycle.events[-1].update(source="WORKERS", price=None)
   await dispatcher.dispatch(cycle.id)
   assert await _attach(dispatcher) is True
-  assert not channel.media_edits and "CLOSED" in channel.caption_edits[-1][-1]
+  assert [edit[2] for edit in channel.rich_edits] == [ENTRY_IMAGE]
+  assert "CLOSED" in channel.rich_edits[-1][-1]
 
 
 async def test_timed_out_redraw_rechecks_the_close_before_retry(tmp_path):
@@ -620,12 +637,11 @@ async def test_timed_out_redraw_rechecks_the_close_before_retry(tmp_path):
   await dispatcher.dispatch(cycle.id)
   await _drain(consumer)
   assert requests == ["CHART_REDRAW", "CHART_REDRAW"]
-  assert len(channel.media_edits) == 1
-  assert channel.media_edits[0][2] == EXIT_IMAGE
+  assert [edit[2] for edit in channel.rich_edits] == [ENTRY_IMAGE, EXIT_IMAGE]
   await consumer.stop()
 
 
-async def test_refused_early_photo_retries_only_the_failed_chat_without_notices(
+async def test_refused_early_chart_retries_only_the_failed_chat_without_notices(
   tmp_path,
 ):
   writer, repo, store, dispatcher, channel = _setup(tmp_path, public="-200")
@@ -637,46 +653,48 @@ async def test_refused_early_photo_retries_only_the_failed_chat_without_notices(
   await dispatcher.dispatch(cycle.id)
   await consumer.handle_chart(FakeMsg(_envelope("exit")))
   await _drain(consumer)
-  assert not channel.media_edits and not consumer._tasks
-  original = channel.edit_photo
+  assert not channel.rich_edits and not consumer._tasks
+  original = channel.edit_message
 
-  async def refuse_first(*arguments):
-    outcome = await original(*arguments)
-    return EditOutcome.FAILED if len(channel.media_edits) == 1 else outcome
+  async def refuse_first(*arguments, **kwargs):
+    outcome = await original(*arguments, **kwargs)
+    if kwargs.get("image_png") and len(channel.rich_edits) == 1:
+      return EditOutcome.FAILED
+    return outcome
 
-  channel.edit_photo = refuse_first
+  channel.edit_message = refuse_first
   await writer.broadcast(_payload(action=SignalActionEnum.TP2))
   await dispatcher.dispatch(cycle.id)
   notices = list(channel.replied)
   await _drain(consumer)
   await dispatcher.dispatch(cycle.id)
-  first, second, retry = channel.media_edits
+  first, second, retry = channel.rich_edits
   assert first == retry and first[0] != second[0]
-  assert len(channel.photos_sent) == 2 and channel.replied == notices
+  assert len(channel.rich_sent) == 2 and channel.replied == notices
   assert len(set(store.attached("XAUUSD", "strat", CYCLE_UXID).values())) == 1
   assert not consumer._tasks
   await consumer.stop()
 
 
-async def test_a_refused_photo_still_posts_the_cycle_as_text(tmp_path):
+async def test_a_refused_rich_message_still_posts_the_cycle_as_text(tmp_path):
   writer, repo, store, dispatcher, channel = _setup(tmp_path)
-  channel.photo_send_fails = True
+  channel.rich_send_fails = True
   store.save(_chart(), ENTRY_IMAGE)
 
   await writer.broadcast(_payload())
   cycle = _cycle_of(repo)
   await dispatcher.dispatch(cycle.id)
 
-  assert len(channel.photos_sent) == 1
+  assert len(channel.rich_sent) == 1
   assert len(channel.sent) == 1
   assert repo.chats[cycle.id]["-100"].message_id
   assert store.attached("XAUUSD", "strat", CYCLE_UXID) == {}
-  # The next attach turns that text message into the photo.
+  # The next attach restores the chart in the same message.
   assert await _attach(dispatcher) is True
-  assert len(channel.media_edits) == 1
+  assert len(channel.rich_edits) == 1
 
 
-async def test_a_deleted_photo_resent_as_text_is_edited_as_text(tmp_path):
+async def test_a_deleted_rich_message_resent_as_text_is_edited_as_text(tmp_path):
   writer, repo, store, dispatcher, channel = _setup(tmp_path)
   path = store.save(_chart(), ENTRY_IMAGE)
   await writer.broadcast(_payload())
@@ -686,11 +704,6 @@ async def test_a_deleted_photo_resent_as_text_is_edited_as_text(tmp_path):
   path.unlink()
   channel.edit_outcome = EditOutcome.MISSING
 
-  async def gone(chat, message_id, caption):
-    channel.caption_edits.append((chat.chat_id, message_id, caption))
-    return EditOutcome.MISSING
-
-  channel.edit_caption = gone
   await writer.broadcast(_payload(action=SignalActionEnum.TP1))
   await dispatcher.dispatch(cycle.id)
 
@@ -704,11 +717,53 @@ async def test_a_chart_before_its_cycle_waits_for_the_first_send(tmp_path):
 
   # Not recorded yet: nothing to attach to, and nothing to retry either.
   assert await _attach(dispatcher) is True
-  assert channel.media_edits == [] and channel.photos_sent == []
+  assert channel.rich_edits == [] and channel.rich_sent == []
+
+
+@pytest.mark.parametrize("scope", list(BroadcastCleanScopeEnum))
+async def test_a_late_chart_retry_cannot_restore_an_admin_cleaned_copy(tmp_path, scope):
+  writer, repo, store, dispatcher, channel = _setup(tmp_path, public="-200")
+  await writer.broadcast(_payload())
+  cycle = _cycle_of(repo)
+  await dispatcher.dispatch(cycle.id)
+  if scope == BroadcastCleanScopeEnum.CLOSED:
+    await writer.broadcast(_payload(action=SignalActionEnum.TP2))
+    cycle.expires_at = datetime.now(timezone.utc) + timedelta(days=3)
+    await dispatcher.dispatch(cycle.id)
+    store.save(_chart("exit"), EXIT_IMAGE)
+  else:
+    store.save(_chart(), ENTRY_IMAGE)
+
+  channel.rich_outcome = EditOutcome.FAILED
+  assert await _attach(dispatcher) is False
+  await dispatcher.clean_cycle(cycle.id, scope=scope)
+  channel.rich_edits.clear()
+  channel.rich_outcome = EditOutcome.OK
+  assert await _attach(dispatcher) is True
+  assert channel.rich_edits == []
+  public = repo.chats[cycle.id]["-200"]
+  assert public.message == f"[CLOSED]Signal: {CYCLE_UXID}"
+  assert public.telegram_state is BroadcastTelegramStateEnum.CLEANED
+
+
+async def test_disabling_expiry_does_not_restore_a_collapsed_caption(tmp_path):
+  writer, repo, store, dispatcher, channel = _setup(tmp_path, public="-200")
+  await writer.broadcast(_payload())
+  cycle = _cycle_of(repo)
+  await dispatcher.dispatch(cycle.id)
+  await writer.broadcast(_payload(action=SignalActionEnum.TP2))
+  cycle.expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+  await dispatcher.collapse_expired_cycle(cycle.id)
+  dispatcher._settings.values[CLOSED_MESSAGE_EXPIRY_KEY] = "0"
+  store.save(_chart("exit"), EXIT_IMAGE)
+
+  assert await _attach(dispatcher) is True
+  assert [edit[0] for edit in channel.rich_edits] == ["-100"]
+  assert repo.chats[cycle.id]["-200"].message == f"[CLOSED]Signal: {CYCLE_UXID}"
 
 
 async def test_a_refused_media_edit_asks_for_a_retry(tmp_path):
-  telegram = ChartTelegram(photo_outcome=EditOutcome.FAILED)
+  telegram = ChartTelegram(rich_outcome=EditOutcome.FAILED)
   writer, repo, store, dispatcher, _ = _setup(tmp_path, telegram=telegram)
   await writer.broadcast(_payload())
   await dispatcher.dispatch(_cycle_of(repo).id)
@@ -719,7 +774,7 @@ async def test_a_refused_media_edit_asks_for_a_retry(tmp_path):
 
 
 async def test_a_refused_picture_still_lets_the_body_through(tmp_path):
-  telegram = ChartTelegram(photo_outcome=EditOutcome.FAILED)
+  telegram = ChartTelegram(rich_outcome=EditOutcome.FAILED)
   writer, repo, store, dispatcher, channel = _setup(tmp_path, telegram=telegram)
   await writer.broadcast(_payload())
   cycle = _cycle_of(repo)
@@ -729,7 +784,7 @@ async def test_a_refused_picture_still_lets_the_body_through(tmp_path):
   await writer.broadcast(_payload(action=SignalActionEnum.TP1))
   await dispatcher.dispatch(cycle.id)
 
-  assert len(channel.media_edits) == 1
+  assert len(channel.rich_edits) == 1
   # Still a text message: the TP1 body goes out as a text edit.
   assert "TP1" in channel.edited[-1][2]
   assert repo.chats[cycle.id]["-100"].delivered_seq == cycle.last_seq
@@ -764,7 +819,7 @@ def test_two_strategies_on_one_symbol_and_uxid_keep_separate_indexes(tmp_path):
 
 
 async def test_a_deleted_message_is_left_to_the_next_pass(tmp_path):
-  telegram = ChartTelegram(photo_outcome=EditOutcome.MISSING)
+  telegram = ChartTelegram(rich_outcome=EditOutcome.MISSING)
   writer, repo, store, dispatcher, _ = _setup(tmp_path, telegram=telegram)
   await writer.broadcast(_payload())
   await dispatcher.dispatch(_cycle_of(repo).id)
@@ -781,7 +836,7 @@ async def test_silenced_broadcasting_attaches_nothing(tmp_path):
   store.save(_chart(), ENTRY_IMAGE)
 
   assert await _attach(dispatcher) is True
-  assert channel.media_edits == []
+  assert channel.rich_edits == []
 
 
 async def test_charts_off_keeps_the_text_message(tmp_path, monkeypatch):
@@ -792,10 +847,10 @@ async def test_charts_off_keeps_the_text_message(tmp_path, monkeypatch):
   await writer.broadcast(_payload())
   await dispatcher.dispatch(_cycle_of(repo).id)
 
-  assert channel.photos_sent == []
+  assert channel.rich_sent == []
   assert len(channel.sent) == 1
   assert await _attach(dispatcher) is True
-  assert channel.media_edits == []
+  assert channel.rich_edits == []
 
 
 async def test_a_photo_the_index_forgot_is_edited_through_its_caption(tmp_path):
@@ -814,7 +869,7 @@ async def test_a_photo_the_index_forgot_is_edited_through_its_caption(tmp_path):
   # A chart arriving afterwards is still attached.
   store.save(_chart(), ENTRY_IMAGE)
   assert await _attach(dispatcher) is True
-  assert len(channel.media_edits) == 1
+  assert len(channel.legacy_edits) == 1
 
 
 async def test_attaching_waits_for_a_dispatch_of_the_same_cycle(tmp_path):
@@ -828,9 +883,9 @@ async def test_attaching_waits_for_a_dispatch_of_the_same_cycle(tmp_path):
   release = asyncio.Event()
   original_edit = channel.edit_message
 
-  async def slow_edit(chat, message_id, text):
+  async def slow_edit(chat, message_id, text, **kwargs):
     await release.wait()
-    return await original_edit(chat, message_id, text)
+    return await original_edit(chat, message_id, text, **kwargs)
 
   channel.edit_message = slow_edit
   dispatch = asyncio.create_task(dispatcher.dispatch(cycle.id))
@@ -839,11 +894,11 @@ async def test_attaching_waits_for_a_dispatch_of_the_same_cycle(tmp_path):
   attach = asyncio.create_task(_attach(dispatcher))
   await asyncio.sleep(0.01)
 
-  assert channel.media_edits == []
+  assert channel.rich_edits == []
   release.set()
   await asyncio.wait_for(asyncio.gather(dispatch, attach), 2)
   # The media edit came after the TP1 body, and carries it.
-  [(_, _, _, caption)] = channel.media_edits
+  [(_, _, _, caption)] = channel.rich_edits
   assert "TP1" in caption
 
 
@@ -920,15 +975,17 @@ def test_visible_length_ignores_tags_and_counts_entities_once():
   assert visible_length("<b>a&lt;b</b>") == 3
 
 
-async def test_the_private_caption_with_raw_on_still_fits(tmp_path):
+async def test_rich_private_body_keeps_all_boxes_with_raw_on(tmp_path):
   values = {NOTIFICATION_INCLUDE_SIGNAL_RAW: "1"}
   writer, repo, store, dispatcher, channel = _setup(tmp_path, settings_values=values)
   store.save(_chart(), ENTRY_IMAGE)
   await writer.broadcast(_payload())
   await dispatcher.dispatch(_cycle_of(repo).id)
 
-  [(_, _, caption)] = channel.photos_sent
-  assert visible_length(caption) <= TELEGRAM_CAPTION_LIMIT
+  [(_, _, body)] = channel.rich_sent
+  assert body == format_broadcast_message(
+    _cycle_of(repo), include_raw=True, include_meta=True
+  )
 
 
 # ── Bot API calls ──────────────────────────────────────────────────────────
@@ -937,12 +994,15 @@ async def test_the_private_caption_with_raw_on_still_fits(tmp_path):
 @pytest.fixture
 def telegram_requests(monkeypatch):
   requests: list[httpx.Request] = []
-  answers: list[httpx.Response] = []
+  answers: list[httpx.Response | httpx.RequestError] = []
 
   def answer(request: httpx.Request) -> httpx.Response:
     requests.append(request)
     if answers:
-      return answers.pop(0)
+      response = answers.pop(0)
+      if isinstance(response, httpx.RequestError):
+        raise response
+      return response
     return httpx.Response(200, json={"ok": True, "result": {"message_id": 901}})
 
   real_client = httpx.AsyncClient
@@ -961,23 +1021,260 @@ def _notifier() -> BroadcastNotifier:
   return notifier
 
 
-async def test_notifier_posts_a_photo_and_replaces_media(telegram_requests):
+def _uploaded_blocks(request: httpx.Request, image: bytes) -> list[dict]:
+  """Read exactly the multipart form that would reach the Bot API."""
+  content_type = request.headers["content-type"]
+  message = BytesParser(policy=policy.default).parsebytes(
+    f"Content-Type: {content_type}\r\n\r\n".encode() + request.content
+  )
+  fields = {
+    part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
+    for part in message.iter_parts()
+  }
+  assert fields["chart"] == image
+  assert not {"text", "caption", "parse_mode", "media"}.intersection(fields)
+  if request.url.path.endswith("/editMessageText"):
+    assert fields["message_id"] == b"901"
+  rich = json.loads(fields["rich_message"])
+  assert rich["skip_entity_detection"]
+  photo, *body = rich["blocks"]
+  assert photo == {
+    "type": "photo",
+    "photo": {"type": "photo", "media": "attach://chart"},
+  }
+  return body
+
+
+async def test_rich_blocks_preserve_boxes_and_show_literal_data(telegram_requests):
+  requests, _ = telegram_requests
+  notifier = _notifier()
+  target = ChatTarget("-100", 7)
+  text = "A &amp; B\n</pre>\n<pre>Worker  &lt;one&gt;\n" + "x" * 1050
+  await notifier.send_rich_message(target, ENTRY_IMAGE, text)
+  await notifier.edit_message(
+    target, "901", "[CLOSED] TP2\nA &amp; B", image_png=EXIT_IMAGE
+  )
+  sent, edited = requests
+  assert sent.url.path.endswith("/sendRichMessage")
+  assert b'name="message_thread_id"\r\n\r\n7' in sent.content
+  assert _uploaded_blocks(sent, ENTRY_IMAGE) == [
+    {"type": "pre", "text": "A & B"},
+    {"type": "pre", "text": "Worker  <one>\n" + "x" * 1050},
+  ]
+  assert edited.url.path.endswith("/editMessageText")
+  assert _uploaded_blocks(edited, EXIT_IMAGE) == [
+    {"type": "paragraph", "text": "[CLOSED] TP2\nA & B"}
+  ]
+
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("trigger", ["midnight", "admin", "delivery"])
+async def test_rich_chart_collapses_to_plain_text_in_place(
+  tmp_path, telegram_requests, late, trigger
+):
+  requests, _ = telegram_requests
+  writer, repo, store, dispatcher, _ = _setup(
+    tmp_path, telegram=_notifier(), public="-200"
+  )
+  if not late:
+    store.save(_chart(), ENTRY_IMAGE)
+  await writer.broadcast(_payload())
+  cycle = _cycle_of(repo)
+  await dispatcher.dispatch(cycle.id)
+  public = repo.chats[cycle.id]["-200"]
+  assert requests[-1].url.path.endswith("/sendMessage" if late else "/sendRichMessage")
+  if late:
+    store.save(_chart(), ENTRY_IMAGE)
+    assert await _attach(dispatcher) is True
+    assert requests[-1].url.path.endswith("/editMessageText")
+  body = _uploaded_blocks(requests[-1], ENTRY_IMAGE)
+  assert all("Signal info:" not in block["text"] for block in body)
+  await writer.broadcast(_payload(action=SignalActionEnum.TP2))
+  store.save(_chart("exit"), EXIT_IMAGE)
+  cycle.expires_at = datetime.now(timezone.utc) - timedelta(days=4)
+  requests.clear()
+  if trigger == "midnight":
+    await dispatcher.collapse_expired_cycle(cycle.id)
+  elif trigger == "admin":
+    await dispatcher.clean_cycle(cycle.id, scope=BroadcastCleanScopeEnum.CLOSED)
+  else:
+    await dispatcher.dispatch(cycle.id)
+  [edit] = [
+    request
+    for request in requests
+    if request.headers["content-type"] == "application/json"
+  ]
+  assert edit.url.path.endswith("/editMessageText")
+  payload = json.loads(edit.content)
+  assert "rich_message" not in payload and "media" not in payload
+  assert payload["text"] == public.message == f"[CLOSED]Signal: {CYCLE_UXID}"
+  assert payload["message_id"] == public.message_id == "901"
+  assert payload["chat_id"] == "-200"
+  attachments = store.attached("XAUUSD", "strat", CYCLE_UXID)
+  assert "-200" not in attachments and attachments["-100"].startswith("rich:")
+  assert public.telegram_state == (
+    BroadcastTelegramStateEnum.CLEANED
+    if trigger == "admin"
+    else BroadcastTelegramStateEnum.EXPIRED
+  )
+  requests.clear()
+  assert await _attach(dispatcher) is True
+  assert not requests
+
+
+async def test_reopened_cycle_restores_chart_under_original_message_id(tmp_path):
+  writer, repo, store, dispatcher, channel = _setup(tmp_path, public="-200")
+  entry = store.save(_chart(), ENTRY_IMAGE)
+  await writer.broadcast(_payload())
+  cycle = _cycle_of(repo)
+  await dispatcher.dispatch(cycle.id)
+  message_id = repo.chats[cycle.id]["-200"].message_id
+  await writer.broadcast(_payload(action=SignalActionEnum.TP2))
+  cycle.expires_at = datetime.now(timezone.utc) - timedelta(days=1)
+  await dispatcher.collapse_expired_cycle(cycle.id)
+  assert "-200" not in store.attached("XAUUSD", "strat", CYCLE_UXID)
+  cycle.events.append(
+    {"action": "LONG", "source": "WORKERS", "reopen": True, "status": "RUNNING"}
+  )
+  cycle.status = BroadcastStatusEnum.RUNNING
+  cycle.expires_at = None
+  repo._append_log(cycle, "SIGNAL", {})
+  await dispatcher.dispatch(cycle.id)
+  [restored] = [edit for edit in channel.rich_edits if edit[0] == "-200"]
+  assert restored[1:3] == (message_id, ENTRY_IMAGE)
+  assert "LONG" in restored[3]
+  assert store.attached("XAUUSD", "strat", CYCLE_UXID)["-200"] == f"rich:{entry.name}"
+
+
+async def test_rich_edit_refusal_retries_same_chart_after_text_fallback(tmp_path):
+  writer, repo, store, dispatcher, channel = _setup(tmp_path)
+  entry = store.save(_chart(), ENTRY_IMAGE)
+  await writer.broadcast(_payload())
+  cycle = _cycle_of(repo)
+  await dispatcher.dispatch(cycle.id)
+  message_id = repo.chats[cycle.id]["-100"].message_id
+  retries = []
+  dispatcher.set_chart_retry(retries.append)
+  channel.rich_outcome = EditOutcome.FAILED
+  await writer.broadcast(_payload(action=SignalActionEnum.TP1))
+  await dispatcher.dispatch(cycle.id)
+  assert retries == [("XAUUSD", "strat", CYCLE_UXID)]
+  assert store.attached("XAUUSD", "strat", CYCLE_UXID) == {}
+  assert channel.edited[0][1] == message_id
+  assert "TP1" in channel.edited[0][2]
+  assert not channel.legacy_edits
+  channel.rich_outcome = EditOutcome.OK
+  assert await _attach(dispatcher) is True
+  assert channel.rich_edits[0] == channel.rich_edits[1]
+  assert store.attached("XAUUSD", "strat", CYCLE_UXID) == {"-100": f"rich:{entry.name}"}
+
+
+async def test_admin_clean_all_removes_open_rich_chart_but_keeps_legacy_photo(tmp_path):
+  writer, repo, store, dispatcher, channel = _setup(tmp_path, public="-200,-300")
+  entry = store.save(_chart(), ENTRY_IMAGE)
+  await writer.broadcast(_payload())
+  cycle = _cycle_of(repo)
+  await dispatcher.dispatch(cycle.id)
+  store.mark_attached("XAUUSD", "strat", CYCLE_UXID, "-300", entry.name)
+  await dispatcher.clean_cycle(cycle.id, scope=BroadcastCleanScopeEnum.ALL)
+  assert [edit[0] for edit in channel.edited] == ["-200"]
+  assert [edit[0] for edit in channel.caption_edits] == ["-300"]
+  assert (
+    channel.edited[0][2]
+    == channel.caption_edits[0][2]
+    == f"[CLOSED]Signal: {CYCLE_UXID}"
+  )
+  assert store.attached("XAUUSD", "strat", CYCLE_UXID) == {
+    "-100": f"rich:{entry.name}",
+    "-300": entry.name,
+  }
+
+
+async def test_missing_index_discovers_legacy_photo_and_replaces_only_its_media(
+  tmp_path, telegram_requests
+):
+  requests, answers = telegram_requests
+  writer, repo, store, dispatcher, _ = _setup(tmp_path, telegram=_notifier())
+  await writer.broadcast(_payload())
+  cycle = _cycle_of(repo)
+  await dispatcher.dispatch(cycle.id)
+  entry = store.save(_chart(), ENTRY_IMAGE)
+  answers.append(
+    httpx.Response(400, json={"description": "there is no text in the message to edit"})
+  )
+  assert await _attach(dispatcher) is True
+  assert requests[-2].url.path.endswith("/editMessageText")
+  assert requests[-1].url.path.endswith("/editMessageMedia")
+  assert store.attached("XAUUSD", "strat", CYCLE_UXID) == {"-100": entry.name}
+  await writer.broadcast(_payload(action=SignalActionEnum.TP1))
+  await dispatcher.dispatch(cycle.id)
+  assert any(request.url.path.endswith("/editMessageCaption") for request in requests)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "missing_id", "gateway"])
+async def test_unconfirmed_rich_send_never_posts_duplicate_text(
+  tmp_path, telegram_requests, failure
+):
+  requests, answers = telegram_requests
+  if failure == "missing_id":
+    answers.append(httpx.Response(200, json={"ok": True, "result": {}}))
+  elif failure == "gateway":
+    answers.append(httpx.Response(502))
+  else:
+    answers.append(httpx.ReadTimeout("No response"))
+  writer, repo, store, dispatcher, _ = _setup(tmp_path, telegram=_notifier())
+  store.save(_chart(), ENTRY_IMAGE)
+  await writer.broadcast(_payload())
+  cycle = _cycle_of(repo)
+  await dispatcher.dispatch(cycle.id)
+  await dispatcher.dispatch(cycle.id)
+  assert len(requests) == 1 and requests[0].url.path.endswith("/sendRichMessage")
+  assert (
+    repo.chats[cycle.id]["-100"].telegram_state
+    is BroadcastTelegramStateEnum.UNCONFIRMED
+  )
+
+
+async def test_notifier_posts_rich_blocks_and_can_still_replace_legacy_media(
+  telegram_requests,
+):
   requests, _ = telegram_requests
   notifier = _notifier()
   target = ChatTarget("-1002173777783", 924584)
 
-  sent = await notifier.send_photo(target, ENTRY_IMAGE, "<b>c</b>")
+  sent = await notifier.send_rich_message(target, ENTRY_IMAGE, "body")
   edited = await notifier.edit_photo(target, "901", EXIT_IMAGE, "closed")
 
   assert sent == SendResult(SendOutcome.OK, "901")
   assert edited is EditOutcome.OK
-  assert requests[0].url.path.endswith("/sendPhoto")
+  assert requests[0].url.path.endswith("/sendRichMessage")
   assert b"reply_parameters" not in requests[0].content
   assert b"924584" in requests[0].content
   assert requests[1].url.path.endswith("/editMessageMedia")
   assert b"attach://chart" in requests[1].content
-  assert b"<pre><b>c</b></pre>" in requests[0].content
+  assert b"attach://chart" in requests[0].content
   assert b"<pre>closed</pre>" in requests[1].content
+
+
+@pytest.mark.parametrize(
+  ("reason", "expected"),
+  [
+    ("message can't be edited", EditOutcome.FAILED),
+    ("message to edit not found", EditOutcome.MISSING),
+  ],
+)
+async def test_a_refused_edit_is_distinct_from_a_missing_message(
+  telegram_requests, reason, expected
+):
+  _, answers = telegram_requests
+  answers.extend(
+    httpx.Response(400, json={"ok": False, "description": reason}) for _ in range(3)
+  )
+  notifier = _notifier()
+  target = ChatTarget("-100")
+  assert await notifier.edit_message(target, "901", "body") is expected
+  assert await notifier.edit_caption(target, "901", "caption") is expected
+  assert await notifier.edit_photo(target, "901", EXIT_IMAGE, "body") is expected
 
 
 async def test_notifier_edits_a_caption(telegram_requests):

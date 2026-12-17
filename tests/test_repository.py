@@ -2013,6 +2013,46 @@ async def test_load_cycle_missing_returns_none(monkeypatch):
   assert await SqlAlchemyBroadcastMessageRepository().load_cycle(uuid.uuid4()) is None
 
 
+async def test_a_cycle_is_found_by_the_uxid_a_reader_quotes(monkeypatch):
+  """``/signal`` and ``/admin_signal`` have the uxid and nothing else."""
+  cycle = _cycle()
+  session = FakeSession(results=[[cycle], [], []])
+  _patch_session(monkeypatch, session)
+
+  view = await SqlAlchemyBroadcastMessageRepository().find_cycle_by_uxid("9F2C")
+
+  assert view is not None and view.message is cycle
+  sql = str(session.statements[0].compile(dialect=postgresql.dialect()))
+  assert "broadcast_messages.signal_uxid = " in sql
+  # Newest first: one uxid could in principle name two cycles of different
+  # symbols, and the one just copied out of a message is the latest.
+  assert 'ORDER BY broadcast_messages."createdAt" DESC' in sql
+  assert "LIMIT " in sql
+
+
+async def test_an_unknown_uxid_is_not_found(monkeypatch):
+  session = FakeSession(results=[[]])
+  _patch_session(monkeypatch, session)
+
+  found = await SqlAlchemyBroadcastMessageRepository().find_cycle_by_uxid("nope")
+
+  assert found is None
+
+
+async def test_a_uxid_lookup_that_cannot_run_is_raised(monkeypatch):
+  """A database outage must not read as "no such signal"."""
+
+  @contextlib.asynccontextmanager
+  async def broken():
+    raise RuntimeError("db down")
+    yield
+
+  monkeypatch.setattr(repo_mod._session, "get_session", broken)
+
+  with pytest.raises(RuntimeError):
+    await SqlAlchemyBroadcastMessageRepository().find_cycle_by_uxid("9F2C")
+
+
 # ── Worker executions ───────────────────────────────────────────────
 
 

@@ -26,6 +26,30 @@ class LinkRequest(BaseModel):
   telegram_user_id: int = Field(..., description="Telegram user id to bind.")
 
 
+class SignalResponse(BaseModel):
+  """One trade, shown back to a user who asked for it by its signal id.
+
+  The body is the **public** one: price, levels and the action timeline, the
+  same content the broadcast channel was given. What only the operator's copy
+  carries — the strategy name, the worker table, the raw payload, the chats the
+  trade went to — stays out of it, because this endpoint answers any linked
+  user.
+  """
+
+  signal_uxid: str
+  symbol: str
+  timeframe: Optional[str] = None
+  status: str = Field(..., description="Where the trade stands: RUNNING, TP1 or CLOSED")
+  latest_action: str = Field(..., description="The last action of the trade")
+  body: str = Field(
+    ...,
+    description=(
+      "The message body, re-rendered from the trade's stored events however it "
+      "ended — including a trade whose broadcast was cut down to one line"
+    ),
+  )
+
+
 class LinkedAccountResponse(BaseModel):
   """Account summary returned to the bot after linking / resolving a user.
 

@@ -434,7 +434,35 @@ async def test_broadcast_reply_threads_under_the_cycle_message(monkeypatch):
   assert payload["reply_to_message_id"] == "42"
   # A deleted cycle message must not swallow the notice with it.
   assert payload["allow_sending_without_reply"] is True
-  assert payload["text"] == "<pre>[CLOSED]\nTP2</pre>"
+  assert payload["text"] == "[CLOSED]\nTP2"
+
+
+@pytest.mark.parametrize(
+  "body",
+  [
+    "[CLOSED] TP2\nXAGUSD · M15 · LONG\nSignal: 9F2C4B7E18A3D605",
+    "[CLOSED]Signal: 9F2C4B7E18A3D605",
+    "[CLOSED]",
+    "[\U0001f3c1CLOSED]\n❌ SL",
+  ],
+  ids=["compact-body", "collapsed-line", "collapsed-without-id", "reply-notice"],
+)
+def test_a_closed_trade_s_short_body_is_not_boxed(body):
+  assert BroadcastNotifier.format_text(body) == body
+
+
+@pytest.mark.parametrize(
+  "body",
+  [
+    "[⏳RUNNING]\nLONG XAUUSD",
+    "[\U0001f3afTP1]\n\U0001f3af TP1",
+    "[\U0001f3c1CLOSED]\nLONG XAUUSD\n</pre>\n<pre>Actions:\nSL",
+    "LONG XAUUSD\nSignal: [CLOSED]",
+  ],
+  ids=["running", "tp1-notice", "closed-with-history", "closed-not-leading"],
+)
+def test_every_other_broadcast_body_keeps_its_box(body):
+  assert BroadcastNotifier.format_text(body) == f"<pre>{body}</pre>"
 
 
 async def test_broadcast_reply_carries_the_topic_id(monkeypatch):
@@ -454,9 +482,7 @@ async def test_broadcast_reply_reports_a_failure(monkeypatch):
   monkeypatch.setattr(ns.settings.telegram, "ENABLED", True)
   monkeypatch.setattr(ns.settings.telegram, "BOT_TOKEN", "tok")
   sent = []
-  monkeypatch.setattr(
-    httpx, "AsyncClient", _client_recorder(sent, status_code=429)
-  )
+  monkeypatch.setattr(httpx, "AsyncClient", _client_recorder(sent, status_code=429))
 
   notifier = BroadcastNotifier()
   outcome = await notifier.reply_message(ChatTarget("-100111"), "42", "TP1")
@@ -702,7 +728,7 @@ async def test_calls_inside_the_cooldown_never_reach_telegram(
   assert await notifier.edit_message(target, "42", "body") is EditOutcome.FAILED
   assert await notifier.edit_caption(target, "42", "body") is EditOutcome.FAILED
   assert await notifier.edit_photo(target, "42", b"png", "body") is EditOutcome.FAILED
-  assert (await notifier.send_photo(target, b"png", "body")).outcome is (
+  assert (await notifier.send_rich_message(target, b"png", "body")).outcome is (
     SendOutcome.FAILED
   )
   assert len(sent) == 1

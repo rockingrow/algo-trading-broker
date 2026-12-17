@@ -4,12 +4,12 @@ broker/services/chart_service.py — QTE's position charts, attached to the broa
 QTE draws a candlestick picture of each cycle and publishes it on core NATS
 ``CHARTS.<strategy>`` (``broker/schemas/chart_schema.py``): one at the
 **entry**, one at the **close**. The broker puts that picture *inside* the
-cycle's broadcast message — PRIVATE and PUBLIC chats alike — rather than
-under it: the message turns from text into a photo whose caption is the
-cycle's body, and at the close the photo is swapped for the exit picture.
+cycle's broadcast message in both PRIVATE and PUBLIC chats. New charts are
+photo blocks in Rich Messages, so the broker can remove them on expiry.
+Older photo messages still use captions and media replacement.
 
-**The dispatcher is the only writer of a message.** ``editMessageMedia``
-replaces the caption together with the picture, so a chart edit made from here
+**The dispatcher is the only writer of a message.** A chart edit also
+replaces the body, so a chart edit made from here
 could put back a body older than the TP1 the dispatcher has just rendered.
 This module therefore never calls Telegram: :class:`PositionChartConsumer`
 stores the picture and asks ``BroadcastDispatcher.attach_chart`` to apply it,
@@ -17,7 +17,7 @@ under the same per-cycle lock every body edit takes. The dispatcher also reads
 the store on every pass, so:
 
 * a chart that arrives **before** its broadcast message needs no wait — the
-  cycle's first send posts the photo with the body as caption;
+  cycle's first send posts the chart and body together;
 * a message whose chart could not be attached (Telegram refused) gets it on
   the next pass, and :class:`PositionChartConsumer` retries meanwhile.
 
@@ -77,6 +77,8 @@ _UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 #: without the index saying which one — the index file was lost. Never a real
 #: file name, so the next chart is still attached.
 UNKNOWN_ATTACHMENT = "?"
+# Older indexes store bare file names. A colon cannot occur in a chart name.
+RICH_ATTACHMENT_PREFIX = "rich:"
 ChartRetry = Callable[[tuple[str, str, str]], None]
 
 
@@ -86,6 +88,13 @@ class ChartImage:
 
   name: str
   png: bytes
+
+  @property
+  def rich_attachment(self) -> str:
+    return RICH_ATTACHMENT_PREFIX + self.name
+
+  def is_attached(self, attachment: str | None) -> bool:
+    return attachment in (self.name, self.rich_attachment)
 
 
 def _matches_close(picture: dict, event: dict) -> bool:
@@ -294,7 +303,7 @@ class ChartStore:
       return None
 
   def attached(self, symbol: str, strategy: str, signal_uxid: str) -> dict[str, str]:
-    """``chat_id`` (as stored on the chat row) → the picture its message carries."""
+    """Per-chat chart names, prefixed with ``rich:`` for removable photo blocks."""
     with self._lock:
       index = self._read(symbol, strategy, signal_uxid)
     attached = index.get("attached")

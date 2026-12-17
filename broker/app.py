@@ -156,7 +156,7 @@ async def lifespan(app: FastAPI):
     # Before the producers, so it stops after them: the sweeper's last pass
     # drains anything they wrote to the broadcast log on their way out.
     await _start(stack, broadcast_dispatcher)
-    # After the dispatcher, so it stops before it: the nightly deletion of
+    # After the dispatcher, so it stops before it: the nightly collapse of
     # closed messages goes through the dispatcher's per-cycle lock.
     await _start(
       stack,
@@ -166,7 +166,7 @@ async def lifespan(app: FastAPI):
         dispatcher=broadcast_dispatcher,
       ),
     )
-    # Same reason for the order: an operator's clean run deletes through the
+    # Same reason for the order: an operator's clean run edits through the
     # dispatcher.
     broadcast_cleaner = BroadcastCleanService(
       repository=SqlAlchemyBroadcastMessageRepository(),

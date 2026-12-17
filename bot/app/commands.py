@@ -29,6 +29,7 @@ USER_COMMANDS = [
   BotCommand(command="prevent", description="Block new orders"),
   BotCommand(command="allow", description="Allow new orders"),
   BotCommand(command="maxorders", description="Max open positions"),
+  BotCommand(command="signal", description="Show a signal by its id"),
   BotCommand(command="myaccounts", description="List linked accounts"),
   BotCommand(command="link", description="Add another account"),
   BotCommand(command="switch", description="Change active account"),
@@ -89,14 +90,15 @@ ADMIN_EXTRA_COMMANDS = [
     description="[ADMIN] Public broadcast reply notify",
   ),
   BotCommand(
-    command="admin_closed_expiry", description="[ADMIN] Delete closed broadcasts"
+    command="admin_closed_expiry", description="[ADMIN] Collapse closed broadcasts"
   ),
   BotCommand(
-    command="admin_closed_ttl", description="[ADMIN] Closed broadcast lifetime"
+    command="admin_closed_ttl", description="[ADMIN] Closed broadcast full-body time"
   ),
   BotCommand(
-    command="admin_clean_signals", description="[ADMIN] Delete signal messages"
+    command="admin_clean_signals", description="[ADMIN] Collapse signal messages"
   ),
+  BotCommand(command="admin_signal", description="[ADMIN] Find a signal's messages"),
   BotCommand(command="admin_linkaccount", description="[ADMIN] Link a Telegram user"),
   BotCommand(command="admin_invite_url", description="[ADMIN] One-tap invite link"),
 ]

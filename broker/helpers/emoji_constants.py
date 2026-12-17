@@ -14,11 +14,11 @@ import emoji
 LONG: str = emoji.emojize(":green_square:")  # 🟩
 SHORT: str = emoji.emojize(":red_square:")  # 🟥
 TP1: str = emoji.emojize(":bullseye:")  # 🎯
-TP2: str = emoji.emojize(":rocket:")  # 🚀
+TP2: str = emoji.emojize(":check_mark_button:")  # ✅
 # A single-target trade's one target: the same full exit as TP2, the same glyph.
-TP: str = emoji.emojize(":rocket:")  # 🚀
+TP: str = emoji.emojize(":check_mark_button:")  # ✅
 R_SL: str = emoji.emojize(":shield:")  # 🛡️
-SL: str = emoji.emojize(":hollow_red_circle:")  # ⭕
+SL: str = emoji.emojize(":cross_mark:")  # ❌
 FLAT: str = emoji.emojize(":white_flag:")  # 🏳️
 DEFAULT_SIGNAL: str = emoji.emojize(":satellite_antenna:")  # 📡
 BAR_CHART: str = emoji.emojize(":bar_chart:")  # 📊

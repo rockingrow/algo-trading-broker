@@ -152,7 +152,7 @@ def _format_entry_block(event: dict) -> str:
   lines = []
   if event.get("price") is not None:
     lines.append(f"Price: {format_number(event.get('price'))}")
-    
+
   qty_risk = []
   if event.get("quantity") is not None:
     qty_risk.append(f"Quantity: {format_number(event.get('quantity'))}")
@@ -160,14 +160,14 @@ def _format_entry_block(event: dict) -> str:
     qty_risk.append(f"Risk: {format_number(event.get('risk_percent'))}%")
   if qty_risk:
     lines.append(" | ".join(qty_risk))
-    
+
   levels = []
   for name, key in (("SL", "sl"), ("TP", "tp"), ("TP1", "tp1"), ("TP2", "tp2")):
     if event.get(key) is not None:
       levels.append(f"{name}: {format_number(event.get(key))}")
   if levels:
     lines.append(" | ".join(levels))
-    
+
   return "\n".join(lines)
 
 
@@ -177,7 +177,7 @@ def _format_action_block(event: dict, *, timezone_offset: str | None) -> str:
   icon = action_to_emoji(action) if action is not None else em.DEFAULT_SIGNAL
 
   lines = [f"{icon} {label}"]
-  
+
   qty_risk = []
   if event.get("price") is not None:
     qty_risk.append(f"Price: {format_number(event.get('price'))}")
@@ -187,7 +187,7 @@ def _format_action_block(event: dict, *, timezone_offset: str | None) -> str:
     qty_risk.append(f"Risk: {format_number(event.get('risk_percent'))}%")
   if qty_risk:
     lines.append(" | ".join(qty_risk))
-    
+
   stamp = _event_time(event.get("timestamp"), timezone_offset)
   attempt = event.get("attempt")
   if stamp:
@@ -195,7 +195,7 @@ def _format_action_block(event: dict, *, timezone_offset: str | None) -> str:
     if attempt:
       time_line += f" {em.CYCLE_RETRY} attempt {attempt}"
     lines.append(time_line)
-    
+
   return "\n".join(lines)
 
 
@@ -214,7 +214,7 @@ def worker_label(worker) -> str:
     masked = f"****{account_id[-4:]}"
   else:
     masked = account_id or "?"
-    
+
   gateway = getattr(worker, "gateway", None)
   if not gateway:
     market = getattr(worker, "market", None)
@@ -274,8 +274,33 @@ def _recorded_entry(events: list[dict]) -> dict | None:
   )
 
 
+def format_collapsed_body(record) -> str:
+  """The one line a collapsed message is cut down to.
+
+  A closed trade's message does not stay in the channel in full: once its time
+  to live has passed — or an operator asks for it — the body is edited down to
+  the single line that still identifies the trade::
+
+      [CLOSED]Signal: 4330216F2E02A8B9
+
+  Editing, not deleting, because Telegram only lets a bot delete a message for
+  48 hours after it was posted and a closed trade's message is collapsed days
+  later. An edit has no such deadline, so this works whatever the message's age
+  — which is the whole reason the flow is an edit.
+
+  This line replaces the entire Rich Message, chart included. It also fits
+  the caption of a legacy photo, where Telegram keeps the picture.
+  """
+  if not record.signal_uxid:
+    return f"[{BroadcastStatusEnum.CLOSED.value}]"
+  return (
+    f"[{BroadcastStatusEnum.CLOSED.value}]"
+    f"Signal: {html.escape(str(record.signal_uxid))}"
+  )
+
+
 def _format_closed_body(record, events: list[dict], entry: dict) -> str:
-  """The body of a closed cycle whose message is waiting to be deleted.
+  """The body of a closed cycle whose message is waiting to be collapsed.
 
   Once the trade is over the timeline, the settings and the worker table are
   history nobody acts on, so the message is cut to what identifies the trade
@@ -336,13 +361,20 @@ def format_broadcast_message(
   include_flags: bool = True,
   include_workers: bool = True,
   max_actions: int | None = None,
+  compact_closed: bool = True,
 ) -> str:
   """The cycle's broadcast body, re-rendered whole from its stored events.
 
   A closed cycle with an ``expires_at`` renders as the compact closed body
-  instead (:func:`_format_closed_body`), whatever the options say — unless its
-  entry was never recorded, in which case the compact body would be all dashes
-  and the close's own price, the only one there is, would be lost.
+  instead (:func:`_format_closed_body`), whatever the other options say — unless
+  its entry was never recorded, in which case the compact body would be all
+  dashes and the close's own price, the only one there is, would be lost.
+
+  ``compact_closed=False`` turns that shortcut off and renders the position and
+  action boxes however the trade ended. It is for showing a trade back to
+  somebody who asked for it by its id (``/signal``): the channel's own copy is
+  cut down on purpose, and what they are asking for is the detail it no longer
+  carries.
 
   ``include_flags``, ``include_workers`` and ``max_actions`` exist for
   :func:`format_broadcast_caption`, which sheds parts of the body to fit a
@@ -364,7 +396,8 @@ def format_broadcast_message(
     status = merge_status(status, _status_through(events, len(events) - 1, status))
 
   if (
-    status == BroadcastStatusEnum.CLOSED
+    compact_closed
+    and status == BroadcastStatusEnum.CLOSED
     and getattr(record, "expires_at", None) is not None
   ):
     entry = _recorded_entry(events)
@@ -376,7 +409,9 @@ def format_broadcast_message(
 
   entry_event = events[0] if events else {}
   entry_action = _event_action(entry_event) if entry_event else None
-  entry_icon = action_to_emoji(entry_action) if entry_action is not None else em.DEFAULT_SIGNAL
+  entry_icon = (
+    action_to_emoji(entry_action) if entry_action is not None else em.DEFAULT_SIGNAL
+  )
   entry_label = _enum_value(entry_event.get("action")) if entry_event else ""
 
   # Box 1: Position
@@ -481,9 +516,8 @@ def format_broadcast_caption(
 ) -> str:
   """The broadcast body cut down to fit a photo caption.
 
-  A message that carries its chart is a photo, and a photo caption holds 1024
-  characters where a text message holds 4096 — and a photo can never become
-  text again, so every later edit has to fit as well. Parts are shed in order
+  Legacy Telegram photos have a 1024-character caption budget. New chart
+  broadcasts carry their full body in rich blocks. Parts are shed in order
   of how little a channel reader loses: the raw dump, the worker table, the
   settings line, then the oldest actions (the newest stay). Each step drops
   whole ``<pre>`` boxes or whole blocks, so the HTML stays valid.

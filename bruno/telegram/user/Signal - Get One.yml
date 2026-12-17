@@ -1,0 +1,15 @@
+info:
+  name: Signal - Get One
+  type: http
+  seq: 14
+
+http:
+  method: GET
+  url: "{{url}}/v1/telegram/{{process.env.telegram_user_id}}/signals/4330216F2E02A8B9"
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

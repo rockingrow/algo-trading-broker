@@ -38,6 +38,7 @@ from broker.services.broadcast_service import (
 )
 from broker.services.chart_service import ChartStore
 from broker.services.notification_service import TelegramNotification
+from broker.services.signal_lookup_service import SignalLookupService
 from broker.services.signal_processing_service import (
   DeferredEnqueuer,
   SignalProcessingService,
@@ -71,6 +72,20 @@ def get_trade_notification_repository() -> TradeNotificationRepository:
 
 def get_broadcast_message_repository() -> BroadcastMessageRepository:
   return SqlAlchemyBroadcastMessageRepository()
+
+
+def get_signal_lookup(
+  setting_repository: SettingRepository = Depends(get_setting_repository),
+) -> SignalLookupService:
+  """Reads a trade back by its ``signal_uxid``, for ``/signal`` and friends.
+
+  Request-scoped and stateless: it only reads, so it needs none of the locks
+  or the single-run state the broadcast services hold on app.state.
+  """
+  return SignalLookupService(
+    repository=get_broadcast_message_repository(),
+    setting_repository=setting_repository,
+  )
 
 
 def make_signal_broadcaster() -> SignalBroadcastService:
@@ -121,7 +136,8 @@ def make_signals_notifier(setting_repository: SettingRepository) -> Notifier:
   ``Depends``.
   """
   return TelegramNotification(
-    chat_id=settings.telegram.PRIVATE_BROADCAST_CHAT_IDS or settings.telegram.BROKER_LOG_CHAT_IDS,
+    chat_id=settings.telegram.PRIVATE_BROADCAST_CHAT_IDS
+    or settings.telegram.BROKER_LOG_CHAT_IDS,
     setting_repository=setting_repository,
   )
 
@@ -146,7 +162,7 @@ def get_publisher(request: Request) -> SignalPublisher:
 def get_broadcast_cleaner(request: Request) -> BroadcastCleanService:
   """The clean-run service created during app startup and stored on app.state.
 
-  One per process: it holds the run in progress, and deletes through the
+  One per process: it holds the run in progress, and edits through the
   dispatcher that owns the per-cycle locks.
   """
   cleaner = getattr(request.app.state, "broadcast_cleaner", None)
