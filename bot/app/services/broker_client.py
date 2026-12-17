@@ -24,7 +24,7 @@ don't have to be reviewed against the other's surface.
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 import httpx
 
@@ -35,6 +35,19 @@ log = get_logger(__name__)
 
 class Endpoint(StrEnum):
   """Marker base for per-client endpoint enums (values are path templates)."""
+
+
+class CleanStart(NamedTuple):
+  """What came of asking the broker to start a clean run."""
+
+  run: Optional[dict[str, Any]]
+  #: Why there is no run: one is already going, Telegram is off, the broker
+  #: could not be reached.
+  reason: Optional[str] = None
+  #: True when a run may have started all the same — the request reached the
+  #: broker and only the answer went missing. Deleting cannot be undone, so
+  #: that is never reported as nothing having happened.
+  unsure: bool = False
 
 
 class BrokerClient:
@@ -399,6 +412,10 @@ class BrokerClientAdmin(BrokerClient):
     PUBLIC_BROADCAST_CHAT_IDS = "settings/public-broadcast-chat-ids"
     PRIVATE_REPLY_NOTIFY = "settings/private-reply-notify"
     PUBLIC_REPLY_NOTIFY = "settings/public-reply-notify"
+    CLOSED_MESSAGE_EXPIRY = "settings/closed-message-expiry"
+    CLOSED_MESSAGE_TTL = "settings/closed-message-ttl"
+    BROADCAST_MESSAGES = "broadcast-messages"
+    BROADCAST_MESSAGES_CLEAN = "broadcast-messages/clean"
 
   async def admin_list_accounts(self) -> Optional[list[dict[str, Any]]]:
     """All trading accounts (includes link_token + linked_user_ids)."""
@@ -630,6 +647,82 @@ class BrokerClientAdmin(BrokerClient):
         json={"enabled": enabled},
       )
     )
+
+  async def get_closed_message_expiry(self) -> Optional[dict[str, Any]]:
+    """GET /admin/settings/closed-message-expiry — whether the broadcast message
+    of a closed trade is cut down and deleted after its TTL."""
+    return self._json_or_none(
+      await self._request("GET", self._path(self.ENDPOINTS.CLOSED_MESSAGE_EXPIRY))
+    )
+
+  async def set_closed_message_expiry(self, enabled: bool) -> Optional[dict[str, Any]]:
+    """POST /admin/settings/closed-message-expiry."""
+    return self._json_or_none(
+      await self._request(
+        "POST",
+        self._path(self.ENDPOINTS.CLOSED_MESSAGE_EXPIRY),
+        json={"enabled": enabled},
+      )
+    )
+
+  async def get_closed_message_ttl(self) -> Optional[dict[str, Any]]:
+    """GET /admin/settings/closed-message-ttl — seconds a closed message is kept."""
+    return self._json_or_none(
+      await self._request("GET", self._path(self.ENDPOINTS.CLOSED_MESSAGE_TTL))
+    )
+
+  async def set_closed_message_ttl(self, seconds: int) -> Optional[dict[str, Any]]:
+    """POST /admin/settings/closed-message-ttl."""
+    return self._json_or_none(
+      await self._request(
+        "POST",
+        self._path(self.ENDPOINTS.CLOSED_MESSAGE_TTL),
+        json={"seconds": seconds},
+      )
+    )
+
+  async def get_broadcast_messages(self) -> Optional[dict[str, Any]]:
+    """GET /admin/broadcast-messages — how many signal messages are still on
+    Telegram per scope, and how the latest clean run is doing."""
+    return self._json_or_none(
+      await self._request("GET", self._path(self.ENDPOINTS.BROADCAST_MESSAGES))
+    )
+
+  async def start_broadcast_clean(
+    self, scope: str, created_before: Optional[str] = None
+  ) -> CleanStart:
+    """POST /admin/broadcast-messages/clean — the run, or why there is none.
+
+    *created_before* is the ``counted_at`` of the overview the operator was
+    shown, so the run deletes what was counted there and nothing broadcast
+    since.
+
+    Not through ``_request``, which folds every refusal into ``None``, for two
+    reasons. A 409 says whether a run is already going or Telegram is off, and
+    the admin needs to know which. And a request that reached the broker but
+    whose answer did not must not be reported as a run that never started: the
+    deleting may be under way, and it cannot be undone.
+    """
+    path = self._url(self._path(self.ENDPOINTS.BROADCAST_MESSAGES_CLEAN))
+    payload: dict[str, Any] = {"scope": scope}
+    if created_before:
+      payload["created_before"] = created_before
+    try:
+      resp = await self._client.post(path, json=payload)
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+      log.error("Broker request POST %s never connected: %s", path, exc)
+      return CleanStart(None, "the broker could not be reached")
+    except httpx.HTTPError as exc:
+      # It went out; only the answer is missing — a read timeout, a connection
+      # dropped mid-reply. The broker may well be deleting right now.
+      log.error("Broker request POST %s got no answer: %s", path, exc)
+      return CleanStart(None, "the broker did not answer in time", unsure=True)
+    if resp.status_code < 400:
+      return CleanStart(resp.json())
+    log.error("Broker POST %s returned %s: %s", path, resp.status_code, resp.text)
+    if resp.status_code == 409:
+      return CleanStart(None, str(resp.json().get("detail") or "the broker refused"))
+    return CleanStart(None, f"the broker answered {resp.status_code}")
 
   async def get_public_reply_notify(self) -> Optional[dict[str, Any]]:
     """Whether public broadcast events currently get a reply notice under

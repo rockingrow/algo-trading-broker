@@ -88,6 +88,15 @@ ADMIN_EXTRA_COMMANDS = [
     command="admin_public_reply_notify",
     description="[ADMIN] Public broadcast reply notify",
   ),
+  BotCommand(
+    command="admin_closed_expiry", description="[ADMIN] Delete closed broadcasts"
+  ),
+  BotCommand(
+    command="admin_closed_ttl", description="[ADMIN] Closed broadcast lifetime"
+  ),
+  BotCommand(
+    command="admin_clean_signals", description="[ADMIN] Delete signal messages"
+  ),
   BotCommand(command="admin_linkaccount", description="[ADMIN] Link a Telegram user"),
   BotCommand(command="admin_invite_url", description="[ADMIN] One-tap invite link"),
 ]

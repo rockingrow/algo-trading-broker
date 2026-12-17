@@ -17,6 +17,7 @@ from sqlalchemy import (
   DateTime,
   Enum,
   ForeignKey,
+  Index,
   Numeric,
   String,
   Text,
@@ -33,6 +34,7 @@ from broker.schemas.core import (
   BroadcastLogKindEnum,
   BroadcastLogStatusEnum,
   BroadcastStatusEnum,
+  BroadcastTelegramStateEnum,
   SignalActionEnum,
   SignalStatusEnum,
 )
@@ -487,6 +489,12 @@ class BroadcastMessage(Base):
       "signal_uxid",
       name="uq_broadcast_messages_symbol_strategy_signal_uxid",
     ),
+    # Partial: the nightly deletion job only ever looks for rows that have one.
+    Index(
+      "ix_broadcast_messages_expires_at",
+      "expires_at",
+      postgresql_where=text("expires_at IS NOT NULL"),
+    ),
   )
 
   strategy: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
@@ -529,6 +537,31 @@ class BroadcastMessage(Base):
   # When the cycle was last pushed to Telegram (sent or edited), regardless of
   # whether any individual chat send succeeded.
   last_broadcast_at: Mapped[datetime | None] = mapped_column(
+    DateTime(timezone=True), nullable=True
+  )
+
+  # When the closed cycle's Telegram messages become due for deletion. Stamped
+  # in the transaction that closes the cycle, cleared if the cycle is reopened.
+  # NULL means never: the cycle is still open, it closed while the feature was
+  # off, or it closed before the feature existed. A closed cycle that has one
+  # also renders as the compact closed body.
+  expires_at: Mapped[datetime | None] = mapped_column(
+    DateTime(timezone=True), nullable=True
+  )
+  # When Telegram first refused to delete one of the cycle's messages. The
+  # deletion job gives the cycle up some days after this. Not counted from
+  # ``expires_at`` or from the first try: a deadline can pass by weeks while the
+  # feature is switched off, and a timeout or a rate limit is no reason to stop.
+  delete_first_refused_at: Mapped[datetime | None] = mapped_column(
+    DateTime(timezone=True), nullable=True
+  )
+  # When an operator asked for this cycle to be taken off Telegram. Stamped
+  # *before* the first delete call, which is the point: from then on the cycle
+  # is only ever corrected, never posted again, so a delete Telegram carried out
+  # without answering cannot be followed by a fresh message. It stays set
+  # whatever becomes of the individual messages — including a reopen — because
+  # an operator asking for a trade to go is not something a later event undoes.
+  cleaned_at: Mapped[datetime | None] = mapped_column(
     DateTime(timezone=True), nullable=True
   )
 
@@ -598,6 +631,29 @@ class BroadcastMessageChat(Base):
   # current event count on the next delivery so an in-flight cycle does not
   # suddenly announce its whole history at once.
   notified_event_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+  # Ids of the reply notices posted under this chat's message. They are kept
+  # for one reader: the deletion of an expired cycle, which has to take the
+  # replies with the message or leave them pointing at nothing.
+  notice_message_ids: Mapped[list] = mapped_column(
+    JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+  )
+  # Whether this chat's message is on Telegram: posted, never posted, or
+  # deleted and by whom. See ``BroadcastTelegramStateEnum``.
+  telegram_state: Mapped[BroadcastTelegramStateEnum] = mapped_column(
+    Enum(BroadcastTelegramStateEnum),
+    nullable=False,
+    default=BroadcastTelegramStateEnum.NOT_SENT,
+    server_default=BroadcastTelegramStateEnum.NOT_SENT.value,
+  )
+  # When this chat's message was deleted *by the broker*. After an expiry the
+  # chat is finished (no edit, no re-send, no notice) unless the cycle is
+  # reopened; ``notified_event_count`` then says which reopen is new to it.
+  # After an operator's clean run it is finished for good
+  # (``BroadcastMessage.cleaned_at``). NULL for a message deleted by hand, which
+  # the broker only ever learns about from a failed edit (``GONE``).
+  deleted_at: Mapped[datetime | None] = mapped_column(
+    DateTime(timezone=True), nullable=True
+  )
   # Last delivery error for this chat (e.g. "bot was kicked"), for debugging a
   # channel that silently stopped updating. Cleared on the next success.
   last_error: Mapped[str | None] = mapped_column(String(255), nullable=True)

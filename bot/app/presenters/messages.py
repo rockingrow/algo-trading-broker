@@ -497,9 +497,120 @@ class AdminMessages:
     "/admin_public_chats — Public broadcast chats\n"
     "/admin_private_reply_notify — Toggle private broadcast reply notify\n"
     "/admin_public_reply_notify — Toggle public broadcast reply notify\n"
+    "/admin_closed_expiry — Toggle deleting closed broadcast messages\n"
+    "/admin_closed_ttl — Set how long a closed broadcast message is kept\n"
+    "/admin_clean_signals — Delete signal messages from the broadcast chats\n"
     "/admin_linkaccount — Link a Telegram user to an account\n"
     "/admin_invite_url — One-tap invite link for an account"
   )
+
+  @staticmethod
+  def format_clean_overview(overview: dict[str, Any]) -> str:
+    """What is still on Telegram per scope, above the scope buttons."""
+    scopes = overview.get("scopes") or {}
+    lines = [
+      f"{emojis.BROOM} <b>Delete signal messages</b>",
+      "",
+      "Still in the broadcast chats:",
+    ]
+    for scope in ("CLOSED", "ALL"):
+      counts = scopes.get(scope) or {}
+      lines.append(
+        f"{scope}: <b>{counts.get('messages', 0)}</b> message(s) "
+        f"of {counts.get('trades', 0)} trade(s)"
+      )
+    unconfirmed = (scopes.get("ALL") or {}).get("unconfirmed", 0)
+    if unconfirmed:
+      lines += [
+        "",
+        f"{unconfirmed} more may be posted without Telegram ever confirming them. "
+        "Those can't be deleted from here; remove them by hand.",
+      ]
+    lines += ["", "Pick what to delete."]
+    return "\n".join(lines)
+
+  @staticmethod
+  def format_clean_confirm(
+    scope: str, counts: dict[str, Any], trades_per_run: int = 0
+  ) -> str:
+    """The question asked before a clean run starts."""
+    trades = {
+      "ALL": "trade(s), running and closed",
+      "CLOSED": "closed trade(s)",
+    }[scope]
+    in_scope = counts.get("trades", 0)
+    capped = bool(trades_per_run and in_scope > trades_per_run)
+    # The question names what this run deletes, not what is in Telegram: a
+    # headline counting every message when only the oldest few hundred trades
+    # go is a number nobody agreed to. The totals follow, under the cap.
+    asked = (
+      f"{emojis.WARNING} Delete the messages of the oldest "
+      f"<b>{trades_per_run}</b> {trades}, from every broadcast chat, private "
+      "and public?"
+      if capped
+      else f"{emojis.WARNING} Delete <b>{counts.get('messages', 0)}</b> "
+      f"message(s) of <b>{in_scope}</b> {trades}, from every broadcast chat, "
+      "private and public?"
+    )
+    lines = [
+      asked,
+      "",
+      "This can't be undone, and nothing more will be posted about these trades. "
+      "Only messages are deleted: no position is closed, and new trades are "
+      "broadcast as usual.",
+    ]
+    if capped:
+      # Said before the tap, not after.
+      lines += [
+        "",
+        f"<b>{in_scope}</b> {trades} with <b>{counts.get('messages', 0)}</b> "
+        f"message(s) are in scope, so this run takes the oldest "
+        f"<b>{trades_per_run}</b> and has to be run again for the rest.",
+      ]
+    if scope == "ALL":
+      # The only scope that reaches a live trade, so it says what that costs.
+      lines += [
+        "",
+        f"{emojis.WARNING} Trades that are still running are included: their "
+        "messages stop updating, and their TP or close is never posted.",
+      ]
+    return "\n".join(lines)
+
+  @staticmethod
+  def format_clean_run(run: dict[str, Any]) -> str:
+    """How a clean run stands, or how it ended."""
+    state = str(run.get("state"))
+    header = {
+      "RUNNING": f"{emojis.PENDING} <b>Deleting signal messages…</b>",
+      "FINISHED": f"{emojis.CHECK} <b>Signal messages deleted</b>",
+      "FAILED": f"{emojis.CROSS} <b>The clean stopped early</b>",
+      "STOPPED": f"{emojis.WARNING} <b>The clean was interrupted</b>",
+    }.get(state, f"{emojis.BROOM} <b>Clean: {_esc(state)}</b>")
+    failed = run.get("failed", 0)
+    lines = [
+      header,
+      f"Scope: <code>{_esc(run.get('scope'))}</code>",
+      f"Trades: <b>{run.get('processed', 0)}/{run.get('trades', 0)}</b>",
+      f"Deleted: <b>{run.get('deleted', 0)}</b> message(s)",
+    ]
+    if run.get("refused"):
+      lines.append(
+        f"Refused by Telegram: <b>{run['refused']}</b> trade(s). Check that the "
+        "broadcast bot is an admin with the Delete messages right."
+      )
+    if failed:
+      lines.append(f"Failed: <b>{failed}</b> trade(s)")
+    if run.get("capped"):
+      lines.append(
+        f"This run took the oldest <b>{run.get('trades', 0)}</b> trade(s) only."
+      )
+    if (
+      state in ("FAILED", "STOPPED")
+      or run.get("capped")
+      or (state == "FINISHED" and failed)
+    ):
+      lines += ["", "Run /admin_clean_signals again to delete the rest."]
+    return "\n".join(lines)
 
   @staticmethod
   def format_magic_map_prompt(current_value: Optional[str]) -> str:

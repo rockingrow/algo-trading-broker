@@ -174,6 +174,9 @@ The handlers also still accept the old un-prefixed names (`/accounts`, `/rotate`
 | `/admin_public_chats` | View + replace the chats the **public** signal broadcast goes to (comma-separated; `-` turns it off) | `GET` + `POST /admin/settings/public-broadcast-chat-ids` |
 | `/admin_private_reply_notify [enable\|disable]` | View, or set whether the **private** broadcast posts a reply notice on each new action (default enabled) | `GET` + `POST /admin/settings/private-reply-notify` |
 | `/admin_public_reply_notify [enable\|disable]` | View, or set whether the **public** broadcast posts a reply notice on each new action (default enabled) | `GET` + `POST /admin/settings/public-reply-notify` |
+| `/admin_closed_expiry [enable\|disable]` | View, or set whether the broadcast message of a closed trade is shortened and later deleted (default enabled) | `GET` + `POST /admin/settings/closed-message-expiry` |
+| `/admin_closed_ttl [seconds]` | View, or set how many seconds a closed trade's broadcast message is kept before the nightly job deletes it (default `259200`, 3 days) | `GET` + `POST /admin/settings/closed-message-ttl` |
+| `/admin_clean_signals` | Delete the signal messages still in the broadcast chats: pick **Only CLOSED** or **All** (which reaches the running trades too, and says so), confirm, then follow the run with **Refresh**. One run takes the oldest 500 trades — the confirmation says when there are more, and the progress message asks to run it again. Cannot be undone; nothing more is posted about the cleaned trades | `GET /admin/broadcast-messages`, `POST /admin/broadcast-messages/clean` |
 
 ### Link-token semantics
 

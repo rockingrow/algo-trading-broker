@@ -104,6 +104,7 @@ def recorder(monkeypatch) -> Recorder:
     "PositionChartConsumer",
     "SignalWorker",
     "SignalRetryJob",
+    "BroadcastExpiryJob",
   ):
     monkeypatch.setattr(app_module, name, _service_class(recorder, name))
   return recorder
@@ -118,6 +119,7 @@ async def test_services_stop_in_reverse_start_order(recorder):
   assert stops == list(reversed(starts))
   # The contract the order encodes.
   assert stops.index("SignalWorker") < stops.index("broadcast_dispatcher")
+  assert stops.index("BroadcastExpiryJob") < stops.index("broadcast_dispatcher")
   assert stops.index("TradeEventConsumer") < stops.index("TradeCardService")
   assert stops.index("DeferredEnqueuer") < stops.index("nats")
   assert stops[-1] == "db"

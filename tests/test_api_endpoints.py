@@ -16,6 +16,8 @@ from fastapi.testclient import TestClient
 
 from broker.app import install_webhook_connection_close
 from broker.constants import (
+  CLOSED_MESSAGE_EXPIRY_KEY,
+  CLOSED_MESSAGE_TTL_KEY,
   CRYPTO_ALLOWED_SYMBOL_KEY,
   CRYPTO_MAX_LEVERAGE_KEY,
   DEFAULT_MAX_OPEN_ORDERS,
@@ -28,9 +30,11 @@ from broker.constants import (
   STRATEGY_MAGIC_MAP_KEY,
 )
 from broker.db.models import Account, Trade
+from broker.interfaces.db_protocol import TelegramMessageCount
 from broker.providers import (
   get_account_repository,
   get_admin_notifier,
+  get_broadcast_cleaner,
   get_publisher,
   get_setting_repository,
   get_signal_broadcaster,
@@ -44,9 +48,18 @@ from broker.schemas.account_schema import (
   MarketTypeEnum,
   compose_worker_id,
 )
-from broker.schemas.core import SignalActionEnum
+from broker.schemas.core import (
+  BroadcastCleanRunStateEnum,
+  BroadcastCleanScopeEnum,
+  SignalActionEnum,
+)
 from broker.schemas.publisher_schema import SystemActionEnum
 from broker.security.ensure_api_key import ensure_api_key
+from broker.services.broadcast_clean_service import (
+  CleanInProgressError,
+  CleanRun,
+  CleanUnavailableError,
+)
 
 API_KEY = "test-api-key"
 
@@ -427,6 +440,191 @@ def test_create_account_rejects_colon_in_account_id(ctx):
   assert resp.status_code == 422
 
 
+# ── Signal messages still on Telegram (admin) ───────────────────────
+
+
+class FakeCleaner:
+  """Stands in for ``BroadcastCleanService``: scripted counts and run."""
+
+  trades_per_run = 500
+
+  def __init__(self):
+    self.latest_run = None
+    self.requested = []
+    self.cutoffs = []
+    self.limits = []
+    self.error: Exception | None = None
+
+  async def counts(self):
+    if self.error is not None:
+      raise self.error
+    return {
+      BroadcastCleanScopeEnum.ALL: TelegramMessageCount(13, 48, 3),
+      BroadcastCleanScopeEnum.CLOSED: TelegramMessageCount(10, 41, 2),
+    }
+
+  async def start_clean(self, scope, *, created_before=None, limit=None):
+    if self.error is not None:
+      raise self.error
+    self.requested.append(scope)
+    self.cutoffs.append(created_before)
+    self.limits.append(limit)
+    self.latest_run = CleanRun(
+      scope=scope,
+      started_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+      trades=10,
+    )
+    return self.latest_run
+
+
+@pytest.fixture
+def cleaner(ctx):
+  fake = FakeCleaner()
+  ctx["client"].app.dependency_overrides[get_broadcast_cleaner] = lambda: fake
+  return fake
+
+
+def test_broadcast_messages_are_counted_per_scope(ctx, cleaner):
+  resp = ctx["client"].get("/admin/broadcast-messages")
+
+  assert resp.status_code == 200
+  body = resp.json()
+  assert body["scopes"] == {
+    "ALL": {"trades": 13, "messages": 48, "unconfirmed": 3},
+    "CLOSED": {"trades": 10, "messages": 41, "unconfirmed": 2},
+  }
+  assert body["run"] is None
+  assert body["trades_per_run"] == 500
+  # Sent back as the clean's cutoff, so the run deletes what was counted here.
+  assert datetime.fromisoformat(body["counted_at"]) <= datetime.now(timezone.utc)
+
+
+def test_broadcast_messages_carries_the_latest_run(ctx, cleaner):
+  cleaner.latest_run = CleanRun(
+    scope=BroadcastCleanScopeEnum.ALL,
+    started_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    state=BroadcastCleanRunStateEnum.FINISHED,
+    finished_at=datetime(2026, 1, 1, 0, 5, tzinfo=timezone.utc),
+    trades=13,
+    processed=13,
+    deleted=47,
+    refused=1,
+  )
+
+  run = ctx["client"].get("/admin/broadcast-messages").json()["run"]
+
+  assert run == {
+    "scope": "ALL",
+    "state": "FINISHED",
+    "capped": False,
+    "trades": 13,
+    "processed": 13,
+    "deleted": 47,
+    "refused": 1,
+    "failed": 0,
+    "started_at": "2026-01-01T00:00:00Z",
+    "finished_at": "2026-01-01T00:05:00Z",
+  }
+
+
+def test_broadcast_messages_that_cannot_be_counted_are_a_503(ctx, cleaner):
+  cleaner.error = RuntimeError("db down")
+
+  resp = ctx["client"].get("/admin/broadcast-messages")
+
+  assert resp.status_code == 503
+  assert "db down" not in resp.text
+
+
+def test_a_clean_run_takes_no_more_trades_than_it_was_asked_for(ctx, cleaner):
+  """A channel can hold years of trades; one run is bounded on purpose."""
+  resp = ctx["client"].post(
+    "/admin/broadcast-messages/clean", json={"scope": "ALL", "limit": 50}
+  )
+
+  assert resp.status_code == 202
+  assert cleaner.limits == [50]
+
+
+@pytest.mark.parametrize("limit", [0, -1, 5001])
+def test_a_clean_run_refuses_a_limit_outside_the_bounds(ctx, cleaner, limit):
+  resp = ctx["client"].post(
+    "/admin/broadcast-messages/clean", json={"scope": "ALL", "limit": limit}
+  )
+
+  assert resp.status_code == 422
+  assert cleaner.requested == []
+
+
+def test_a_clean_run_deletes_only_what_was_counted(ctx, cleaner):
+  """The count's own timestamp comes back as the run's cutoff."""
+  counted_at = "2026-12-17T09:00:00Z"
+
+  resp = ctx["client"].post(
+    "/admin/broadcast-messages/clean",
+    json={"scope": "ALL", "created_before": counted_at},
+  )
+
+  assert resp.status_code == 202
+  assert cleaner.cutoffs == [datetime(2026, 12, 17, 9, tzinfo=timezone.utc)]
+
+
+@pytest.mark.parametrize("scope", ["ALL", "CLOSED"])
+def test_a_clean_run_is_started_for_the_requested_scope(ctx, cleaner, scope):
+  resp = ctx["client"].post("/admin/broadcast-messages/clean", json={"scope": scope})
+
+  assert resp.status_code == 202
+  assert cleaner.requested == [BroadcastCleanScopeEnum(scope)]
+  # Without them the run takes whatever is there when it starts, up to the
+  # broker's own limit.
+  assert cleaner.cutoffs == [None]
+  assert cleaner.limits == [None]
+  body = resp.json()
+  assert body["scope"] == scope
+  assert body["state"] == "RUNNING"
+  assert body["trades"] == 10
+
+
+# ``OPENED`` was a scope of its own before: the API must now refuse it rather
+# than quietly take it for something else.
+@pytest.mark.parametrize("body", [{}, {"scope": "EVERYTHING"}, {"scope": "OPENED"}])
+def test_a_clean_run_needs_a_scope_it_knows(ctx, cleaner, body):
+  resp = ctx["client"].post("/admin/broadcast-messages/clean", json=body)
+
+  assert resp.status_code == 422
+  assert cleaner.requested == []
+
+
+@pytest.mark.parametrize(
+  ("error", "status_code", "detail"),
+  [
+    (CleanInProgressError(), 409, "A clean run is already in progress"),
+    (
+      CleanUnavailableError("Telegram is switched off on the broker"),
+      409,
+      "Telegram is switched off on the broker",
+    ),
+    (RuntimeError("db down"), 503, "Failed to list the broadcast messages"),
+  ],
+  ids=["already-running", "telegram-off", "database-down"],
+)
+def test_a_clean_run_that_cannot_start_says_why(
+  ctx, cleaner, error, status_code, detail
+):
+  cleaner.error = error
+
+  resp = ctx["client"].post("/admin/broadcast-messages/clean", json={"scope": "ALL"})
+
+  assert resp.status_code == status_code
+  assert resp.json()["detail"] == detail
+
+
+def test_clean_endpoints_answer_503_before_startup_has_wired_the_service(ctx):
+  resp = ctx["client"].get("/admin/broadcast-messages")
+
+  assert resp.status_code == 503
+
+
 # ── Trades ──────────────────────────────────────────────────────────
 
 
@@ -644,6 +842,100 @@ def test_set_public_reply_notify_persist_failure_is_500(ctx):
     "/admin/settings/public-reply-notify",
     headers={"X-API-KEY": API_KEY},
     json={"enabled": True},
+  )
+  assert resp.status_code == 500
+
+
+# ── Admin settings — closed message expiry ───────────────────────────
+
+
+def test_get_closed_message_expiry_defaults_to_enabled(ctx):
+  resp = ctx["client"].get(
+    "/admin/settings/closed-message-expiry", headers={"X-API-KEY": API_KEY}
+  )
+  assert resp.status_code == 200
+  assert resp.json() == {
+    "setting": CLOSED_MESSAGE_EXPIRY_KEY,
+    "value": "1",
+    "state": "ENABLED",
+  }
+
+
+@pytest.mark.parametrize(
+  ("enabled", "value", "state"),
+  [(False, "0", "DISABLED"), (True, "1", "ENABLED")],
+)
+def test_set_closed_message_expiry(ctx, enabled, value, state):
+  resp = ctx["client"].post(
+    "/admin/settings/closed-message-expiry",
+    headers={"X-API-KEY": API_KEY},
+    json={"enabled": enabled},
+  )
+  assert resp.status_code == 200
+  assert resp.json() == {
+    "setting": CLOSED_MESSAGE_EXPIRY_KEY,
+    "value": value,
+    "state": state,
+  }
+  assert ctx["setting_repo"].values[CLOSED_MESSAGE_EXPIRY_KEY] == value
+  assert len(ctx["notifier"].messages) == 1
+
+
+def test_set_closed_message_expiry_persist_failure_is_500(ctx):
+  ctx["setting_repo"].fail_set = True
+  resp = ctx["client"].post(
+    "/admin/settings/closed-message-expiry",
+    headers={"X-API-KEY": API_KEY},
+    json={"enabled": False},
+  )
+  assert resp.status_code == 500
+
+
+def test_get_closed_message_ttl_defaults_to_three_days(ctx):
+  resp = ctx["client"].get(
+    "/admin/settings/closed-message-ttl", headers={"X-API-KEY": API_KEY}
+  )
+  assert resp.status_code == 200
+  assert resp.json() == {"setting": CLOSED_MESSAGE_TTL_KEY, "value": "259200"}
+
+
+def test_get_closed_message_ttl_reports_the_stored_value(ctx):
+  ctx["setting_repo"].values[CLOSED_MESSAGE_TTL_KEY] = "3600"
+  resp = ctx["client"].get(
+    "/admin/settings/closed-message-ttl", headers={"X-API-KEY": API_KEY}
+  )
+  assert resp.json()["value"] == "3600"
+
+
+def test_set_closed_message_ttl(ctx):
+  resp = ctx["client"].post(
+    "/admin/settings/closed-message-ttl",
+    headers={"X-API-KEY": API_KEY},
+    json={"seconds": 86400},
+  )
+  assert resp.status_code == 200
+  assert resp.json() == {"setting": CLOSED_MESSAGE_TTL_KEY, "value": "86400"}
+  assert ctx["setting_repo"].values[CLOSED_MESSAGE_TTL_KEY] == "86400"
+  assert len(ctx["notifier"].messages) == 1
+
+
+@pytest.mark.parametrize("seconds", [0, -1, 59, 999999999999, "soon", None])
+def test_set_closed_message_ttl_rejects_values_out_of_bounds(ctx, seconds):
+  resp = ctx["client"].post(
+    "/admin/settings/closed-message-ttl",
+    headers={"X-API-KEY": API_KEY},
+    json={"seconds": seconds},
+  )
+  assert resp.status_code == 422
+  assert CLOSED_MESSAGE_TTL_KEY not in ctx["setting_repo"].values
+
+
+def test_set_closed_message_ttl_persist_failure_is_500(ctx):
+  ctx["setting_repo"].fail_set = True
+  resp = ctx["client"].post(
+    "/admin/settings/closed-message-ttl",
+    headers={"X-API-KEY": API_KEY},
+    json={"seconds": 3600},
   )
   assert resp.status_code == 500
 

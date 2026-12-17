@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol, runtime_checkable
@@ -18,6 +19,8 @@ from broker.schemas.account_schema import AccountLinkSummary, MarketTypeEnum
 from broker.schemas.core import (
   BotPlatformTypeEnum,
   BroadcastAudienceEnum,
+  BroadcastStatusEnum,
+  BroadcastTelegramStateEnum,
   SignalActionEnum,
   SignalStatusEnum,
 )
@@ -39,6 +42,18 @@ class BroadcastCycleView:
   message: BroadcastMessage
   chats: list[BroadcastMessageChat] = field(default_factory=list)
   workers: list[BroadcastMessageWorker] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class TelegramMessageCount:
+  """What the broadcast cycles of one status still have in Telegram."""
+
+  #: Cycles with at least one message or reply notice that can be deleted.
+  trades: int = 0
+  #: Messages and reply notices that can be deleted, over every chat.
+  messages: int = 0
+  #: Chats whose message is probably posted, but with no id to delete it by.
+  unconfirmed: int = 0
 
 
 @runtime_checkable
@@ -315,9 +330,59 @@ class BroadcastMessageRepository(Protocol):
     delivered_seq: int | None = None,
     notified_event_count: int | None = None,
     last_error: str | None = None,
+    notice_message_ids: list[str] | None = None,
   ) -> bool: ...
 
   async def mark_broadcast(self, broadcast_message_id: uuid.UUID) -> bool: ...
+
+  async def list_expired_cycle_ids(
+    self, *, now: datetime, give_up_before: datetime
+  ) -> list[uuid.UUID]: ...
+
+  async def mark_delete_refused(
+    self, broadcast_message_id: uuid.UUID, *, refused_at: datetime
+  ) -> bool: ...
+
+  async def clear_delete_refusals(self) -> bool: ...
+
+  async def mark_chat_deleted(
+    self,
+    broadcast_message_id: uuid.UUID,
+    *,
+    chat_id: str,
+    deleted_at: datetime,
+    event_count: int,
+    state: BroadcastTelegramStateEnum,
+    notice_message_ids: list[str] | None = None,
+  ) -> bool: ...
+
+  async def list_cycle_ids_on_telegram(
+    self,
+    *,
+    statuses: Sequence[BroadcastStatusEnum],
+    created_before: datetime | None = None,
+    limit: int | None = None,
+  ) -> list[uuid.UUID]: ...
+
+  async def mark_cycle_cleaning(
+    self, broadcast_message_id: uuid.UUID, *, cleaned_at: datetime
+  ) -> bool: ...
+
+  async def keep_chat_notices(
+    self,
+    broadcast_message_id: uuid.UUID,
+    *,
+    chat_id: str,
+    notice_message_ids: list[str],
+  ) -> bool: ...
+
+  async def mark_chat_message_gone(
+    self, broadcast_message_id: uuid.UUID, *, chat_id: str
+  ) -> bool: ...
+
+  async def count_messages_on_telegram(
+    self,
+  ) -> dict[BroadcastStatusEnum, TelegramMessageCount]: ...
 
 
 @runtime_checkable

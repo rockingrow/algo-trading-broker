@@ -22,7 +22,12 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 from broker.constants import SIGNAL_BLOCKED
-from broker.domain.broadcast_status import fold_status, is_reopen_event, merge_status
+from broker.domain.broadcast_status import (
+  CLOSING_ACTIONS,
+  fold_status,
+  is_reopen_event,
+  merge_status,
+)
 from broker.domain.trade_status import worker_table_action, worker_table_status
 from broker.helpers import emoji_constants as em
 from broker.helpers.signal_helper import action_to_emoji
@@ -257,6 +262,70 @@ def _format_worker_table(workers) -> str:
   return f"Workers ({len(rows)})\n{header}\n{lines}"
 
 
+def _recorded_entry(events: list[dict]) -> dict | None:
+  """The event that opened the trade, or None when the cycle never saw one."""
+  return next(
+    (
+      event
+      for event in events
+      if _event_action(event) in _ENTRY_ACTIONS and not is_reopen_event(event)
+    ),
+    None,
+  )
+
+
+def _format_closed_body(record, events: list[dict], entry: dict) -> str:
+  """The body of a closed cycle whose message is waiting to be deleted.
+
+  Once the trade is over the timeline, the settings and the worker table are
+  history nobody acts on, so the message is cut to what identifies the trade
+  and says how it ended::
+
+      [CLOSED] TP2
+      XAGUSD · M15 · LONG
+      Entry 42.407 | SL 41.488 | TP — | TP1 — | TP2 44.233
+      Signal: 9F2C4B7E18A3D605
+
+  The levels are the entry's own. One the producer did not send shows as a
+  dash, so a single-target trade (``TP``) and a two-target one (``TP1`` /
+  ``TP2``) keep the same four lines. Private and public chats get the same
+  body, and it is short enough for a photo caption as it is.
+  """
+  last_action = next(
+    (
+      action
+      for action in map(_event_action, reversed(events))
+      if action in CLOSING_ACTIONS
+    ),
+    None,
+  )
+
+  heading = f"[{BroadcastStatusEnum.CLOSED.value}]"
+  if last_action is not None:
+    heading += f" {last_action.value}"
+
+  identity = [html.escape(str(record.symbol))]
+  if record.timeframe:
+    identity.append(html.escape(format_timeframe(record.timeframe)))
+  identity.append(_enum_value(entry.get("action")))
+
+  levels = " | ".join(
+    f"{name} {html.escape(format_number(entry.get(key)))}"
+    for name, key in (
+      ("Entry", "price"),
+      ("SL", "sl"),
+      ("TP", "tp"),
+      ("TP1", "tp1"),
+      ("TP2", "tp2"),
+    )
+  )
+
+  lines = [heading, " · ".join(identity), levels]
+  if record.signal_uxid:
+    lines.append(f"Signal: {html.escape(str(record.signal_uxid))}")
+  return "\n".join(lines)
+
+
 def format_broadcast_message(
   record,
   *,
@@ -269,6 +338,11 @@ def format_broadcast_message(
   max_actions: int | None = None,
 ) -> str:
   """The cycle's broadcast body, re-rendered whole from its stored events.
+
+  A closed cycle with an ``expires_at`` renders as the compact closed body
+  instead (:func:`_format_closed_body`), whatever the options say — unless its
+  entry was never recorded, in which case the compact body would be all dashes
+  and the close's own price, the only one there is, would be lost.
 
   ``include_flags``, ``include_workers`` and ``max_actions`` exist for
   :func:`format_broadcast_caption`, which sheds parts of the body to fit a
@@ -288,6 +362,14 @@ def format_broadcast_message(
   # replaced, so a row the events alone would not close stays closed.
   if events:
     status = merge_status(status, _status_through(events, len(events) - 1, status))
+
+  if (
+    status == BroadcastStatusEnum.CLOSED
+    and getattr(record, "expires_at", None) is not None
+  ):
+    entry = _recorded_entry(events)
+    if entry is not None:
+      return _format_closed_body(record, events, entry)
 
   status_icon = _STATUS_ICONS.get(status, em.CYCLE_RUNNING)
   timeframe = f" ({format_timeframe(record.timeframe)})" if record.timeframe else ""

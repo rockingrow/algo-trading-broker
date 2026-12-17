@@ -8,7 +8,7 @@ those modules never import infrastructure directly.
 
 from __future__ import annotations
 
-from fastapi import Depends, Request
+from fastapi import Depends, HTTPException, Request, status
 
 from broker.db.repository import (
   SqlAlchemyAccountRepository,
@@ -31,6 +31,7 @@ from broker.interfaces import (
   TradeNotificationRepository,
   TradeRepository,
 )
+from broker.services.broadcast_clean_service import BroadcastCleanService
 from broker.services.broadcast_service import (
   BroadcastDispatcher,
   SignalBroadcastService,
@@ -140,6 +141,21 @@ def get_admin_notifier() -> Notifier:
 def get_publisher(request: Request) -> SignalPublisher:
   """The NATS publisher created during app startup and stored on app.state."""
   return request.app.state.publisher
+
+
+def get_broadcast_cleaner(request: Request) -> BroadcastCleanService:
+  """The clean-run service created during app startup and stored on app.state.
+
+  One per process: it holds the run in progress, and deletes through the
+  dispatcher that owns the per-cycle locks.
+  """
+  cleaner = getattr(request.app.state, "broadcast_cleaner", None)
+  if cleaner is None:
+    raise HTTPException(
+      status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+      detail="The broker has not finished starting",
+    )
+  return cleaner
 
 
 def get_deferred_enqueuer(request: Request) -> DeferredEnqueuer | None:

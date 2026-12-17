@@ -3,7 +3,10 @@ MockTransport (no network)."""
 
 from __future__ import annotations
 
+import json
+
 import httpx
+import pytest
 
 from app.services.broker_client import BrokerClientAdmin, BrokerClientUser
 
@@ -677,4 +680,51 @@ async def test_admin_prefix_applied():
   client = _admin_client(handler, api_prefix="sec")
   await client.admin_list_accounts()
   assert captured["path"] == "/sec/v1/accounts"
+  await client.aclose()
+
+
+# ── Closed broadcast message expiry ─────────────────────────────────
+
+
+@pytest.mark.parametrize(
+  ("call", "method", "path", "body"),
+  [
+    (
+      lambda client: client.get_closed_message_expiry(),
+      "GET",
+      "/admin/settings/closed-message-expiry",
+      None,
+    ),
+    (
+      lambda client: client.set_closed_message_expiry(False),
+      "POST",
+      "/admin/settings/closed-message-expiry",
+      {"enabled": False},
+    ),
+    (
+      lambda client: client.get_closed_message_ttl(),
+      "GET",
+      "/admin/settings/closed-message-ttl",
+      None,
+    ),
+    (
+      lambda client: client.set_closed_message_ttl(86400),
+      "POST",
+      "/admin/settings/closed-message-ttl",
+      {"seconds": 86400},
+    ),
+  ],
+)
+async def test_closed_message_endpoints(call, method, path, body):
+  captured = {}
+
+  def handler(request: httpx.Request) -> httpx.Response:
+    captured["path"] = request.url.path
+    captured["method"] = request.method
+    captured["body"] = json.loads(request.content) if request.content else None
+    return httpx.Response(200, json={"value": "1"})
+
+  client = _admin_client(handler)
+  assert await call(client) == {"value": "1"}
+  assert captured == {"path": path, "method": method, "body": body}
   await client.aclose()

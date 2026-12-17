@@ -22,6 +22,9 @@ String(50) and never contains ':'):
                                 aflat_strategies, or "a" for All)
 - aflm:{market|a}              /aflat scope picker → market ("a" for All)
 - aflg:{gateway|a}             /aflat scope picker → gateway ("a" for All)
+- aclean:pick:{scope}          /admin_clean_signals scope buttons
+- aclean:confirm|cancel        picked scope kept in FSM data with the message id
+- aclean:status                refresh the clean run's progress
 - arotp:{account_id}           picker → rotate confirm
 - arot:{account_id}:ok|no      rotate confirm
 - aset:{slug}                  toggle a broker setting
@@ -37,6 +40,7 @@ from __future__ import annotations
 
 import html
 import json
+import time
 from typing import Awaitable, Callable, Optional
 
 from aiogram import F, Router
@@ -1402,3 +1406,282 @@ async def cmd_public_reply_notify(
     get=broker_admin.get_public_reply_notify,
     setter=broker_admin.set_public_reply_notify,
   )
+
+
+# ── /admin_closed_expiry, /admin_closed_ttl ─────────────────────────
+# A trade that closes has its broadcast message cut down to four lines and, once
+# its time to live has passed, deleted with its reply notices by a nightly job
+# (see broker/services/broadcast_expiry_job.py). One command switches that on or
+# off (default on), the other sets the time to live in seconds. Both take their
+# value as the command argument and show the current one without it.
+
+#: The broker's own bounds (``broker/constants.py``), repeated here so a typo is
+#: answered with the range instead of a generic "failed to update".
+MIN_CLOSED_TTL_SECONDS = 60
+MAX_CLOSED_TTL_SECONDS = 10 * 365 * 86400
+
+
+def _format_duration(seconds: int) -> str:
+  """``259200`` → ``3d``; ``90061`` → ``1d 1h 1m 1s``."""
+  parts: list[str] = []
+  remaining = seconds
+  for unit, size in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
+    count, remaining = divmod(remaining, size)
+    if count:
+      parts.append(f"{count}{unit}")
+  return " ".join(parts) or "0s"
+
+
+@router.message(Command("admin_closed_expiry", "closed_expiry"))
+async def cmd_closed_expiry(
+  message: Message, command: CommandObject, broker_admin: BrokerClientAdmin
+) -> None:
+  arg = (command.args or "").strip()
+  if not arg:
+    current = await broker_admin.get_closed_message_expiry()
+    state = str(current.get("state")) if current else "UNKNOWN"
+    await message.answer(
+      f"{emojis.GEAR} <b>Delete closed broadcast messages</b>\n\n"
+      f"Current: <b>{state}</b>\n\n"
+      "While enabled, a closed trade's message is shortened and then deleted "
+      "after the time set with /admin_closed_ttl.\n\n"
+      "Usage: <code>/admin_closed_expiry enable</code> or "
+      "<code>/admin_closed_expiry disable</code>"
+    )
+    return
+
+  parsed = _parse_enable_disable(arg)
+  if parsed is None:
+    await message.answer(
+      f"{emojis.WARNING} Send <code>enable</code> or <code>disable</code>."
+    )
+    return
+
+  result = await broker_admin.set_closed_message_expiry(parsed)
+  if result is None:
+    await message.answer(
+      f"{emojis.CROSS} Failed to update the setting. Run /admin_closed_expiry to retry."
+    )
+    return
+  state = str(result.get("state"))
+  await message.answer(
+    f"{emojis.CHECK} <b>Delete closed broadcast messages</b>: <b>{state}</b>"
+  )
+
+
+@router.message(Command("admin_closed_ttl", "closed_ttl"))
+async def cmd_closed_ttl(
+  message: Message, command: CommandObject, broker_admin: BrokerClientAdmin
+) -> None:
+  arg = (command.args or "").strip()
+  if not arg:
+    current = await broker_admin.get_closed_message_ttl()
+    value = str(current.get("value", "")) if current else ""
+    shown = (
+      f"{value}s ({_format_duration(int(value))})" if value.isdecimal() else "UNKNOWN"
+    )
+    await message.answer(
+      f"{emojis.GEAR} <b>Closed broadcast message lifetime</b>\n\n"
+      f"Current: <b>{shown}</b>\n\n"
+      "The message is deleted at the first midnight after this time has passed "
+      "since the trade closed.\n\n"
+      "Usage: <code>/admin_closed_ttl &lt;seconds&gt;</code>, "
+      "e.g. <code>/admin_closed_ttl 259200</code> for 3 days."
+    )
+    return
+
+  seconds = int(arg) if arg.isascii() and arg.isdecimal() else None
+  if seconds is None or not (
+    MIN_CLOSED_TTL_SECONDS <= seconds <= MAX_CLOSED_TTL_SECONDS
+  ):
+    await message.answer(
+      f"{emojis.WARNING} Send a whole number of seconds between "
+      f"<code>{MIN_CLOSED_TTL_SECONDS}</code> and "
+      f"<code>{MAX_CLOSED_TTL_SECONDS}</code>."
+    )
+    return
+
+  result = await broker_admin.set_closed_message_ttl(seconds)
+  if result is None:
+    await message.answer(
+      f"{emojis.CROSS} Failed to update the lifetime. Run /admin_closed_ttl to retry."
+    )
+    return
+  await message.answer(
+    f"{emojis.CHECK} <b>Closed broadcast message lifetime</b>: "
+    f"<b>{seconds}s ({_format_duration(seconds)})</b>\n"
+    "Applies to trades that close from now on."
+  )
+
+
+# ── /admin_clean_signals ────────────────────────────────────────────
+# Deletes the signal messages still in the broadcast chats, for running trades,
+# closed trades or both. The broker does the deleting in the background (see
+# broker/services/broadcast_clean_service.py); the bot picks the scope, asks for
+# a confirmation that says how much will go, and shows how far the run has come.
+#
+# The picked scope lives in FSM data together with the id of the message asking
+# for the confirmation, and is spent by the first answer: a Confirm button left
+# behind in an older message deletes nothing.
+#
+# Two more things ride along with it, because the confirmation names a number of
+# messages and deleting cannot be undone: when it was asked, so a stale screen
+# is asked again rather than acted on, and the broker's own ``counted_at``,
+# which bounds the run to the trades that were counted into that number.
+
+#: How long a confirmation screen stays answerable.
+CLEAN_CONFIRM_TTL_SECONDS = 300.0
+
+_CLEAN_PENDING_CLEARED = {
+  "aclean_scope": None,
+  "aclean_message_id": None,
+  "aclean_counted_at": None,
+  "aclean_asked_at": None,
+}
+
+
+@router.message(Command("admin_clean_signals", "clean_signals"))
+async def cmd_clean_signals(
+  message: Message, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  await state.update_data(**_CLEAN_PENDING_CLEARED)
+  overview = await broker_admin.get_broadcast_messages()
+  if overview is None:
+    await message.answer(
+      f"{emojis.CROSS} Couldn't count the signal messages. Try again in a moment."
+    )
+    return
+
+  run = overview.get("run")
+  if run and run.get("state") == "RUNNING":
+    await message.answer(
+      messages.AdminMessages.format_clean_run(run),
+      reply_markup=inline.clean_refresh_keyboard(),
+    )
+    return
+
+  await message.answer(
+    messages.AdminMessages.format_clean_overview(overview),
+    reply_markup=inline.clean_scope_keyboard(),
+  )
+
+
+@router.callback_query(F.data.startswith("aclean:pick:"))
+async def cb_clean_pick(
+  call: CallbackQuery, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  scope = call.data.split(":", 2)[2]
+  if scope not in inline.CLEAN_SCOPES:
+    await call.answer()
+    return
+
+  # Counted again: the numbers in the confirmation are what is agreed to.
+  overview = await broker_admin.get_broadcast_messages()
+  if overview is None:
+    await call.answer(
+      f"{emojis.CROSS} Couldn't reach the broker. Try again.", show_alert=True
+    )
+    return
+  counts = (overview.get("scopes") or {}).get(scope) or {}
+  if not counts.get("messages"):
+    await call.answer(f"Nothing to delete for {scope}.", show_alert=True)
+    return
+
+  await state.update_data(
+    aclean_scope=scope,
+    aclean_message_id=call.message.message_id,
+    aclean_counted_at=overview.get("counted_at"),
+    aclean_asked_at=time.monotonic(),
+  )
+  await safe_edit_text(
+    call.message,
+    messages.AdminMessages.format_clean_confirm(
+      scope, counts, overview.get("trades_per_run", 0)
+    ),
+    inline.confirm_keyboard("aclean"),
+  )
+  await call.answer()
+
+
+@router.callback_query(F.data.in_({"aclean:confirm", "aclean:cancel"}))
+async def cb_clean(
+  call: CallbackQuery, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  decision = call.data.split(":", 1)[1]
+  data = await state.get_data()
+  scope = data.get("aclean_scope")
+  asked_in = data.get("aclean_message_id")
+  asked_at = data.get("aclean_asked_at")
+
+  if decision != "confirm":
+    await state.update_data(**_CLEAN_PENDING_CLEARED)
+    await safe_edit_text(call.message, "Cancelled.")
+    await call.answer()
+    return
+
+  if scope is None or asked_in != call.message.message_id:
+    await call.answer(
+      f"{emojis.WARNING} Expired — run /admin_clean_signals again.", show_alert=True
+    )
+    return
+
+  if asked_at is None or time.monotonic() - asked_at > CLEAN_CONFIRM_TTL_SECONDS:
+    # The count on screen is old news, and so is what the operator agreed to.
+    await state.update_data(**_CLEAN_PENDING_CLEARED)
+    await safe_edit_text(
+      call.message,
+      f"{emojis.WARNING} These numbers are out of date — nothing was deleted. "
+      "Run /admin_clean_signals again.",
+    )
+    await call.answer()
+    return
+
+  # Spent before the request, so a double tap cannot send it twice.
+  await state.update_data(**_CLEAN_PENDING_CLEARED)
+  started = await broker_admin.start_broadcast_clean(
+    scope, data.get("aclean_counted_at")
+  )
+  if started.run is not None:
+    await safe_edit_text(
+      call.message,
+      messages.AdminMessages.format_clean_run(started.run),
+      inline.clean_refresh_keyboard(),
+    )
+  elif started.unsure:
+    # It may be deleting right now: never say nothing happened.
+    await safe_edit_text(
+      call.message,
+      f"{emojis.WARNING} Couldn't tell whether the clean started — "
+      f"{html.escape(str(started.reason))}. Refresh before running it again.",
+      inline.clean_refresh_keyboard(),
+    )
+  else:
+    await safe_edit_text(
+      call.message, f"{emojis.CROSS} Not started: {html.escape(str(started.reason))}"
+    )
+  await call.answer()
+
+
+@router.callback_query(F.data == "aclean:status")
+async def cb_clean_status(call: CallbackQuery, broker_admin: BrokerClientAdmin) -> None:
+  overview = await broker_admin.get_broadcast_messages()
+  if overview is None:
+    await call.answer(
+      f"{emojis.CROSS} Couldn't reach the broker. Try again.", show_alert=True
+    )
+    return
+
+  run = overview.get("run")
+  if not run:
+    await safe_edit_text(
+      call.message,
+      f"{emojis.WARNING} The broker restarted and no longer has this run. "
+      "Run /admin_clean_signals to see what is left.",
+    )
+  else:
+    await safe_edit_text(
+      call.message,
+      messages.AdminMessages.format_clean_run(run),
+      inline.clean_refresh_keyboard() if run.get("state") == "RUNNING" else None,
+    )
+  await call.answer()

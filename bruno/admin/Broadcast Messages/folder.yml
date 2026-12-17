@@ -1,0 +1,7 @@
+info:
+  name: Broadcast Messages
+  type: folder
+  seq: 4
+
+request:
+  auth: inherit

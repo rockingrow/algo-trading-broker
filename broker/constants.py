@@ -24,6 +24,28 @@ PUBLIC_BROADCAST_CHAT_IDS_KEY = "public_broadcast_chat_ids"
 PRIVATE_REPLY_NOTIFY_KEY = "private_broadcast_reply_notify"
 PUBLIC_REPLY_NOTIFY_KEY = "public_broadcast_reply_notify"
 
+# broker_settings keys for the expiry of closed broadcast messages. A cycle that
+# closes while the feature is on is stamped with ``expires_at``, its messages
+# are cut down to the compact closed body, and the nightly job deletes them once
+# that moment has passed (see broker/services/broadcast_expiry_job.py). The
+# switch follows the reply-notify convention: unset (or "1") means enabled, "0"
+# turns it off. The TTL key holds a number of seconds as decimal text; unset
+# means BROADCAST_CLOSED_MESSAGE_TTL_SECONDS. Both are editable from the admin
+# API and the bot's /admin_closed_expiry and /admin_closed_ttl commands.
+CLOSED_MESSAGE_EXPIRY_KEY = "broadcast_closed_message_expiry"
+CLOSED_MESSAGE_TTL_KEY = "broadcast_closed_message_ttl_seconds"
+# Bounds of the TTL, in seconds. The ceiling only exists to keep a typo (a
+# millisecond value, say) out of the date arithmetic.
+MIN_CLOSED_MESSAGE_TTL_SECONDS = 60
+MAX_CLOSED_MESSAGE_TTL_SECONDS = 10 * 365 * 86400
+
+# The most trades one clean run may be asked for (see
+# broker/services/broadcast_clean_service.py, which holds the default). Deleting
+# is one paced Telegram call per message, so a run is minutes per hundred
+# trades: past this it outlives the attention of whoever started it, and a
+# restart would end it with nothing to show but what the next run has to redo.
+MAX_BROADCAST_CLEAN_TRADES = 5000
+
 # broker_settings key holding the strategy → magic-number map as a JSON text
 # blob (e.g. ``{"MT5_GOLD_M5_V1": 20260409, ...}``). Sent to every worker in the
 # ``strategy_magic_map`` block of its WORKER_CONNECTED_ACK, filtered down to the

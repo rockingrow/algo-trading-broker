@@ -41,6 +41,41 @@ def confirm_keyboard(action: str) -> InlineKeyboardMarkup:
   )
 
 
+#: The scopes of ``/admin_clean_signals``, as the broker names them, safest
+#: first. There is none for the running trades alone — see
+#: ``BroadcastCleanScopeEnum`` on the broker side.
+CLEAN_SCOPES = {"CLOSED": "Only CLOSED", "ALL": "All"}
+
+
+def clean_scope_keyboard() -> InlineKeyboardMarkup:
+  """One button per scope → callback ``aclean:pick:{scope}``, and Cancel."""
+  rows = [
+    [InlineKeyboardButton(text=label, callback_data=f"aclean:pick:{scope}")]
+    for scope, label in CLEAN_SCOPES.items()
+  ]
+  rows.append(
+    [
+      InlineKeyboardButton(
+        text=f"{emojis.CANCEL} Cancel", callback_data="aclean:cancel"
+      )
+    ]
+  )
+  return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def clean_refresh_keyboard() -> InlineKeyboardMarkup:
+  """The button under a clean run's progress → callback ``aclean:status``."""
+  return InlineKeyboardMarkup(
+    inline_keyboard=[
+      [
+        InlineKeyboardButton(
+          text=f"{emojis.REFRESH} Refresh", callback_data="aclean:status"
+        )
+      ]
+    ]
+  )
+
+
 def linked_accounts_picker(page: Page) -> Optional[InlineKeyboardMarkup]:
   """One button per account linked to the caller → callback ``swacc:{id}``
   (the account's row id — a UUID, well under the 64-byte callback-data limit,
