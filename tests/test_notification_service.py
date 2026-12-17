@@ -728,7 +728,7 @@ async def test_calls_inside_the_cooldown_never_reach_telegram(
   assert await notifier.edit_message(target, "42", "body") is EditOutcome.FAILED
   assert await notifier.edit_caption(target, "42", "body") is EditOutcome.FAILED
   assert await notifier.edit_photo(target, "42", b"png", "body") is EditOutcome.FAILED
-  assert (await notifier.send_photo(target, b"png", "body")).outcome is (
+  assert (await notifier.send_rich_message(target, b"png", "body")).outcome is (
     SendOutcome.FAILED
   )
   assert len(sent) == 1

@@ -9,11 +9,10 @@ timezone, lists the cycles past their deadline and has the dispatcher collapse
 each one's message — the dispatcher, because it is the only writer of a
 broadcast message and holds the per-cycle lock.
 
-The message is *edited*, not deleted. Telegram only lets a bot delete a message
-for 48 hours after it was posted, and a closed trade is dealt with days later, so
-every delete worth making was refused; an edit has no such deadline. What stays
-behind is the picture of a message that carries a position chart (Telegram cannot
-turn a photo back into text) and the reply notices under it.
+The job edits the original message even after Telegram's 48-hour deletion
+window. A plain text edit removes all Rich Message blocks, including the
+chart. Legacy photos retain their picture and get a one-line caption.
+Existing reply notices stay in both cases.
 
 The first run starts at the next midnight. Failed edits keep their message
 ids for retries that night and on later nights, including when a channel

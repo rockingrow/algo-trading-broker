@@ -207,6 +207,8 @@ async def test_picking_a_scope_asks_for_confirmation_with_its_numbers(
   assert expected in text
   assert "can't be undone" in text
   assert "no position is closed" in text
+  assert "Charts are removed from Rich Messages" in text
+  assert "Older photo messages keep their pictures" in text
   assert _buttons(markup) == ["aclean:confirm", "aclean:cancel"]
   assert broker.started == []
 

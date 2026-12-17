@@ -55,6 +55,7 @@ from broker.services import broadcast_expiry_job as job_module
 from broker.services import broadcast_service as bs
 from broker.services.broadcast_expiry_job import BroadcastExpiryJob, next_midnight
 from broker.services.broadcast_service import BroadcastDispatcher, CollapseOutcome
+from broker.services.chart_service import ChartImage
 from broker.services import notification_service as ns
 from broker.services.notification_service import (
   BroadcastNotifier,
@@ -1558,7 +1559,7 @@ async def test_a_photo_past_the_deadline_collapses_only_the_public_caption(
 ):
   """The caption path cuts down the same copy the text path does.
 
-  A message carrying a position chart is a photo, so its body is a caption and
+  A legacy message carrying a chart is a photo, so its body is a caption and
   the collapsed line goes out through ``editMessageCaption``. The private copy
   keeps the trade there too — the audience, not the kind of message, is what
   decides.
@@ -1571,7 +1572,7 @@ async def test_a_photo_past_the_deadline_collapses_only_the_public_caption(
   async def chart_state(view):
     # Both messages already carry the latest chart, so the edit is the caption.
     attached = {"-100": "entry.png", "-200": "entry.png"}
-    return SimpleNamespace(name="entry.png", png=b"png"), attached, None
+    return ChartImage(name="entry.png", png=b"png"), attached, None
 
   monkeypatch.setattr(dispatcher, "_charts_on", lambda: True)
   monkeypatch.setattr(dispatcher, "_chart_state", chart_state)

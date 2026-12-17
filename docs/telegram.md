@@ -162,7 +162,7 @@ to `CLOSED` — by any of the three [sources below](#what-closes-a-cycle) — tw
 things happen:
 
 1. **The message is cut down to four lines**, in PRIVATE and PUBLIC chats alike
-   (and in the caption, when the message carries a chart):
+   (in the caption for legacy photo messages):
 
    ```
    [CLOSED] TP2
@@ -202,15 +202,20 @@ Notes:
   keeps the id and retries that night and on subsequent nights. Check the
   bot's permissions if the refusal persists. Only a confirmed missing message
   is marked `GONE`. It contributes zero to the number of messages edited.
-- Late chart updates and retries leave a collapsed caption alone, even after
+- Late chart updates and retries leave a collapsed message alone, even after
   expiry is switched off. The nightly query uses `expires_at` and each chat's
   state and message id. Clearing `cleaned_at` does not schedule another pass.
   Use the **Only CLOSED** scope for old public messages without a deadline.
-- **What an edit cannot take away** is the picture of a message carrying a
-  [position chart](nats.md) — Telegram has no way to turn a photo back
-  into text — and the reply notices under the message, which are themselves too
-  old to delete. A collapsed photo keeps its chart and its caption becomes the
-  one line; the notices are two lines each and carry no levels.
+- New broadcasts with a [position chart](nats.md) use
+  [Rich Messages](https://core.telegram.org/bots/api#sendrichmessage).
+  The chart is a photo block above the trade details. When the text arrives
+  first, [editMessageText](https://core.telegram.org/bots/api#editmessagetext)
+  adds the blocks to the same message. Each update includes the current
+  chart. Collapse replaces all blocks with the single line and preserves
+  the message ID and link.
+- Older broadcasts sent as Telegram photos keep their picture. Only their
+  caption changes. Existing reply notices stay under either type of message.
+  The dispatcher identifies legacy photos even if the local chart index is lost.
 - The switch and the time to live are read when a trade closes. A trade that
   closed while the feature was off keeps its full message for good, and so does
   every trade that closed before the feature was deployed. Switching the feature
@@ -275,9 +280,9 @@ before the first message is edited.
   so a run the limits cut short resumes where it stopped. One run goes at a time.
   A restart ends it; running the clean again collapses the rest. The result is
   also posted to the management chat (`TELEGRAM_BROKER_LOG_CHAT_IDS`).
-- As for [expiry](#closed-messages-collapse-to-one-line), only messages the
-  broker knows the id of can be edited, the picture of a photo message stays, and
-  so do the reply notices under the message.
+- As for [expiry](#closed-messages-collapse-to-one-line), the broker needs a
+  message ID. Cleanup removes rich chart blocks. Legacy photos and existing
+  reply notices remain.
 
 ## Getting a collapsed trade back: `/signal` and `/admin_signal`
 
@@ -298,8 +303,7 @@ chat. Turning a page updates the list and its buttons together.
 Both answer from the events in
 [`broadcast_messages.events`](database.md#broadcast_messages-table), not from
 the chat, so a trade whose message is down to one line comes back whole. Both
-are read-only: nothing is posted, edited or changed, and the chart of a trade
-that had one stays on its original message — these answers are text.
+return text and leave the original broadcast untouched.
 
 Behind them:
 [`GET /v1/telegram/{telegram_user_id}/signals/{signal_uxid}`](api.md#get-v1telegramtelegram_user_idsignalssignal_uxid)

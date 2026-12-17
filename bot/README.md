@@ -87,8 +87,8 @@ id, in upper or lower case. Sent bare, the command asks for an id and takes the
 next message (`/cancel` to stop); a message that is not an id leaves the prompt
 open so it can be corrected.
 
-Read-only, and the answer is text: the chart of a trade that had one stays on
-its original message. The body is the **public** one — no strategy name, no
+The answer is text. Looking up a trade leaves the original message alone.
+The body is the **public** one — no strategy name, no
 worker table, no chat ids — whoever asks. Backed by `GET
 /v1/telegram/{telegram_user_id}/signals/{signal_uxid}`; see
 [`/admin_signal`](#admin-commands) for the operator's form, which adds the chats

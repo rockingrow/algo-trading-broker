@@ -696,7 +696,7 @@ the clean again for the remaining trades.
 | `422` | `scope` is missing or neither of the two, `created_before` is not a timestamp, or `limit` is outside 1–5000 |
 | `503` | The messages to collapse could not be listed |
 
-This edits messages only: no position is touched and nothing is published to NATS. A message carrying a position chart keeps the picture, and the reply notices under it are left where they are.
+Cleanup edits messages in place without touching positions or publishing to NATS. The single line replaces all Rich Message blocks, including the chart. Legacy photo messages keep their picture and receive the line as a caption. Existing reply notices remain.
 
 ---
 

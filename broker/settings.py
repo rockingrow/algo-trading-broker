@@ -278,9 +278,9 @@ class ChartSettings(BaseSettings):
   DIR: str = "data/charts"
   # How long attaching a chart keeps retrying after Telegram refused the edit.
   # A chart that arrives before its broadcast message needs no retry: the
-  # dispatcher posts that message as a photo once the chart is on disk.
+  # dispatcher includes it in the first Rich Message.
   REPLY_RETRY_SECONDS: float = 600.0
-  # Visible characters a photo message's caption may hold. Telegram's hard
+  # Visible characters a legacy photo's caption may hold. Telegram's hard
   # limit is 1024; a higher value is clamped to it, a value under 300 (the
   # position box, never shed) is raised to 300.
   CAPTION_LIMIT: int = 1024

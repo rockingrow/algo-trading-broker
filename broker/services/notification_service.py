@@ -316,9 +316,7 @@ class EditOutcome(Enum):
   MISSING = "MISSING"
   #: Transient failure — keep the message id and retry on the next signal.
   FAILED = "FAILED"
-  #: ``editMessageText`` on a message that is a photo now (its chart was
-  #: attached): edit the caption instead. Only the broadcast dispatcher, which
-  #: attaches charts, ever sees it.
+  #: Legacy photo messages need a caption edit even if the chart index is gone.
   NOT_TEXT = "NOT_TEXT"
   #: ``editMessageCaption`` on a message that is text: edit the text instead.
   NOT_CAPTION = "NOT_CAPTION"
@@ -632,6 +630,8 @@ class BroadcastNotifier:
     message_id: str,
     text: str,
     reply_markup: dict | None = None,
+    *,
+    image_png: bytes | None = None,
   ) -> EditOutcome:
     """Rewrite an already-sent broadcast message.
 
@@ -645,11 +645,18 @@ class BroadcastNotifier:
     """
     if not self._ready(target) or self._cooling_down("editMessageText", target):
       return EditOutcome.FAILED
-    payload = self._payload(target, text, reply_markup)
-    payload["message_id"] = message_id
+    if image_png is None:
+      request = {
+        "json": {**self._payload(target, text, reply_markup), "message_id": message_id}
+      }
+    else:
+      fields = {"chat_id": target.chat_id, "message_id": message_id}
+      if reply_markup is not None:
+        fields["reply_markup"] = json.dumps(reply_markup)
+      request = self._rich_request(fields, text, image_png)
     try:
       async with httpx.AsyncClient(timeout=_telegram_timeout()) as client:
-        response = await client.post(self._api_url("editMessageText"), json=payload)
+        response = await client.post(self._api_url("editMessageText"), **request)
       if response.status_code == 200:
         return EditOutcome.OK
       self._note_rate_limit(response, target)
@@ -676,7 +683,7 @@ class BroadcastNotifier:
       )
       return EditOutcome.FAILED
 
-  # ── Photos (position charts) ───────────────────────────────────────
+  # ── Rich broadcasts and legacy position photos ─────────────────────
 
   def _media_fields(self, target: ChatTarget) -> dict[str, Any]:
     """Form fields for a multipart upload: every value is a string there."""
@@ -685,58 +692,65 @@ class BroadcastNotifier:
       fields["message_thread_id"] = str(target.message_thread_id)
     return fields
 
-  async def send_photo(
-    self,
-    target: ChatTarget,
-    image_png: bytes,
-    caption: str,
-    *,
-    reply_to_message_id: str | None = None,
-  ) -> SendResult:
-    """Upload a PNG to *target*, optionally as a reply.
+  def _rich_request(
+    self, fields: dict[str, Any], text: str, image_png: bytes
+  ) -> dict[str, Any]:
+    """Make the chart a removable block, keeping the formatter's box boundaries.
 
-    The broadcast dispatcher posts a cycle whose chart is already in hand as a
-    photo, its body as the caption (see ``broker/services/chart_service.py``).
-    ``allow_sending_without_reply`` keeps a reply whose parent was deleted
-    from being lost to a 400.
-    The outcome is a :class:`SendOutcome` for the reason that class exists: a
-    timed-out upload is probably in the chat and must not be sent twice.
+    Telegram takes literal text in blocks. Decode escaped symbols once, after
+    splitting the formatter's HTML, so user data cannot inject block markup.
     """
-    if not self._ready(target) or self._cooling_down("sendPhoto", target):
-      return SendResult(SendOutcome.FAILED, None)
-    fields = self._media_fields(target)
-    fields["caption"] = self.format_text(caption)
-    fields["parse_mode"] = "HTML"
-    if reply_to_message_id:
-      fields["reply_parameters"] = json.dumps(
-        {"message_id": int(reply_to_message_id), "allow_sending_without_reply": True}
+    blocks: list[dict[str, Any]] = [
+      {"type": "photo", "photo": {"type": "photo", "media": "attach://chart"}}
+    ]
+    body = self.format_text(text)
+    if body.startswith("<pre>") and body.endswith("</pre>"):
+      boxes = body.removeprefix("<pre>").removesuffix("</pre>").split("</pre>\n<pre>")
+      blocks.extend(
+        {"type": "pre", "text": html.unescape(box.rstrip("\n"))} for box in boxes
       )
+    else:
+      blocks.append({"type": "paragraph", "text": html.unescape(body)})
+    fields["rich_message"] = json.dumps(
+      {"blocks": blocks, "skip_entity_detection": True}
+    )
+    return {"data": fields, "files": {"chart": ("chart.png", image_png, "image/png")}}
+
+  async def send_rich_message(
+    self, target: ChatTarget, image_png: bytes, text: str
+  ) -> SendResult:
+    """Post a chart and its body together. An unanswered upload may have landed."""
+    if not self._ready(target) or self._cooling_down("sendRichMessage", target):
+      return SendResult(SendOutcome.FAILED, None)
+    request = self._rich_request(self._media_fields(target), text, image_png)
     try:
       async with httpx.AsyncClient(timeout=_telegram_timeout()) as client:
-        response = await client.post(
-          self._api_url("sendPhoto"),
-          data=fields,
-          files={"photo": ("chart.png", image_png, "image/png")},
-        )
-    except _UNKNOWN_SEND_ERRORS as exc:
+        response = await client.post(self._api_url("sendRichMessage"), **request)
+    except (*_UNKNOWN_SEND_ERRORS, httpx.WriteError) as exc:
       logger.error(
-        "Telegram sendPhoto chat_id=%s did not answer (%s: %s) — "
-        "the chart may be in the chat, not re-sending",
+        "Telegram sendRichMessage chat_id=%s did not answer (%s)",
         target.label,
         type(exc).__name__,
-        exc,
       )
       return SendResult(SendOutcome.UNKNOWN, None)
     except Exception as exc:
-      logger.exception(
-        "Exception on Telegram sendPhoto chat_id=%s: %s", target.label, exc
+      logger.error(
+        "Exception on Telegram sendRichMessage chat_id=%s: %s",
+        target.label,
+        type(exc).__name__,
       )
       return SendResult(SendOutcome.FAILED, None)
     self._note_rate_limit(response, target)
     if response.status_code != 200:
       logger.error(
-        "Telegram sendPhoto failed chat_id=%s: %s", target.label, response.text
+        "Telegram sendRichMessage failed chat_id=%s: %s",
+        target.label,
+        response.status_code,
       )
+      # A gateway can lose the response after Telegram accepted the upload.
+      # Falling back to sendMessage in that case would post a duplicate.
+      if response.status_code >= 500:
+        return SendResult(SendOutcome.UNKNOWN, None)
       return SendResult(SendOutcome.FAILED, None)
     message_id = _safe_json(response).get("message_id")
     if message_id is None:
@@ -748,8 +762,8 @@ class BroadcastNotifier:
   ) -> EditOutcome:
     """Rewrite the caption of a broadcast message that carries its chart.
 
-    Once a chart is attached the message is a photo, and ``editMessageText``
-    no longer applies to it. Same outcomes as :meth:`edit_message`: an
+    Photos sent before Rich Messages only support caption edits or media
+    replacement. Same outcomes as :meth:`edit_message`: an
     unchanged caption is OK, a deleted message is MISSING.
     """
     if not self._ready(target) or self._cooling_down("editMessageCaption", target):

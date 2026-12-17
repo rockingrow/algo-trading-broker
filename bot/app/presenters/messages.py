@@ -655,11 +655,11 @@ class AdminMessages:
       asked,
       "",
       "Each one keeps only <code>[CLOSED]Signal: &lt;id&gt;</code>. This can't be "
-      "undone, and nothing more will be posted about these trades. Only the "
-      "bodies go: no position is closed, and new trades are broadcast as usual. "
-      "The private chats are left whole — /signal brings any of these trades "
-      "back in full. A message carrying a chart keeps the picture, and the reply "
-      "notices under it stay.",
+      "undone, and nothing more will be posted about these trades. "
+      "Charts are removed from Rich Messages. Older photo messages keep their "
+      "pictures with a one-line caption. Reply notices and private copies stay. "
+      "This only edits messages, so no position is closed. New trades are "
+      "broadcast as usual. Use /signal to read the trade history.",
     ]
     if capped:
       # Said before the tap, not after.

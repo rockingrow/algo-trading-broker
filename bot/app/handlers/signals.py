@@ -14,8 +14,7 @@ answers linked users only.
 
 The id is taken from the command argument or asked for, and read leniently
 (``app/utils/signal_id.py``): the line it comes from is copied whole more often
-than it is retyped. The chart, where a trade had one, stays on the original
-message — this answer is text.
+than it is retyped. This lookup returns text and leaves the broadcast alone.
 """
 
 from __future__ import annotations

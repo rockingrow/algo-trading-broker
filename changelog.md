@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **New broadcast charts are removable.** The broker sends a Rich Message
+  when a chart is ready and adds a late chart to the existing text message.
+  Expiry and admin cleanup replace the whole public message with one line,
+  keeping its ID and link. Legacy photos keep their picture and receive the
+  line as a caption. No database change is required.
+
 - The bot accepts `/admin_signal` and `/find_signal` only in private chats
   with admins. Chat links page alongside their status rows. Both lookup
   commands split long histories into complete Telegram messages.
@@ -24,8 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sent bare. Behind them: `GET
   /v1/telegram/{telegram_user_id}/signals/{signal_uxid}` (the public body) and
   `GET /admin/broadcast-messages/{signal_uxid}` (the private body and the
-  chats). Read-only, both of them: nothing is posted, edited or changed, and the
-  chart of a trade that had one stays on its original message.
+  chats). Both lookups return text and leave the broadcast untouched.
 
 - **Signal messages can be cut down to one line on request.**
   `/admin_clean_signals` in the bot, or `POST /admin/broadcast-messages/clean`,
@@ -62,16 +67,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   message for 48 hours after it was posted, and with any sensible time to live
   every message is older than that when its turn comes, so deleting them was
   always refused. A refused edit retains the message id for retry. Only a
-  confirmed missing message loses its id. What
-  it cannot take away is the picture of a message carrying a position chart
-  (Telegram cannot turn a photo back into text, so the chart stays and the caption
-  becomes the one line) and the reply notices under the message, which stay where
-  they are. `broadcast_messages.delete_first_refused_at` is now unused: there is
-  no refusal to give up on.
+  confirmed missing message loses its id. Charts disappear from Rich Messages.
+  Legacy photos and existing reply notices remain.
+  `broadcast_messages.delete_first_refused_at` is now unused.
 
   **Only the public chats are collapsed** by this job and the clean run.
   Private copies keep the closing summary. Late charts cannot restore a
-  collapsed caption. A reopened trade that closes before delivery updates
+  collapsed message. A reopened trade that closes before delivery updates
   its original message with the new close unless an admin cleaned it.
 
 - **A new `LONG` / `SHORT` is only taken on while its `timestamp` is fresh, and

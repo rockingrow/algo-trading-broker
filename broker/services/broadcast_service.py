@@ -47,15 +47,11 @@ additionally carries the strategy name, signal id, the worker/status table and
 (when enabled) the raw indicator/input dump — each chat stores the exact text
 it holds, so the two can diverge further without a schema change.
 
-**A cycle's message carries QTE's position chart.** When a chart is in the
-:class:`~broker.services.chart_service.ChartStore`, the message is a photo
-whose caption is the body: posted as one if the chart came first, turned into
-one (``editMessageMedia``) if the text went out first, and its picture swapped
-for the exit chart at the close. The dispatcher is the only writer of a
-message, charts included, because a media edit replaces the caption too and
-must carry the current body. A caption holds 1024 characters, not 4096, and a
-photo never becomes text again, so every body a photo receives goes through
-``format_broadcast_caption``.
+**A cycle's message carries QTE's position chart.** A Rich Message holds the
+chart and body in separate blocks. When the text went out first, the dispatcher
+adds those blocks with ``editMessageText``. Each subsequent edit supplies the
+whole message, including the chart until collapse. Older photo messages keep
+their 1024-character captions and use media edits for replacement charts.
 
 **A closed cycle's message does not keep the whole trade.** The transaction
 that closes a cycle stamps it with ``expires_at`` (unless the feature is
@@ -71,9 +67,8 @@ edited back in.
 Collapsing, not deleting: Telegram only lets a bot delete a message for 48 hours
 after it was posted, and a closed trade's message is dealt with days later, so
 every delete of a message worth clearing was refused. An edit has no deadline.
-What an edit cannot do is take the picture off a photo, so a collapsed message
-that carries a position chart keeps the chart and loses only its caption's
-detail, and the reply notices under it are left where they are.
+Collapsing removes a Rich Message's chart. A legacy photo keeps its picture
+and only its caption changes. Reply notices stay in both cases.
 
 **An operator can collapse a trade on request.** A clean run has the dispatcher
 cut a cycle's messages down to that line, running or closed
@@ -146,6 +141,7 @@ from broker.schemas.core import (
 from broker.schemas.trade_event_schema import PositionEvent
 from broker.schemas.webhook_schema import WebhookPayload
 from broker.services.chart_service import (
+  RICH_ATTACHMENT_PREFIX,
   UNKNOWN_ATTACHMENT,
   ChartImage,
   ChartRetry,
@@ -855,12 +851,12 @@ class BroadcastDispatcher:
 
     Called by ``PositionChartConsumer`` when a chart arrives. True when there
     is nothing left to do — including when the cycle or a chat's message does
-    not exist yet, because the cycle's first send posts the photo itself. False
+    not exist yet, because the cycle's first send includes the chart. False
     when Telegram refused an edit. A ChartRedraw asks for a replacement PNG
     outside the cycle lock, before the consumer retries.
 
-    Takes the cycle's lock, like :meth:`dispatch`: the media edit replaces the
-    caption, so it must carry the body as it stands, not race a body edit.
+    Takes the cycle's lock like :meth:`dispatch`. A chart edit replaces the
+    entire body and needs the latest state.
     Touches neither the write log nor ``delivered_seq`` — the body is not newer,
     only its picture is.
     """
@@ -885,6 +881,7 @@ class BroadcastDispatcher:
       if self._past_deadline(view, settings_values) or is_cleaned(view.message):
         return True
       chats = {chat.chat_id: chat for chat in view.chats}
+      bodies: dict[BroadcastAudienceEnum, str] | None = None
       captions: dict[BroadcastAudienceEnum, str] | None = None
       done = True
       for audience, chat in self._targets(
@@ -893,29 +890,38 @@ class BroadcastDispatcher:
         stored_chat_id = _raw_id(chat)
         existing = chats.get(stored_chat_id)
         message_id = getattr(existing, "message_id", None)
-        # A delayed media retry replaces the caption too. Even if expiry was
+        # A delayed chart retry replaces the body too. Even if expiry was
         # disabled since, only a new delivery may restore a collapsed copy.
         if not message_id or is_collapsed_chat(existing):
           continue
         if redraw is not None:
           return redraw
-        if attached.get(stored_chat_id) == image.name:
+        attachment = attached.get(stored_chat_id)
+        if image.is_attached(attachment):
           continue
-        if captions is None:
+        if bodies is None or captions is None:
+          bodies = self._render(view, settings_values, caption=False)
           captions = self._render(view, settings_values, caption=True)
-        caption = captions[audience]
-        outcome = await self._notifier.edit_photo(chat, message_id, image.png, caption)
-        if outcome is EditOutcome.OK:
-          await self._mark_attached(view, stored_chat_id, image.name)
+        outcome, body, now_carries = await self._edit(
+          chat,
+          message_id,
+          bodies[audience],
+          caption=captions[audience],
+          image=image,
+          attached=attachment,
+          chart_only=True,
+        )
+        if outcome is EditOutcome.OK and now_carries is not None:
+          await self._mark_attached(view, stored_chat_id, now_carries)
           await self._repository.upsert_chat(
             view.message.id,
             audience=audience,
             chat_id=stored_chat_id,
             message_id=None,
-            message=caption,
+            message=body,
           )
         elif outcome is EditOutcome.MISSING:
-          # Deleted from the chat: the next pass re-sends the cycle, as a photo.
+          # The next pass sends the cycle again with its chart.
           if not await self._repository.mark_chat_message_gone(
             view.message.id, chat_id=stored_chat_id
           ):
@@ -1155,12 +1161,8 @@ class BroadcastDispatcher:
     image, attached, redraw = await self._chart_state(view)
     if redraw and not edit_only:
       self._retry_chart(view)
-    # A photo's caption: for a message that carries a chart or is about to.
-    # Rendered whenever charts are on, because a message may turn out to be a
-    # photo the index forgot (see ``EditOutcome.NOT_TEXT``).
-    captions = (
-      self._render(view, settings_values, caption=True) if self._charts_on() else {}
-    )
+    # Even a missing chart index can hide a legacy Telegram photo.
+    captions = self._render(view, settings_values, caption=True) if view.chats else {}
     chats = {chat.chat_id: chat for chat in view.chats}
 
     # One notice per event of the cycle, same for both audiences: an edit is
@@ -1267,11 +1269,8 @@ class BroadcastDispatcher:
   ) -> bool:
     """Edit this chat's message, or send it a new one when there is none.
 
-    With a chart (*image*) the message is a photo and *caption* its body: a
-    new message is posted as one, a text message is turned into one, and a
-    photo carrying an older chart has its picture swapped. A photo is edited
-    with ``editMessageCaption`` from then on. *attached* is the chart this
-    chat's message carries already, None for a text message.
+    Rich Messages carry the full body alongside the chart. Only an existing
+    photo needs the shorter *caption*. The index records the chart per chat.
 
     Only an edit that reports the message as *gone* (deleted from the channel)
     falls back to a fresh send — a cycle that can no longer be updated is worth
@@ -1318,16 +1317,18 @@ class BroadcastDispatcher:
       outcome, text, now_carries = await self._edit(
         chat, message_id, text, caption=caption, image=image, attached=attached
       )
-      if outcome is EditOutcome.OK and now_carries is not None and view is not None:
-        await self._mark_attached(view, stored_chat_id, now_carries)
       if outcome is EditOutcome.OK:
+        if now_carries is not None and view is not None and self._charts_on():
+          await self._mark_attached(view, stored_chat_id, now_carries)
         if (
           view is not None
           and image is not None
-          and (now_carries if now_carries is not None else attached) != image.name
+          and not image.is_attached(
+            now_carries if now_carries is not None else attached
+          )
           and not edit_only
         ):
-          # The caption succeeded. Once delivered_seq advances there may
+          # The body succeeded. Once delivered_seq advances there may
           # never be another broadcast pass to retry a refused early exit.
           self._retry_chart(view)
         announced = await self._notify_updates(
@@ -1382,32 +1383,29 @@ class BroadcastDispatcher:
         message_id,
       )
 
-    sent_photo = False
-    if image is not None and caption is not None:
-      outcome, new_message_id = await self._notifier.send_photo(
-        chat, image.png, caption
+    sent_rich = False
+    if image is not None:
+      outcome, new_message_id = await self._notifier.send_rich_message(
+        chat, image.png, text
       )
-      sent_photo = outcome is not SendOutcome.FAILED
+      sent_rich = outcome is not SendOutcome.FAILED
       if outcome is SendOutcome.FAILED:
-        # The cycle matters more than its picture: post the text, and let the
-        # next attach turn it into a photo.
+        # Only an explicit refusal makes a second send safe.
         log.log(
           self._failure_level(chat),
-          "Broadcast photo refused chat_id=%s — posting text",
+          "Rich broadcast refused chat_id=%s — posting text",
           chat.label,
         )
-      else:
-        text = caption
-    if not sent_photo:
+    if not sent_rich:
       outcome, new_message_id = await self._send(chat, text)
     if outcome is SendOutcome.OK and new_message_id and view is not None:
-      if sent_photo:
-        await self._mark_attached(view, stored_chat_id, image.name)
+      if sent_rich and image is not None:
+        await self._mark_attached(view, stored_chat_id, image.rich_attachment)
       elif attached:
         # A fresh text message replaced a photo that was deleted: it carries
         # nothing yet, so its edits go back to editMessageText.
         await self._mark_attached(view, stored_chat_id, "")
-      if image is not None and not sent_photo:
+      if image is not None and not sent_rich:
         self._retry_chart(view)
     if outcome is SendOutcome.UNKNOWN:
       # Telegram never answered, so there is no message id — but the message
@@ -1465,51 +1463,48 @@ class BroadcastDispatcher:
     caption: str | None,
     image: ChartImage | None,
     attached: str | None,
+    chart_only: bool = False,
   ) -> tuple[EditOutcome, str, str | None]:
-    """One edit of an existing message.
+    """Return the outcome, displayed body and index change (empty clears it).
 
-    Returns the outcome, the body sent, and the attachment to record for the
-    chat when the edit changed what its message carries (else None; ``""``
-    records that it carries nothing).
-
-    Text message, no chart → ``editMessageText`` (the path before charts).
-    A chart it does not carry yet → ``editMessageMedia``, picture and caption
-    in one call. A photo already carrying the latest chart → the caption only.
-    A text edit Telegram answers with "no text" means the message is a photo
-    the chart index forgot: the caption is edited instead, so the cycle keeps
-    updating, and the message is recorded as a photo — and the other way
-    round for a caption edit answered with "no caption". A refused picture
-    still lets the body through.
+    A Rich Message edit replaces all blocks, including an unchanged chart.
+    Only use editMessageMedia after Telegram confirms a legacy photo. A stale
+    index must never turn a removable chart into a permanent photo. A chart
+    retry leaves the previous body alone on failure, while a delivery can
+    still advance the body and schedule another chart attempt.
     """
-    if caption is not None and image is not None and attached != image.name:
-      outcome = await self._notifier.edit_photo(chat, message_id, image.png, caption)
+    legacy = bool(attached and not attached.startswith(RICH_ATTACHMENT_PREFIX))
+    if image is not None and (not legacy or attached != image.name):
+      outcome = await self._notifier.edit_message(
+        chat, message_id, text, image_png=image.png
+      )
       if outcome is EditOutcome.OK:
-        return outcome, caption, image.name
-      if outcome is EditOutcome.MISSING:
-        return outcome, caption, None
-      # The picture was refused, not the cycle: the body still goes out below,
-      # and ``attach_chart`` (or the next pass) tries the picture again.
+        return outcome, text, image.rich_attachment
+      if outcome is EditOutcome.NOT_TEXT and caption is not None:
+        legacy = True
+        outcome = await self._notifier.edit_photo(chat, message_id, image.png, caption)
+        if outcome is EditOutcome.OK:
+          return outcome, caption, image.name
+      if outcome is EditOutcome.MISSING or chart_only:
+        return outcome, text, None
       log.log(
         self._failure_level(chat),
         "Chart refused chat_id=%s message_id=%s — updating the body only",
         chat.label,
         message_id,
       )
-    if caption is not None and attached:
+    if caption is not None and legacy:
       outcome = await self._notifier.edit_caption(chat, message_id, caption)
       if outcome is not EditOutcome.NOT_CAPTION:
-        return outcome, caption, None
-      # The index says photo but the message is text: edit it as text, and
-      # record that it carries nothing.
-      outcome = await self._notifier.edit_message(chat, message_id, text)
-      return outcome, text, ""
+        known_photo = attached and not attached.startswith(RICH_ATTACHMENT_PREFIX)
+        return outcome, caption, None if known_photo else UNKNOWN_ATTACHMENT
     outcome = await self._notifier.edit_message(chat, message_id, text)
     if outcome is EditOutcome.NOT_TEXT:
       if caption is None:
         return EditOutcome.FAILED, text, None
       outcome = await self._notifier.edit_caption(chat, message_id, caption)
       return outcome, caption, UNKNOWN_ATTACHMENT
-    return outcome, text, None
+    return outcome, text, "" if attached else None
 
   async def _catch_up_notices(
     self,
@@ -1834,21 +1829,21 @@ class BroadcastDispatcher:
     Count only a confirmed edit with a successful database write. A missing
     message leaves the work list once its id has been cleared.
 
-    The body is rendered inside the lock from the cycle as it stands, and the
-    same line is sent as text or as a caption: a message carrying a position
-    chart is a photo, and :meth:`_edit` falls back to ``editMessageCaption`` for
-    it. Telegram has no way to take the picture off a photo message, so a
-    collapsed photo keeps its chart and loses only its caption's detail.
+    A plain text edit drops all rich blocks. A legacy photo keeps its chart
+    and receives the same line as its caption.
     """
     body = format_collapsed_body(view.message)
+    if attached is None and self._charts_on():
+      message = view.message
+      attachments = await asyncio.to_thread(
+        self._charts.attached, message.symbol, message.strategy, message.signal_uxid
+      )
+      attached = attachments.get(target.row.chat_id)
     outcome, text, now_carries = await self._edit(
       target.chat, target.message_id, body, caption=body, image=None, attached=attached
     )
     if outcome is EditOutcome.OK and now_carries is not None and self._charts_on():
-      # The edit found out what the message is: a photo the chart index forgot
-      # (``NOT_TEXT``). Recorded here as the delivery path records it, or every
-      # later edit of this message pays for the same discovery again. With
-      # charts off there is no index to keep.
+      # A reopened trade may need to restore the same chart from disk.
       await self._mark_attached(view, target.row.chat_id, now_carries)
     if outcome is EditOutcome.MISSING:
       # Somebody deleted it by hand. The row stops naming a dead id, exactly as

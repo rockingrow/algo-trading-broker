@@ -288,10 +288,8 @@ def format_collapsed_body(record) -> str:
   later. An edit has no such deadline, so this works whatever the message's age
   — which is the whole reason the flow is an edit.
 
-  Short enough for a photo caption as it is, so the same line serves a message
-  that carries a position chart. Telegram cannot take the picture off such a
-  message (there is no API for turning a photo back into text), so a collapsed
-  photo keeps its chart and loses only its caption's detail.
+  This line replaces the entire Rich Message, chart included. It also fits
+  the caption of a legacy photo, where Telegram keeps the picture.
   """
   if not record.signal_uxid:
     return f"[{BroadcastStatusEnum.CLOSED.value}]"
@@ -518,9 +516,8 @@ def format_broadcast_caption(
 ) -> str:
   """The broadcast body cut down to fit a photo caption.
 
-  A message that carries its chart is a photo, and a photo caption holds 1024
-  characters where a text message holds 4096 — and a photo can never become
-  text again, so every later edit has to fit as well. Parts are shed in order
+  Legacy Telegram photos have a 1024-character caption budget. New chart
+  broadcasts carry their full body in rich blocks. Parts are shed in order
   of how little a channel reader loses: the raw dump, the worker table, the
   settings line, then the oldest actions (the newest stay). Each step drops
   whole ``<pre>`` boxes or whole blocks, so the HTML stays valid.
