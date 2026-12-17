@@ -363,12 +363,9 @@ _UNKNOWN_SEND_ERRORS = (
 )
 
 
-#: Bot API error fragments (lower-cased) that mean the message is unrecoverable.
-_MESSAGE_GONE_MARKERS = (
-  "message to edit not found",
-  "message can't be edited",
-  "message_id_invalid",
-)
+#: Only a confirmed absence lets a broadcast forget its message id. A refusal
+#: to edit can be temporary, for example while a channel permission is missing.
+_MESSAGE_GONE_MARKERS = ("message to edit not found",)
 
 #: What ``editMessageText`` answers when the message carries media instead.
 _NOT_TEXT_MARKER = "there is no text in the message to edit"
@@ -856,6 +853,8 @@ class BroadcastNotifier:
 #: recovers from MISSING by re-sending; for a DM those three mean re-sending
 #: would fail too, so the card is forgotten instead.
 _DM_GONE_MARKERS = _MESSAGE_GONE_MARKERS + (
+  "message can't be edited",
+  "message_id_invalid",
   "chat not found",
   "bot was blocked by the user",
   "user is deactivated",

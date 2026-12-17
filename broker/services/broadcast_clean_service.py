@@ -54,11 +54,8 @@ MAX_FAILURES_IN_A_ROW = 5
 #: How long shutdown waits for the trade being cleaned before cancelling it.
 #: Well under the ten seconds Docker gives a container to stop.
 STOP_TIMEOUT_SECONDS = 5.0
-#: Trades one run takes, the oldest first. A trade carries two messages (the
-#: private and the public body) and each is a paced Telegram call, so this is
-#: around twenty minutes of editing: long enough to clear a channel in a few
-#: runs, short enough that an operator can watch one end, and bounded whatever
-#: the table holds. Raise it per request if you mean to wait longer.
+#: Trades one run takes, oldest first. Each public copy requires a paced
+#: Telegram edit, so a trade with multiple public copies takes longer.
 TRADES_PER_RUN = 500
 
 

@@ -185,12 +185,10 @@ things happen:
    A message is therefore collapsed at the first midnight *after* its time to
    live has passed.
 
-**Only the public chats are collapsed.** A private broadcast chat keeps the
-whole trade for ever — it is the operator's own record, the one
-[`/admin_signal`](#getting-a-collapsed-trade-back-signal-and-admin_signal) links back into. Neither this job nor
-[a clean run](#collapsing-signal-messages-on-request) ever edits a private
-message, and neither counts one. Any reader can also have a trade re-rendered in
-full with [`/signal`](#getting-a-collapsed-trade-back-signal-and-admin_signal), collapsed in the channel or not.
+**Only public messages collapse to one line.** Private copies retain the
+closing summary. Both the nightly job and [manual cleanup](#collapsing-signal-messages-on-request)
+exclude those copies from their counts. A linked user can read the full
+public history with [`/signal`](#getting-a-collapsed-trade-back-signal-and-admin_signal).
 
 | Setting | Default | Admin API | Bot |
 | --- | --- | --- | --- |
@@ -199,13 +197,15 @@ full with [`/signal`](#getting-a-collapsed-trade-back-signal-and-admin_signal), 
 
 Notes:
 
-- **The message is edited, not deleted.** The Bot API only lets a bot delete a
-  message for 48 hours after it was posted, and with the default time to live
-  every message is older than that when its turn comes — so deleting them never
-  worked. Editing has no such limit and needs no extra admin right. A failed
-  edit — a timeout, a rate limit — is tried again a few times the same night and
-  on every later night, for as long as it takes; there is nothing to give up on,
-  because a bot may always edit a message it posted itself.
+- The default lifetime exceeds Telegram's 48-hour deletion window, so the
+  broker edits the original message. If Telegram refuses the edit, the broker
+  keeps the id and retries that night and on subsequent nights. Check the
+  bot's permissions if the refusal persists. Only a confirmed missing message
+  is marked `GONE`. It contributes zero to the number of messages edited.
+- Late chart updates and retries leave a collapsed caption alone, even after
+  expiry is switched off. The nightly query uses `expires_at` and each chat's
+  state and message id. Clearing `cleaned_at` does not schedule another pass.
+  Use the **Only CLOSED** scope for old public messages without a deadline.
 - **What an edit cannot take away** is the picture of a message carrying a
   [position chart](nats.md) — Telegram has no way to turn a photo back
   into text — and the reply notices under the message, which are themselves too
@@ -222,8 +222,9 @@ Notes:
   already down to its line is left alone entirely.
 - A trade whose entry was never recorded keeps its full message until it is
   collapsed: the four lines would have no price to show.
-- A cycle that is [reopened](#what-closes-a-cycle) loses its deadline and has its
-  full body edited back into the same message.
+- When an expired cycle [reopens](#what-closes-a-cycle), the broker restores
+  its body in the same message. If it closes again before delivery, the new
+  closing summary replaces the old line. An admin clean remains final.
 - Only messages the broker knows the id of can be edited. A message whose send
   Telegram never answered stays in the chat as it is.
 - `SILENT_SIGNAL` does not stop the collapsing: it silences what is posted.
@@ -265,8 +266,8 @@ before the first message is edited.
   trades broadcast while the question sat on screen are left alone. A
   confirmation older than five minutes is not acted on at all — run the command
   again.
-- **One run takes 500 trades**, the oldest first — about twenty minutes of
-  editing. A channel holding more needs several runs: the confirmation says so
+- **One run takes 500 trades**, the oldest first. The duration depends on the
+  number of public copies. A channel holding more needs several runs. The confirmation says so
   before you tap, and the progress message says the run took only the oldest
   ones. Each run carries on from the oldest trade left.
 - The broker edits about one message a second and waits out Telegram's rate
@@ -288,7 +289,11 @@ whole `[CLOSED]Signal: 4330216F2E02A8B9` line, or just the id, in either case.
 | Command | Who | What comes back |
 | --- | --- | --- |
 | `/signal <id>` | any linked user | The trade re-rendered from its stored events: the position block and the whole action timeline. The **public** body — no strategy, no worker table, no chat ids |
-| `/admin_signal <id>` | admins | The **private** body, plus every chat the trade was broadcast to, what each chat's message is now, and a `t.me` link into each — one tap lands on the message |
+| `/admin_signal <id>` | admins in a private chat with the bot | The **private** body and a paged list of chat copies with their current state and available `t.me` links |
+
+Long histories arrive in several messages. The admin lookup, its
+`/find_signal` alias, the id prompt and page controls work only in a private
+chat. Turning a page updates the list and its buttons together.
 
 Both answer from the events in
 [`broadcast_messages.events`](database.md#broadcast_messages-table), not from

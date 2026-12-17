@@ -1036,6 +1036,8 @@ class SqlAlchemyBroadcastMessageRepository:
     collapsed_at: datetime,
     state: BroadcastTelegramStateEnum,
     message: str,
+    event_count: int,
+    delivered_seq: int,
   ) -> bool:
     """Record that a chat's message is down to its one line.
 
@@ -1046,9 +1048,9 @@ class SqlAlchemyBroadcastMessageRepository:
 
     The ``message_id`` stays: the message is still in the chat, and a reopen
     edits the full body back into that same message rather than posting a new
-    one. So do ``notified_event_count`` and the reply notice ids — the notices
-    are left where they are, and nothing is owed a catch-up. *message* is the
-    line the chat now holds. False when the row could not be updated (logged).
+    one. Advance both delivery counters through the snapshot that was collapsed
+    so a reopen never replays notices from the previous close. Existing reply
+    ids stay intact. False when the row could not be updated (logged).
     """
     try:
       async with _session.get_session() as session:
@@ -1063,6 +1065,8 @@ class SqlAlchemyBroadcastMessageRepository:
           return False
         row.message = message
         row.collapsed_at = collapsed_at
+        row.notified_event_count = max(row.notified_event_count or 0, event_count)
+        row.delivered_seq = max(row.delivered_seq or 0, delivered_seq)
         if row.telegram_state != BroadcastTelegramStateEnum.CLEANED:
           row.telegram_state = state
         row.last_error = None

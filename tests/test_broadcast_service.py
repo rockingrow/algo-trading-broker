@@ -386,13 +386,23 @@ class FakeBroadcastRepository:
 
   # -- expiry --
   async def mark_chat_collapsed(
-    self, broadcast_message_id, *, chat_id, collapsed_at, state, message
+    self,
+    broadcast_message_id,
+    *,
+    chat_id,
+    collapsed_at,
+    state,
+    message,
+    event_count,
+    delivered_seq,
   ):
     row = self.chats.get(broadcast_message_id, {}).get(chat_id)
     if row is None:
       return False
     row.message = message
     row.collapsed_at = collapsed_at
+    row.notified_event_count = max(row.notified_event_count or 0, event_count)
+    row.delivered_seq = max(row.delivered_seq or 0, delivered_seq)
     if row.telegram_state != BroadcastTelegramStateEnum.CLEANED:
       row.telegram_state = state
     row.last_error = None

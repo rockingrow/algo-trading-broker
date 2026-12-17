@@ -229,6 +229,8 @@ async def test_a_collapse_records_who_asked_and_cleaned_is_final(
     collapsed_at=_now(),
     state=collapsed_by,
     message="[CLOSED]Signal: AB",
+    event_count=2,
+    delivered_seq=3,
   )
 
   assert row.telegram_state is expected
@@ -569,19 +571,37 @@ async def test_a_trade_with_only_private_messages_is_not_listed_for_a_clean(repo
   assert repo.chats[cycle.id]["-100"].message_id == "101"
 
 
-async def test_a_message_deleted_by_hand_counts_as_cleaned(repo):
+async def test_a_missing_message_is_retired_without_counting_an_edit(repo):
   dispatcher, telegram = _collapsing(repo)
   cycle = await _open_cycle(repo, dispatcher)
   telegram.edit_outcomes = {"101": EditOutcome.MISSING}
 
   collapse = await dispatcher.clean_cycle(cycle.id, scope=ALL)
 
-  assert collapse == CycleCollapse(CollapseOutcome.OK, collapsed=1)
+  assert collapse == CycleCollapse(CollapseOutcome.OK, collapsed=0)
   chat = repo.chats[cycle.id]["-100"]
   assert chat.message_id is None
   assert chat.telegram_state is State.GONE
   # The operator's decision still holds for the trade as a whole.
   assert is_cleaned(cycle)
+
+
+async def test_a_missing_message_is_retried_if_its_id_could_not_be_cleared(
+  repo, monkeypatch
+):
+  dispatcher, telegram = _collapsing(repo)
+  cycle = await _open_cycle(repo, dispatcher)
+  telegram.edit_outcomes = {"101": EditOutcome.MISSING}
+  with monkeypatch.context() as failed_write:
+    failed_write.setattr(repo, "mark_chat_message_gone", _never)
+    result = await dispatcher.clean_cycle(cycle.id, scope=ALL)
+    assert result == CycleCollapse(CollapseOutcome.FAILED)
+    assert repo.chats[cycle.id]["-100"].message_id == "101"
+
+  assert await dispatcher.clean_cycle(cycle.id, scope=ALL) == CycleCollapse(
+    CollapseOutcome.OK, collapsed=0
+  )
+  assert repo.chats[cycle.id]["-100"].telegram_state is State.GONE
 
 
 async def test_a_message_that_could_not_be_edited_stays_recorded_as_posted(repo):
@@ -727,9 +747,8 @@ async def test_a_message_that_could_not_be_collapsed_is_cut_down_by_the_next_eve
 
   The delivery renders the cleaned cycle as its line, so the chat the clean run
   could not reach is cut down here instead — silently, because a reply notice is
-  a new message and a cleaned trade posts none. The row goes back to calling the
-  message full, so the next clean run records it; asking Telegram again costs
-  one "message is not modified".
+  a new message and a cleaned trade posts none. The delivery also retires it
+  from the next clean run.
   """
   telegram = _Telegram(edit_outcomes={"102": EditOutcome.FAILED})
   dispatcher, _ = _collapsing(repo, telegram=telegram, public="-100,-200")
@@ -742,6 +761,8 @@ async def test_a_message_that_could_not_be_collapsed_is_cut_down_by_the_next_eve
   await dispatcher.dispatch(cycle.id)
 
   assert telegram.edited == [("-200", "102", _LINE)]
+  assert repo.chats[cycle.id]["-200"].telegram_state is State.CLEANED
+  assert await repo.count_full_messages() == {}
   assert telegram.replied == []
   assert len(telegram.sent) == 2
   assert _settled(repo)

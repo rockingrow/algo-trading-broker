@@ -8,16 +8,25 @@ claimed that the broker did not say.
 
 from __future__ import annotations
 
+import html
+import re
+from types import SimpleNamespace
 from typing import Any, Optional
+from unittest.mock import AsyncMock
 
 import pytest
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage, StorageKey
+from aiogram.types import CallbackQuery, Chat, Message, User
 
+from app import paged_lists
+from app.config import settings
 from app.handlers.admin import (
   cancel_admin_signal,
+  cb_signal_chats_page,
   cmd_admin_signal,
   receive_admin_signal,
+  router,
 )
 from app.states import AdminFindSignal
 
@@ -90,7 +99,77 @@ def state() -> FSMContext:
 
 
 def _urls(markup) -> list[str]:
-  return [button.url for row in markup.inline_keyboard for button in row]
+  return [button.url for row in markup.inline_keyboard for button in row if button.url]
+
+
+def _incoming(chat_type: str, text: str) -> Message:
+  return Message(
+    message_id=1,
+    date=1,
+    chat=Chat(id=1 if chat_type == "private" else -1, type=chat_type),
+    from_user=User(id=1, is_bot=False, first_name="Test"),
+    text=text,
+  )
+
+
+@pytest.mark.parametrize("chat_type", ["private", "group", "supergroup"])
+@pytest.mark.parametrize("command", ["admin_signal", "find_signal", "prompt", "reply"])
+async def test_only_private_admin_chats_can_start_or_finish_a_lookup(
+  state, monkeypatch, chat_type, command
+):
+  monkeypatch.setattr(settings, "TELEGRAM_ADMIN_IDS", "1")
+  answer = AsyncMock()
+  monkeypatch.setattr(Message, "answer", answer)
+  broker = FakeAdminBroker(trade=_trade())
+  text = f"/{command} {UXID}"
+  if command == "reply":
+    text = UXID
+    await state.set_state(AdminFindSignal.waiting_for_id)
+  elif command == "prompt":
+    text = "/admin_signal"
+  await router.propagate_event(
+    "message",
+    _incoming(chat_type, text),
+    bot=AsyncMock(),
+    state=state,
+    raw_state=await state.get_state(),
+    broker_admin=broker,
+  )
+  if chat_type != "private":
+    assert not broker.asked
+    answer.assert_not_awaited()
+    if command == "prompt":
+      assert await state.get_state() is None
+  elif command == "prompt":
+    assert await state.get_state() == AdminFindSignal.waiting_for_id.state
+  else:
+    assert broker.asked == [UXID]
+    assert "strat" in answer.await_args.args[0]
+
+
+@pytest.mark.parametrize(
+  ("chat_type", "admin"), [("supergroup", True), ("private", False), ("private", True)]
+)
+async def test_page_turns_also_require_a_private_chat_and_an_admin(
+  chat_type, admin, monkeypatch
+):
+  monkeypatch.setattr(settings, "TELEGRAM_ADMIN_IDS", "1" if admin else "")
+  edit = AsyncMock()
+  monkeypatch.setattr(Message, "edit_text", edit)
+  monkeypatch.setattr(CallbackQuery, "answer", AsyncMock())
+  message = _incoming(chat_type, "Messages")
+  call = CallbackQuery(
+    id="test",
+    chat_instance="test",
+    from_user=message.from_user,
+    message=message,
+    data=f"asig:{UXID}:0",
+  )
+  broker = FakeAdminBroker(trade=_trade())
+  await router.propagate_event("callback_query", call, broker_admin=broker)
+  allowed = admin and chat_type == "private"
+  assert broker.asked == ([UXID] if allowed else [])
+  assert edit.await_count == int(allowed)
 
 
 # ── The command with an id ──────────────────────────────────────────
@@ -128,6 +207,67 @@ async def test_a_pasted_closed_line_is_the_id(state):
   )
 
   assert broker.asked == [UXID]
+
+
+async def test_chat_links_and_text_turn_together_without_reposting_the_body(state):
+  message = FakeMessage()
+  size = paged_lists.SIGNAL_CHATS.page_size
+  chats = [
+    dict(
+      _trade()["chats"][1], chat_id=f"@chat{index}", link=f"https://t.me/chat{index}/1"
+    )
+    for index in range(80)
+  ]
+  chats[0]["link"] = None
+  broker = FakeAdminBroker(trade=_trade(chats=chats))
+  await cmd_admin_signal(message, FakeCommand(UXID), state, broker)
+  [(details, no_buttons), (first, keyboard)] = message.answers
+  assert "Actions:" in details and no_buttons is None
+  assert "Actions:" not in first and f"1–{size} / 80" in first
+  assert "@chat0" in first and f"@chat{size}<" not in first
+  assert _urls(keyboard) == [chat["link"] for chat in chats[1:size]]
+  callback = keyboard.inline_keyboard[-1][-1].callback_data
+  assert callback == f"asig:{UXID}:{size}"
+  assert len(callback.encode()) <= 64
+  call = SimpleNamespace(data=callback, message=AsyncMock(), answer=AsyncMock())
+  await cb_signal_chats_page(call, broker)
+  edit = call.message.edit_text.await_args
+  assert f"@chat{size}<" in edit.args[0] and "@chat0" not in edit.args[0]
+  assert "Actions:" not in edit.args[0]
+  assert edit.kwargs["link_preview_options"].is_disabled
+  markup = edit.kwargs["reply_markup"]
+  assert _urls(markup) == [chat["link"] for chat in chats[size : 2 * size]]
+  assert markup.inline_keyboard[-1][0].callback_data == f"asig:{UXID}:0"
+  call.answer.assert_awaited_once()
+
+
+@pytest.mark.parametrize("data", ["asig:wrong:0", "asig:0", f"asig:{UXID}:bad"])
+async def test_malformed_page_turn_never_starts_a_lookup(data):
+  broker = FakeAdminBroker(trade=_trade())
+  call = SimpleNamespace(data=data, message=AsyncMock(), answer=AsyncMock())
+  await cb_signal_chats_page(call, broker)
+  assert broker.asked == []
+  call.answer.assert_awaited_once()
+  call.message.edit_text.assert_not_awaited()
+
+
+async def test_a_long_body_is_split_without_losing_text_or_breaking_html(state):
+  message = FakeMessage()
+  raw = "A < B & C\n" + "🟩" * 5000 + "\n" + "level & value\n" * 700
+  trade = _trade(body="Entry\n</pre>\n<pre>" + html.escape(raw))
+  await cmd_admin_signal(
+    message, FakeCommand(UXID), state, FakeAdminBroker(trade=trade)
+  )
+  assert len(message.answers) > 2
+  parts = []
+  for text, _ in message.answers:
+    visible = html.unescape(re.sub("<[^>]+>", "", text))
+    assert len(visible.encode("utf-16-le")) // 2 <= 4096
+    assert text.count("<pre>") == text.count("</pre>")
+    parts.extend(re.findall(r"<pre>(.*?)</pre>", text, re.S))
+  assert html.unescape("".join(parts)) == "Entry\n" + raw.rstrip()
+  assert all(markup is None for _, markup in message.answers[:-1])
+  assert _urls(message.answers[-1][1])
 
 
 async def test_a_trade_an_operator_cleaned_says_so(state):

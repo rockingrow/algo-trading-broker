@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The bot accepts `/admin_signal` and `/find_signal` only in private chats
+  with admins. Chat links page alongside their status rows. Both lookup
+  commands split long histories into complete Telegram messages.
+
 - **A collapsed trade can be read back by its signal id.** `/signal <id>` in the
   bot shows any linked user the trade again — the position block and the whole
   action timeline, re-rendered from the events the broker stored, however old
@@ -57,17 +61,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The messages are **edited, not deleted**: the Bot API only lets a bot delete a
   message for 48 hours after it was posted, and with any sensible time to live
   every message is older than that when its turn comes, so deleting them was
-  always refused. Editing has no such limit and needs no extra admin right. What
+  always refused. A refused edit retains the message id for retry. Only a
+  confirmed missing message loses its id. What
   it cannot take away is the picture of a message carrying a position chart
   (Telegram cannot turn a photo back into text, so the chart stays and the caption
   becomes the one line) and the reply notices under the message, which stay where
   they are. `broadcast_messages.delete_first_refused_at` is now unused: there is
   no refusal to give up on.
 
-  **Only the public chats are collapsed**, by this job and by the clean run
-  alike. A private broadcast chat keeps the whole trade for ever — it is the
-  operator's own record of it — so a private message is never edited down and
-  never counted as one still showing the trade in full.
+  **Only the public chats are collapsed** by this job and the clean run.
+  Private copies keep the closing summary. Late charts cannot restore a
+  collapsed caption. A reopened trade that closes before delivery updates
+  its original message with the new close unless an admin cleaned it.
 
 - **A new `LONG` / `SHORT` is only taken on while its `timestamp` is fresh, and
   a refusal is now a row.** An entry whose payload `timestamp` is more than

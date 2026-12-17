@@ -197,7 +197,7 @@ The handlers also still accept the old un-prefixed names (`/accounts`, `/rotate`
 | `/admin_public_reply_notify [enable\|disable]` | View, or set whether the **public** broadcast posts a reply notice on each new action (default enabled) | `GET` + `POST /admin/settings/public-reply-notify` |
 | `/admin_closed_expiry [enable\|disable]` | View, or set whether the broadcast message of a closed trade is shortened and later cut down to one line (default enabled) | `GET` + `POST /admin/settings/closed-message-expiry` |
 | `/admin_closed_ttl [seconds]` | View, or set how many seconds a closed trade's broadcast message keeps its body before the nightly job cuts it down to one line (default `259200`, 3 days) | `GET` + `POST /admin/settings/closed-message-ttl` |
-| `/admin_signal [id]` | One trade by the id its message carries: the private body, every chat it was broadcast to with what its message is now, and a `t.me` link into each (one tap lands on the message). Reads a pasted `[CLOSED]Signal: <id>` line as the id; asks for one when sent bare | `GET /admin/broadcast-messages/{signal_uxid}` |
+| `/admin_signal [id]` | In a private chat with the bot, show the private trade history and browse its chat copies, states and available `t.me` links. Paste a `[CLOSED]Signal: <id>` line or send the command alone to get a prompt. Long histories arrive in several messages. | `GET /admin/broadcast-messages/{signal_uxid}` |
 | `/admin_clean_signals` | Cut the signal messages still in the public broadcast chats down to one line (`[CLOSED]Signal: <id>`): pick **Only CLOSED** or **All** (which reaches the running trades too, and says so), confirm, then follow the run with **Refresh**. One run takes the oldest 500 trades — the confirmation says when there are more, and the progress message asks to run it again. Cannot be undone; nothing more is posted about the cleaned trades. The private chats are left whole — `/signal` and `/admin_signal` bring any of these trades back in full | `GET /admin/broadcast-messages`, `POST /admin/broadcast-messages/clean` |
 
 ### Link-token semantics
@@ -287,6 +287,7 @@ as fit on an **iPhone 14 Pro** screen beside the nav row. At the time of writing
 | Account pickers, `/admin_flat` account picker | 10 |
 | `/admin_flat` strategy, market and gateway pickers (plus **All** on every page) | 9 |
 | `/switch`, `/admin_settings` (table row plus button) | 6 |
+| `/admin_signal` chat copies and links | 4 |
 | `/trades`, `/admin_accounts` | 11 |
 | `/admin_trades` | 10 |
 | `/status` open positions | 7 |

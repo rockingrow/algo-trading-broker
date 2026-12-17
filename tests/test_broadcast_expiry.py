@@ -672,13 +672,16 @@ async def test_marking_a_chat_collapsed_keeps_its_message_id(monkeypatch):
     chat_id="-100",
     collapsed_at=collapsed_at,
     state=BroadcastTelegramStateEnum.EXPIRED,
+    event_count=2,
+    delivered_seq=3,
     message="[CLOSED]Signal: AB",
   )
 
   assert row.message_id == "10"
   assert row.message == "[CLOSED]Signal: AB"
   assert row.notice_message_ids == ["11"]
-  assert row.notified_event_count == 1
+  assert row.notified_event_count == 2
+  assert row.delivered_seq == 3
   assert row.telegram_state is BroadcastTelegramStateEnum.EXPIRED
   assert row.collapsed_at == collapsed_at
   assert row.last_error is None
@@ -694,6 +697,8 @@ async def test_a_nightly_pass_does_not_take_a_cleaned_chat_back(monkeypatch):
     collapsed_at=_now(),
     state=BroadcastTelegramStateEnum.EXPIRED,
     message="[CLOSED]Signal: AB",
+    event_count=2,
+    delivered_seq=3,
   )
 
   assert row.telegram_state is BroadcastTelegramStateEnum.CLEANED
@@ -708,6 +713,8 @@ async def test_marking_an_unknown_chat_collapsed_reports_failure(monkeypatch):
     collapsed_at=_now(),
     state=BroadcastTelegramStateEnum.EXPIRED,
     message="[CLOSED]",
+    event_count=2,
+    delivered_seq=3,
   )
 
 
@@ -725,6 +732,8 @@ async def test_marking_a_chat_collapsed_survives_a_database_error(monkeypatch):
     collapsed_at=_now(),
     state=BroadcastTelegramStateEnum.EXPIRED,
     message="[CLOSED]",
+    event_count=2,
+    delivered_seq=3,
   )
 
 
@@ -1265,7 +1274,7 @@ async def test_a_collapsed_chat_is_not_edited_a_second_night(repo):
   assert telegram.edited == []
 
 
-async def test_a_message_deleted_by_hand_counts_as_collapsed(repo):
+async def test_a_message_deleted_by_hand_is_recorded_as_gone(repo):
   dispatcher, telegram = _collapsing(repo)
   cycle = await _expired_cycle(repo, dispatcher)
   telegram.edit_outcomes = {"101": EditOutcome.MISSING}
@@ -1275,6 +1284,25 @@ async def test_a_message_deleted_by_hand_counts_as_collapsed(repo):
   chat = repo.chats[cycle.id]["-100"]
   assert chat.message_id is None
   assert chat.telegram_state is BroadcastTelegramStateEnum.GONE
+
+
+@pytest.mark.parametrize("reason", ["message can't be edited", "MESSAGE_ID_INVALID"])
+async def test_an_edit_refusal_keeps_the_message_available_for_retry(
+  repo, monkeypatch, notifier, reason
+):
+  dispatcher, telegram = _collapsing(repo)
+  cycle = await _expired_cycle(repo, dispatcher)
+  _http(monkeypatch, status=400, json_body={"ok": False, "description": reason})
+  dispatcher._notifier = notifier
+  assert await dispatcher.collapse_expired_cycle(cycle.id) is CollapseOutcome.FAILED
+  row = repo.chats[cycle.id]["-100"]
+  assert row.message_id == "101"
+  assert row.telegram_state is BroadcastTelegramStateEnum.ON_TELEGRAM
+  assert await repo.list_expired_cycle_ids(now=_now()) == [cycle.id]
+
+  dispatcher._notifier = telegram
+  assert await dispatcher.collapse_expired_cycle(cycle.id) is CollapseOutcome.OK
+  assert telegram.edited[-1] == ("-100", "101", _LINE)
 
 
 async def test_a_failed_edit_leaves_the_chat_for_another_night(repo):
@@ -1372,6 +1400,42 @@ async def test_a_cycle_reopened_halfway_keeps_its_other_message(repo):
   await dispatcher.collapse_expired_cycle(cycle.id)
 
   assert len({chat for chat, _, _ in telegram.edited}) == 1
+
+
+@pytest.mark.parametrize("parked", [False, True])
+@pytest.mark.parametrize("expiry_enabled", [False, True])
+async def test_a_reopen_and_close_before_delivery_edits_the_same_collapsed_message(
+  repo, parked, expiry_enabled
+):
+  dispatcher, telegram = _collapsing(repo)
+  cycle = await _expired_cycle(repo, dispatcher)
+  await dispatcher.collapse_expired_cycle(cycle.id)
+  telegram.edited.clear()
+  telegram.replied.clear()
+
+  _reopen(repo, cycle)
+  await _event(repo, SignalActionEnum.SL, 20)
+  if expiry_enabled:
+    cycle.expires_at = _future()
+  else:
+    dispatcher._settings.values[CLOSED_MESSAGE_EXPIRY_KEY] = "0"
+  if parked:
+    dispatcher._settings.values[SILENT_SIGNAL] = "1"
+    await dispatcher.dispatch(cycle.id)
+    assert repo.logs[-1].status.value == "PENDING"
+    dispatcher._settings.values[SILENT_SIGNAL] = "0"
+  await dispatcher.dispatch(cycle.id)
+  await dispatcher.sweep()
+
+  assert len(telegram.sent) == 1
+  [(chat_id, message_id, body)] = telegram.edited
+  assert (chat_id, message_id) == ("-100", "101")
+  assert "SL" in body and "XAGUSD" in body
+  assert len(telegram.replied) == (0 if parked else 2)
+  chat = repo.chats[cycle.id][chat_id]
+  assert chat.telegram_state is BroadcastTelegramStateEnum.ON_TELEGRAM
+  assert chat.collapsed_at is None
+  assert chat.delivered_seq == cycle.last_seq
 
 
 async def test_a_reopened_cycle_has_its_full_body_edited_back_in(repo):
@@ -1476,6 +1540,10 @@ async def test_a_late_event_past_the_deadline_collapses_only_the_public_chat(rep
   await dispatcher.dispatch(late.id)
 
   assert ("-200", "102", _LINE) in telegram.edited
+  assert (
+    repo.chats[cycle.id]["-200"].telegram_state is BroadcastTelegramStateEnum.EXPIRED
+  )
+  assert await repo.list_expired_cycle_ids(now=_now()) == []
   private = repo.chats[cycle.id]["-100"]
   assert private.message != _LINE
   assert "XAGUSD" in private.message

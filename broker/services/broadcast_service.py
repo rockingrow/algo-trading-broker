@@ -85,7 +85,7 @@ included.
 **Only the public chats are ever collapsed.** Both paths go through
 :func:`broker.domain.broadcast_expiry.is_collapsible_chat`, which answers for
 public rows alone, and so does the collapsed body an ordinary delivery sends
-once the detail has expired (see :meth:`BroadcastDispatcher._render`): the
+once the detail has expired (see :meth:`BroadcastDispatcher._collapse_one`): the
 private chats are the operator's own record of the trade and keep the whole
 thing, which is what ``/signal`` and ``/admin_signal`` lead a reader back to.
 """
@@ -478,10 +478,8 @@ def _market_of(event: PositionEvent, trade: Trade | None) -> MarketTypeEnum | No
 class CollapseOutcome(Enum):
   """Result of cutting a cycle's messages down to one line.
 
-  Two states, not the three a deletion had: an edit is either done or worth
-  another try. There is no refusal to wait an operator out — a bot can always
-  edit a message it posted itself, whatever its age, and a message that is gone
-  from the chat answers MISSING, which leaves nothing to collapse.
+  A confirmed missing message is settled once its id has been cleared.
+  Refusals keep the id so the edit can resume after permissions are restored.
   """
 
   OK = "OK"
@@ -544,10 +542,18 @@ def _nothing_left_to_deliver(message, chat, *, cleaned: bool) -> bool:
   operator — the collapsed line is all that would be edited in. Only a reopen
   brings the full body back, and only of a trade nobody cleaned.
   """
-  if getattr(chat, "collapsed_at", None) is None:
+  collapsed_at = getattr(chat, "collapsed_at", None)
+  if collapsed_at is None:
     return False
-  if not (cleaned or is_closed(message)):
+  if cleaned:
+    return True
+  if not is_closed(message):
     return False
+  if getattr(chat, "message_id", None):
+    # A reopen clears the old deadline. A second close either stamps a new
+    # one or leaves it unset when expiry is off. Comparing against the time of
+    # the edit also works if silent mode already advanced the notice count.
+    return is_expired(message, collapsed_at)
   return not _owed_after_reopen(message, chat)
 
 
@@ -807,22 +813,10 @@ class BroadcastDispatcher:
     settings_values: dict[str, str],
     *,
     caption: bool,
-    collapsed: bool = False,
   ) -> dict[BroadcastAudienceEnum, str]:
-    """The body per audience — cut to a photo caption when *caption*.
-
-    *collapsed* is a cycle whose detail has expired or that an operator has
-    cleaned: the **public** copy is then the single line and nothing else, text
-    and caption alike, so a later delivery cannot put the trade back up in the
-    channel. The private copy keeps the whole trade, exactly as the collapse
-    itself leaves it (see :func:`
-    broker.domain.broadcast_expiry.is_collapsible_chat`) — it is the operator's
-    own record, the one an ``/admin_signal`` link leads back into, and a
-    delivery must not cut down what no collapse would touch.
-    """
+    """Render a regular delivery. Public collapses go through _collapse_one."""
     timezone_offset = settings_values.get(NOTIFICATION_TIMEZONE_KEY)
     include_raw = settings_values.get(NOTIFICATION_INCLUDE_SIGNAL_RAW) == "1"
-    public_line = format_collapsed_body(view.message) if collapsed else None
     if caption:
       limit = settings.chart.CAPTION_LIMIT
       return {
@@ -834,8 +828,7 @@ class BroadcastDispatcher:
           include_meta=True,
           limit=limit,
         ),
-        BroadcastAudienceEnum.PUBLIC: public_line
-        or format_broadcast_caption(
+        BroadcastAudienceEnum.PUBLIC: format_broadcast_caption(
           view.message, timezone_offset=timezone_offset, limit=limit
         ),
       }
@@ -850,11 +843,9 @@ class BroadcastDispatcher:
         include_raw=include_raw,
         include_meta=True,
       ),
-      # Public gets the bare price/level/timeline body — no strategy internals,
-      # no worker execution table — or, once the trade's detail has expired or
-      # been cleaned, the one line it is cut down to.
-      BroadcastAudienceEnum.PUBLIC: public_line
-      or format_broadcast_message(view.message, timezone_offset=timezone_offset),
+      BroadcastAudienceEnum.PUBLIC: format_broadcast_message(
+        view.message, timezone_offset=timezone_offset
+      ),
     }
 
   async def attach_chart(
@@ -925,9 +916,10 @@ class BroadcastDispatcher:
           )
         elif outcome is EditOutcome.MISSING:
           # Deleted from the chat: the next pass re-sends the cycle, as a photo.
-          await self._repository.mark_chat_message_gone(
+          if not await self._repository.mark_chat_message_gone(
             view.message.id, chat_id=stored_chat_id
-          )
+          ):
+            done = False
           log.warning(
             "Chart not attached chat_id=%s message_id=%s — message is gone",
             chat.label,
@@ -1146,12 +1138,12 @@ class BroadcastDispatcher:
     # collapsed line in the public chats, a new message or a reply notice does
     # not. The private chats keep the whole trade either way — a delivery
     # collapses exactly what a collapse would, which is the public copy only
-    # (see ``_render``).
+    # (see ``_collapse_one``).
     cleaned = is_cleaned(view.message)
     # The switch is read for both halves: with collapsing switched off, a
     # message already past its deadline keeps its body — which is what the
     # switch promises — and goes on being updated like any other.
-    collapsed = edit_only = cleaned or self._past_deadline(view, settings_values)
+    edit_only = cleaned or self._past_deadline(view, settings_values)
     # Whatever the switch says now: a message of this cycle that has gone
     # missing may be one a collapse took down to its line without recording it,
     # so an expired cycle never puts a fresh copy of the trade in its place.
@@ -1159,7 +1151,7 @@ class BroadcastDispatcher:
       view.message, datetime.now(timezone.utc)
     )
 
-    bodies = self._render(view, settings_values, caption=False, collapsed=collapsed)
+    bodies = self._render(view, settings_values, caption=False)
     image, attached, redraw = await self._chart_state(view)
     if redraw and not edit_only:
       self._retry_chart(view)
@@ -1167,9 +1159,7 @@ class BroadcastDispatcher:
     # Rendered whenever charts are on, because a message may turn out to be a
     # photo the index forgot (see ``EditOutcome.NOT_TEXT``).
     captions = (
-      self._render(view, settings_values, caption=True, collapsed=collapsed)
-      if self._charts_on()
-      else {}
+      self._render(view, settings_values, caption=True) if self._charts_on() else {}
     )
     chats = {chat.chat_id: chat for chat in view.chats}
 
@@ -1193,27 +1183,40 @@ class BroadcastDispatcher:
     for audience, chat in targets:
       existing = chats.get(_raw_id(chat))
       if _nothing_left_to_deliver(view.message, existing, cleaned=cleaned):
-        # Its message is down to its line and the trade is over or cleaned. A
-        # cleaned cycle that is still running would otherwise be edited to that
-        # same line on every event it collects, and each of those edits records
-        # the chat as showing the trade in full again.
         continue
-      delivered = await self._deliver(
-        record_id=view.message.id,
-        audience=audience,
-        chat=chat,
-        text=bodies[audience],
-        seq=seq,
-        notices=notices,
-        existing=existing,
-        notify_enabled=reply_enabled[audience] and not edit_only,
-        edit_only=edit_only,
-        replace_missing=replace_missing,
-        view=view,
-        caption=captions.get(audience),
-        image=image,
-        attached=attached.get(_raw_id(chat)),
-      )
+      attachment = attached.get(_raw_id(chat))
+      if edit_only and audience == BroadcastAudienceEnum.PUBLIC:
+        # Late deliveries must persist the same final state as the job.
+        # Otherwise a chart retry could restore the body after expiry is off.
+        if not is_collapsible_chat(existing):
+          continue
+        outcome, _ = await self._collapse_one(
+          view,
+          _Collapse(existing, chat, existing.message_id),
+          datetime.now(timezone.utc),
+          BroadcastTelegramStateEnum.CLEANED
+          if cleaned
+          else BroadcastTelegramStateEnum.EXPIRED,
+          attached=attachment,
+        )
+        delivered = outcome is CollapseOutcome.OK
+      else:
+        delivered = await self._deliver(
+          record_id=view.message.id,
+          audience=audience,
+          chat=chat,
+          text=bodies[audience],
+          seq=seq,
+          notices=notices,
+          existing=existing,
+          notify_enabled=reply_enabled[audience] and not edit_only,
+          edit_only=edit_only,
+          replace_missing=replace_missing,
+          view=view,
+          caption=captions.get(audience),
+          image=image,
+          attached=attachment,
+        )
       if delivered:
         continue
       ok = False
@@ -1346,7 +1349,7 @@ class BroadcastDispatcher:
           last_error=self._notice_error(chat, announced.count, len(notices)),
         )
         return self._notices_settled(chat, announced.count, len(notices))
-      if outcome is EditOutcome.FAILED:
+      if outcome is not EditOutcome.MISSING:
         log.log(
           self._failure_level(chat),
           "Broadcast edit failed chat_id=%s message_id=%s — retrying next pass",
@@ -1366,9 +1369,11 @@ class BroadcastDispatcher:
         return False
       # Telegram no longer has it: somebody deleted it by hand. Recorded before
       # anything else, because the id and the state have to agree — a row still
-      # naming a dead id counts as a message in the chat, and a later clean run
-      # would "delete" it and report a message removed that was not there.
-      await self._repository.mark_chat_message_gone(record_id, chat_id=stored_chat_id)
+      # naming a dead id would keep the chat on the next clean run's list.
+      if not await self._repository.mark_chat_message_gone(
+        record_id, chat_id=stored_chat_id
+      ):
+        return False
       if edit_only or not replace_missing:
         return True
       log.warning(
@@ -1821,12 +1826,13 @@ class BroadcastDispatcher:
     target: _Collapse,
     now: datetime,
     state: BroadcastTelegramStateEnum,
+    *,
+    attached: str | None = None,
   ) -> tuple[CollapseOutcome, int]:
     """Edit one chat's message down to the line and record that it is down.
 
-    Returns the outcome and how many messages the row now agrees are collapsed
-    — 1 or 0. A message Telegram no longer has (MISSING) counts: the row stops
-    naming it, so the chat holds nothing to collapse either way.
+    Count only a confirmed edit with a successful database write. A missing
+    message leaves the work list once its id has been cleared.
 
     The body is rendered inside the lock from the cycle as it stands, and the
     same line is sent as text or as a caption: a message carrying a position
@@ -1836,7 +1842,7 @@ class BroadcastDispatcher:
     """
     body = format_collapsed_body(view.message)
     outcome, text, now_carries = await self._edit(
-      target.chat, target.message_id, body, caption=body, image=None, attached=None
+      target.chat, target.message_id, body, caption=body, image=None, attached=attached
     )
     if outcome is EditOutcome.OK and now_carries is not None and self._charts_on():
       # The edit found out what the message is: a photo the chart index forgot
@@ -1847,10 +1853,10 @@ class BroadcastDispatcher:
     if outcome is EditOutcome.MISSING:
       # Somebody deleted it by hand. The row stops naming a dead id, exactly as
       # a failed delivery edit records it.
-      await self._repository.mark_chat_message_gone(
+      recorded = await self._repository.mark_chat_message_gone(
         view.message.id, chat_id=target.row.chat_id
       )
-      return CollapseOutcome.OK, 1
+      return (CollapseOutcome.OK if recorded else CollapseOutcome.FAILED), 0
     if outcome is not EditOutcome.OK:
       log.log(
         self._failure_level(target.chat),
@@ -1865,6 +1871,8 @@ class BroadcastDispatcher:
       collapsed_at=now,
       state=state,
       message=text,
+      event_count=sum(isinstance(event, dict) for event in view.message.events or []),
+      delivered_seq=view.message.last_seq or 0,
     )
     if not recorded:
       # The message is down to its line but the row still calls it full. Asking

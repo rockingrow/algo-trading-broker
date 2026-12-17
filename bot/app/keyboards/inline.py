@@ -77,25 +77,29 @@ def clean_refresh_keyboard() -> InlineKeyboardMarkup:
 
 
 def signal_links_keyboard(
-  chats: list[dict[str, Any]],
+  page: Page[dict[str, Any]],
+  signal_uxid: str,
 ) -> Optional[InlineKeyboardMarkup]:
   """One URL button per chat copy of a trade that Telegram will open.
 
   A tap lands on the message itself, which is what ``/admin_signal`` is for:
   the public channel keeps one line, and the private copy still shows the
   trade. Chats with no link (a conversation with the bot) get no button, and a
-  trade with none at all gets no keyboard.
+  page with no links can still have navigation buttons.
   """
   rows = [
     [
       InlineKeyboardButton(
-        text=f"{emojis.LINK} {str(chat.get('audience', '')).title()} message",
+        text=f"{emojis.LINK} {str(chat.get('audience', '')).title()} message {index}",
         url=str(chat["link"]),
       )
     ]
-    for chat in chats
+    for index, chat in enumerate(page.items, page.offset + 1)
     if chat.get("link")
   ]
+  nav = paged_lists.SIGNAL_CHATS.nav_row(page, signal_uxid)
+  if nav:
+    rows.append(nav)
   return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 

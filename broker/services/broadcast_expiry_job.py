@@ -15,10 +15,9 @@ every delete worth making was refused; an edit has no such deadline. What stays
 behind is the picture of a message that carries a position chart (Telegram cannot
 turn a photo back into text) and the reply notices under it.
 
-Nothing runs at startup: a deploy at noon collapses nothing, the next midnight
-does. An edit that failed — a timeout, a rate limit — is tried again a few times
-the same night, and on later nights for as long as it takes; there is no refusal
-to give up on, because a bot may always edit a message it posted itself.
+The first run starts at the next midnight. Failed edits keep their message
+ids for retries that night and on later nights, including when a channel
+permission needs to be restored.
 """
 
 from __future__ import annotations

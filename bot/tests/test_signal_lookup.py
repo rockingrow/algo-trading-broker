@@ -91,6 +91,19 @@ async def test_the_trade_comes_back_rendered(state):
   assert await state.get_state() is None
 
 
+@pytest.mark.parametrize(
+  ("timeframe", "label"), [("H1", "H1"), ("60", "H1"), ("1440", "D1")]
+)
+async def test_signal_headings_and_long_timelines(state, timeframe, label):
+  message = FakeMessage()
+  trade = _trade(timeframe=timeframe, body="entry\n" + "event\n" * 1000 + "exit")
+  await cmd_signal(message, FakeCommand(UXID), state, FakeBroker(trade=trade))
+  assert len(message.answers) > 1
+  assert all(f"XAGUSD · {label} · CLOSED" in text for text in message.answers)
+  assert sum(text.count("event") for text in message.answers) == 1000
+  assert "exit" in message.answers[-1]
+
+
 async def test_a_pasted_collapsed_line_is_the_id(state):
   """The one line a collapsed message leaves behind is copied, not retyped."""
   broker = FakeBroker(trade=_trade())

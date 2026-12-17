@@ -87,9 +87,7 @@ def _trades_table(data: list[dict[str, Any]], tz_offset_hours: float) -> str:
   )
 
 
-#: How the broker labels a chat whose message was cut down to its one line —
-#: by the nightly job and by an operator's clean, in that order.
-_COLLAPSED_STATES = ("EXPIRED", "CLEANED")
+_TELEGRAM_TEXT_LIMIT = 4096
 
 #: What each ``telegram_state`` means to somebody reading ``/admin_signal``.
 _TELEGRAM_STATE_LABEL = {
@@ -102,18 +100,39 @@ _TELEGRAM_STATE_LABEL = {
 }
 
 
-def _signal_body(body: Any) -> str:
-  """Box a looked-up body the way the broker boxes the one it posts.
+def _text_units(text: str) -> int:
+  return len(text.encode("utf-16-le")) // 2
 
-  The broker renders a body as several ``<pre>`` blocks joined by
-  ``</pre>\n<pre>`` and leaves the outer pair to whoever sends it
-  (``broker/services/notification_service.py``), so the bot has to add it here
-  or Telegram rejects the HTML.
+
+def _signal_messages(heading: str, body: Any) -> list[str]:
+  """Split at the broker's box boundaries, then at lines in oversized boxes.
+
+  Split decoded text so each message has complete entities, emoji and pre
+  tags. Charge the full heading including markup to leave a small margin.
   """
-  text = str(body or "").strip()
-  if not text:
-    return ""
-  return f"<pre>{text}</pre>"
+  messages = [heading]
+  capacity = _TELEGRAM_TEXT_LIMIT - _text_units(heading) - 2
+  remaining = capacity
+  for box in str(body or "").strip().split("</pre>\n<pre>"):
+    text = html.unescape(box)
+    while text:
+      # Keep the next box together if it fits on a fresh message.
+      if remaining != capacity and _text_units(text) > remaining:
+        messages.append(heading)
+        remaining = capacity
+      chunk = text[:remaining]
+      if _text_units(chunk) > remaining:
+        # A split surrogate pair belongs entirely to the next chunk.
+        chunk = chunk.encode("utf-16-le")[: remaining * 2].decode("utf-16-le", "ignore")
+      if len(chunk) < len(text):
+        boundary = chunk.rfind("\n")
+        if boundary > 0:
+          chunk = chunk[: boundary + 1]
+      separator = "\n\n" if remaining == capacity else "\n"
+      messages[-1] += f"{separator}<pre>{html.escape(chunk, quote=False)}</pre>"
+      remaining -= _text_units(chunk) + 1
+      text = text[len(chunk) :]
+  return messages
 
 
 def _signal_headline(trade: dict[str, Any]) -> str:
@@ -121,7 +140,16 @@ def _signal_headline(trade: dict[str, Any]) -> str:
   parts = [_esc(trade.get("symbol"))]
   timeframe = trade.get("timeframe")
   if timeframe:
-    parts.append(f"M{_esc(timeframe)}")
+    value = str(timeframe)
+    if value.isdecimal():
+      minutes = int(value)
+      if minutes and minutes % 1440 == 0:
+        value = f"D{minutes // 1440}"
+      elif minutes and minutes % 60 == 0:
+        value = f"H{minutes // 60}"
+      else:
+        value = f"M{minutes}"
+    parts.append(_esc(value))
   parts.append(_esc(trade.get("status")))
   return " · ".join(parts)
 
@@ -375,7 +403,7 @@ class UserMessages:
     return "\n\n".join(blocks)
 
   @staticmethod
-  def format_signal(trade: dict[str, Any]) -> str:
+  def format_signal(trade: dict[str, Any]) -> list[str]:
     """One trade, shown back to the reader who asked for it by its id.
 
     The body comes from the broker, re-rendered from the trade's stored events,
@@ -383,10 +411,10 @@ class UserMessages:
     trade ended — including trades whose message in the channel has been cut
     down to a single line, which is the reason to ask.
     """
-    return (
+    return _signal_messages(
       f"{emojis.DETAIL} <b>Signal {_esc(trade.get('signal_uxid'))}</b>\n"
-      f"{_signal_headline(trade)}\n\n"
-      f"{_signal_body(trade.get('body'))}"
+      f"{_signal_headline(trade)}",
+      trade.get("body"),
     )
 
   @staticmethod
@@ -651,34 +679,33 @@ class AdminMessages:
     return "\n".join(lines)
 
   @staticmethod
-  def format_broadcast_signal(trade: dict[str, Any]) -> str:
-    """One trade and every chat it was broadcast to, for an operator.
-
-    The body is the private one — strategy, worker table and all — because the
-    point of the command is to get back what the public channel no longer
-    shows. Each chat is listed with what its message is now, and the ones
-    Telegram publishes a link to get a button as well (see
-    ``inline.signal_links_keyboard``); the link is in the text too, to copy.
-    """
+  def format_broadcast_signal(trade: dict[str, Any], page: Page) -> list[str]:
+    """Keep the private body in place when the chat listing changes pages."""
     lines = [
       f"{emojis.DETAIL} <b>Signal {_esc(trade.get('signal_uxid'))}</b>",
       f"{_signal_headline(trade)} · <code>{_esc(trade.get('strategy'))}</code>",
     ]
     if trade.get("cleaned_at"):
       lines.append(f"{emojis.BROOM} Cleaned by an operator.")
-    lines += ["", _signal_body(trade.get("body")), ""]
+    parts = _signal_messages("\n".join(lines), trade.get("body"))
+    listing = AdminMessages.format_signal_chats(trade["signal_uxid"], page)
+    combined = f"{parts[-1]}\n\n{listing}"
+    if page.total <= page.limit and _text_units(combined) <= _TELEGRAM_TEXT_LIMIT:
+      parts[-1] = combined
+    else:
+      parts.append(listing)
+    return parts
 
-    chats = trade.get("chats") or []
-    if not chats:
-      lines.append("Not broadcast to any chat.")
-      return "\n".join(lines)
-
-    lines.append("<b>Messages</b>")
-    for chat in chats:
+  @staticmethod
+  def format_signal_chats(signal_uxid: str, page: Page) -> str:
+    if not page.total:
+      return "Not broadcast to any chat."
+    lines = [f"<b>Messages</b> · <code>{_esc(signal_uxid)}</code> ({page.range_label})"]
+    for index, chat in enumerate(page.items, page.offset + 1):
       state = str(chat.get("telegram_state"))
       label = _TELEGRAM_STATE_LABEL.get(state, state)
       entry = (
-        f"• {_esc(chat.get('audience'))} <code>{_esc(chat.get('chat_id'))}</code>"
+        f"{index}. {_esc(chat.get('audience'))} <code>{_esc(chat.get('chat_id'))}</code>"
         f" — {_esc(label)}"
       )
       link = chat.get("link")

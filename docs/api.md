@@ -653,8 +653,8 @@ How many signal messages still show a whole trade in the Telegram broadcast chat
 | `run.state` | `RUNNING`, `FINISHED`, `FAILED` (gave up before the end) or `STOPPED` (the broker shut down) |
 | `run.trades` / `run.processed` | Trades listed when the run started / trades it has been through |
 | `run.capped` | Whether the limit left trades out. `true` means there is more to collapse: run the clean again and it carries on from the oldest trade left |
-| `run.collapsed` | Messages cut down to their one line |
-| `run.failed` | Trades left showing in full because a call did not get through |
+| `run.collapsed` | Confirmed one-line edits recorded in the database. Missing messages are excluded |
+| `run.failed` | Trades with an unresolved edit or database write after retries |
 
 `503` if the messages cannot be counted.
 
@@ -683,7 +683,10 @@ There is no scope for the running trades alone. A cleaned trade is silent from t
 
 `created_before` is optional and bounds the run to the trades broadcast before that moment: normally the `counted_at` of the `GET /admin/broadcast-messages` whose numbers the operator agreed to, so what is collapsed is what was counted. Leave it out to cover whatever is there when the run starts.
 
-`limit` is optional and caps how many trades this run takes, the oldest first; left out, the broker's own `trades_per_run` (500) applies. A trade carries two messages (the private and the public body) and each is a paced call, so a full run is around twenty minutes: the cap is what keeps one run to a length an operator can wait out, whatever the table has grown to. The run answers `capped: true` when it left trades behind — run the clean again for the rest. At most 5000.
+`limit` caps the run at 5000 trades and defaults to `trades_per_run` (500).
+The broker takes the oldest trades first. The duration depends on how many
+public copies each trade has. If the response includes `capped: true`, run
+the clean again for the remaining trades.
 
 **Response** `202`, the run that just started (the `run` object of `GET /admin/broadcast-messages`). The editing happens in the background, about one message a second.
 

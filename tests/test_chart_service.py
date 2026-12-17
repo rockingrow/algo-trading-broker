@@ -26,6 +26,7 @@ import httpx
 import pytest
 
 from broker.constants import (
+  CLOSED_MESSAGE_EXPIRY_KEY,
   NOTIFICATION_INCLUDE_SIGNAL_RAW,
   PUBLIC_BROADCAST_CHAT_IDS_KEY,
   SILENT_SIGNAL,
@@ -38,7 +39,11 @@ from broker.helpers.message_formatter import (
 )
 from broker.nats import CHART_SUBJECT_FILTER, CHART_SUBJECT_PREFIX
 from broker.schemas.chart_schema import ChartRedraw, PNG_SIGNATURE, PositionChartMessage
-from broker.schemas.core import SignalActionEnum
+from broker.schemas.core import (
+  BroadcastCleanScopeEnum,
+  BroadcastTelegramStateEnum,
+  SignalActionEnum,
+)
 from broker.services import broadcast_service as bs
 from broker.services.broadcast_service import BroadcastDispatcher
 from broker.services.chart_service import (
@@ -707,6 +712,48 @@ async def test_a_chart_before_its_cycle_waits_for_the_first_send(tmp_path):
   assert channel.media_edits == [] and channel.photos_sent == []
 
 
+@pytest.mark.parametrize("scope", list(BroadcastCleanScopeEnum))
+async def test_a_late_chart_retry_cannot_restore_an_admin_cleaned_copy(tmp_path, scope):
+  writer, repo, store, dispatcher, channel = _setup(tmp_path, public="-200")
+  await writer.broadcast(_payload())
+  cycle = _cycle_of(repo)
+  await dispatcher.dispatch(cycle.id)
+  if scope == BroadcastCleanScopeEnum.CLOSED:
+    await writer.broadcast(_payload(action=SignalActionEnum.TP2))
+    cycle.expires_at = datetime.now(timezone.utc) + timedelta(days=3)
+    await dispatcher.dispatch(cycle.id)
+    store.save(_chart("exit"), EXIT_IMAGE)
+  else:
+    store.save(_chart(), ENTRY_IMAGE)
+
+  channel.photo_outcome = EditOutcome.FAILED
+  assert await _attach(dispatcher) is False
+  await dispatcher.clean_cycle(cycle.id, scope=scope)
+  channel.media_edits.clear()
+  channel.photo_outcome = EditOutcome.OK
+  assert await _attach(dispatcher) is True
+  assert channel.media_edits == []
+  public = repo.chats[cycle.id]["-200"]
+  assert public.message == f"[CLOSED]Signal: {CYCLE_UXID}"
+  assert public.telegram_state is BroadcastTelegramStateEnum.CLEANED
+
+
+async def test_disabling_expiry_does_not_restore_a_collapsed_caption(tmp_path):
+  writer, repo, store, dispatcher, channel = _setup(tmp_path, public="-200")
+  await writer.broadcast(_payload())
+  cycle = _cycle_of(repo)
+  await dispatcher.dispatch(cycle.id)
+  await writer.broadcast(_payload(action=SignalActionEnum.TP2))
+  cycle.expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+  await dispatcher.collapse_expired_cycle(cycle.id)
+  dispatcher._settings.values[CLOSED_MESSAGE_EXPIRY_KEY] = "0"
+  store.save(_chart("exit"), EXIT_IMAGE)
+
+  assert await _attach(dispatcher) is True
+  assert [edit[0] for edit in channel.media_edits] == ["-100"]
+  assert repo.chats[cycle.id]["-200"].message == f"[CLOSED]Signal: {CYCLE_UXID}"
+
+
 async def test_a_refused_media_edit_asks_for_a_retry(tmp_path):
   telegram = ChartTelegram(photo_outcome=EditOutcome.FAILED)
   writer, repo, store, dispatcher, _ = _setup(tmp_path, telegram=telegram)
@@ -978,6 +1025,27 @@ async def test_notifier_posts_a_photo_and_replaces_media(telegram_requests):
   assert b"attach://chart" in requests[1].content
   assert b"<pre><b>c</b></pre>" in requests[0].content
   assert b"<pre>closed</pre>" in requests[1].content
+
+
+@pytest.mark.parametrize(
+  ("reason", "expected"),
+  [
+    ("message can't be edited", EditOutcome.FAILED),
+    ("message to edit not found", EditOutcome.MISSING),
+  ],
+)
+async def test_a_refused_edit_is_distinct_from_a_missing_message(
+  telegram_requests, reason, expected
+):
+  _, answers = telegram_requests
+  answers.extend(
+    httpx.Response(400, json={"ok": False, "description": reason}) for _ in range(3)
+  )
+  notifier = _notifier()
+  target = ChatTarget("-100")
+  assert await notifier.edit_message(target, "901", "body") is expected
+  assert await notifier.edit_caption(target, "901", "caption") is expected
+  assert await notifier.edit_photo(target, "901", EXIT_IMAGE, "body") is expected
 
 
 async def test_notifier_edits_a_caption(telegram_requests):

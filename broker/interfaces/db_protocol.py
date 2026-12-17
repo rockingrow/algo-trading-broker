@@ -353,6 +353,8 @@ class BroadcastMessageRepository(Protocol):
     collapsed_at: datetime,
     state: BroadcastTelegramStateEnum,
     message: str,
+    event_count: int,
+    delivered_seq: int,
   ) -> bool: ...
 
   async def list_cycle_ids_to_collapse(

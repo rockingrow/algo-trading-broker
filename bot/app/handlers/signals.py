@@ -54,7 +54,8 @@ async def _show_signal(message: Message, broker: BrokerClientUser, raw: str) -> 
     await message.answer(UserMessages.format_signal_not_found(signal_uxid))
     return False
 
-  await message.answer(UserMessages.format_signal(trade))
+  for part in UserMessages.format_signal(trade):
+    await message.answer(part)
   return True
 
 

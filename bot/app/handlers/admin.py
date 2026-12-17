@@ -7,6 +7,7 @@ only the IsAdmin filter. Everything maps to existing broker management endpoints
 Callback-data scheme (all well under Telegram's 64-byte limit; account_id is
 String(50) and never contains ':'):
 - aacc:{offset}                /admin_accounts pagination
+- asig:{signal_uxid}:{offset}  /admin_signal chat copies
 - asetpg:{offset}              /admin_settings pagination
 - naccids:{market}:{gateway}:{offset}  /admin_newaccount existing ids pagination
 - pg:{picker}[:{arg}]:{offset} Prev/Next under any button picker (see
@@ -44,6 +45,7 @@ import time
 from typing import Awaitable, Callable, Optional
 
 from aiogram import F, Router
+from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
@@ -1730,17 +1732,21 @@ async def _show_admin_signal(
     await message.answer(messages.UserMessages.format_signal_not_found(signal_uxid))
     return False
 
+  page = paged_lists.SIGNAL_CHATS.page(trade.get("chats") or [])
+  *details, listing = messages.AdminMessages.format_broadcast_signal(trade, page)
+  for part in details:
+    await message.answer(part)
   await message.answer(
-    messages.AdminMessages.format_broadcast_signal(trade),
-    reply_markup=inline.signal_links_keyboard(trade.get("chats") or []),
-    # The links are listed to be copied, not previewed: a preview card under
-    # them would push the trade itself off the screen.
+    listing,
+    reply_markup=inline.signal_links_keyboard(page, signal_uxid),
     link_preview_options=LinkPreviewOptions(is_disabled=True),
   )
   return True
 
 
-@router.message(Command("admin_signal", "find_signal"))
+# The router checks who asked. The chat filter also limits who sees the
+# private body and the links, including replies to a prompt and page turns.
+@router.message(F.chat.type == ChatType.PRIVATE, Command("admin_signal", "find_signal"))
 async def cmd_admin_signal(
   message: Message,
   command: CommandObject,
@@ -1756,13 +1762,19 @@ async def cmd_admin_signal(
   await message.answer(messages.UserMessages.SIGNAL_USAGE)
 
 
-@router.message(AdminFindSignal.waiting_for_id, Command("cancel"))
+@router.message(
+  F.chat.type == ChatType.PRIVATE, AdminFindSignal.waiting_for_id, Command("cancel")
+)
 async def cancel_admin_signal(message: Message, state: FSMContext) -> None:
   await state.clear()
   await message.answer("Cancelled.")
 
 
-@router.message(AdminFindSignal.waiting_for_id, F.text & ~F.text.startswith("/"))
+@router.message(
+  F.chat.type == ChatType.PRIVATE,
+  AdminFindSignal.waiting_for_id,
+  F.text & ~F.text.startswith("/"),
+)
 async def receive_admin_signal(
   message: Message, state: FSMContext, broker_admin: BrokerClientAdmin
 ) -> None:
@@ -1772,6 +1784,38 @@ async def receive_admin_signal(
     await state.clear()
 
 
-@router.message(AdminFindSignal.waiting_for_id, ~F.text)
+@router.message(
+  F.chat.type == ChatType.PRIVATE, AdminFindSignal.waiting_for_id, ~F.text
+)
 async def prompt_admin_signal_text(message: Message) -> None:
   await message.answer(f"{emojis.WARNING} Please send the signal id as text.")
+
+
+@router.callback_query(
+  F.message.chat.type == ChatType.PRIVATE, F.data.startswith("asig:")
+)
+async def cb_signal_chats_page(
+  call: CallbackQuery, broker_admin: BrokerClientAdmin
+) -> None:
+  paged = paged_lists.SIGNAL_CHATS
+  parsed = paged.parse(call.data)
+  if parsed is None:
+    await call.answer()
+    return
+  args, offset = parsed
+  if len(args) != 1 or parse_signal_id(args[0]) != args[0]:
+    await call.answer()
+    return
+  signal_uxid = args[0]
+  answered, trade = await broker_admin.find_broadcast_signal(signal_uxid)
+  if not answered or trade is None:
+    await call.answer("Could not load the signal.", show_alert=True)
+    return
+  page = paged.page(trade.get("chats") or [], offset)
+  await safe_edit_text(
+    call.message,
+    messages.AdminMessages.format_signal_chats(signal_uxid, page),
+    inline.signal_links_keyboard(page, signal_uxid),
+    disable_link_preview=True,
+  )
+  await call.answer()
