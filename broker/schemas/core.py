@@ -83,6 +83,71 @@ class BroadcastStatusEnum(str, Enum):
   CLOSED = "CLOSED"
 
 
+class BroadcastTelegramStateEnum(str, Enum):
+  """Whether a cycle's message is in one chat, as far as the broker knows.
+
+  Per chat row and independent of :class:`BroadcastStatusEnum`: a trade can be
+  running while its message is gone, and closed while its message is still up.
+  Telegram tells a bot nothing about messages deleted by hand, so the value is
+  as of the last time the broker touched the message.
+
+  ``NOT_SENT`` — nothing has been posted: no send was tried yet, or none landed.
+
+  ``ON_TELEGRAM`` — posted, and the row holds its ``message_id``.
+
+  ``UNCONFIRMED`` — a send Telegram never answered. The message is probably in
+  the chat, but there is no id to edit or delete it by.
+
+  ``GONE`` — it was posted and is not there any more, and the broker did not
+  remove it: Telegram answered an edit with "message to edit not found", so
+  somebody deleted it by hand. The broadcast posts a fresh one unless the trade
+  is past its deadline or has been cleaned.
+
+  ``EXPIRED`` — deleted by the nightly job after the closed trade's time to
+  live. A trade that goes live again is posted again.
+
+  ``CLEANED`` — deleted by an operator's clean run. Final for the trade: nothing
+  more is posted about it (see ``BroadcastMessage.cleaned_at``, which carries
+  that for the whole cycle).
+  """
+
+  NOT_SENT = "NOT_SENT"
+  ON_TELEGRAM = "ON_TELEGRAM"
+  UNCONFIRMED = "UNCONFIRMED"
+  GONE = "GONE"
+  EXPIRED = "EXPIRED"
+  CLEANED = "CLEANED"
+
+
+class BroadcastCleanScopeEnum(str, Enum):
+  """Which trades' messages an operator's clean run deletes.
+
+  ``CLOSED`` is every trade that has ended, ``ALL`` those and the ones still
+  live (``RUNNING`` or ``TP1``).
+
+  There is deliberately no scope for the live trades alone. A cleaned trade is
+  silent from then on — its message stops updating and its close is never
+  posted — so taking the live ones off Telegram is not a routine tidy-up to be
+  offered on its own; it happens only as part of clearing everything.
+  """
+
+  ALL = "ALL"
+  CLOSED = "CLOSED"
+
+
+class BroadcastCleanRunStateEnum(str, Enum):
+  """Where a clean run stands.
+
+  ``FINISHED`` went through every trade it listed, ``FAILED`` gave up before the
+  end, ``STOPPED`` was cut short by the broker shutting down.
+  """
+
+  RUNNING = "RUNNING"
+  FINISHED = "FINISHED"
+  FAILED = "FAILED"
+  STOPPED = "STOPPED"
+
+
 class BroadcastLogKindEnum(str, Enum):
   """What changed on a cycle, as recorded in the broadcast write log.
 

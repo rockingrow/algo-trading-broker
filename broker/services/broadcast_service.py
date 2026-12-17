@@ -65,6 +65,13 @@ there is edited, so it cannot keep showing the trade as live — and
 ``BroadcastExpiryJob`` has it delete the message and its reply notices
 (:meth:`BroadcastDispatcher.delete_expired_cycle`). A chat whose messages were
 deleted is finished, unless the cycle is reopened.
+
+**An operator can take a trade off Telegram.** A clean run has the dispatcher
+delete a cycle's messages, running or closed
+(:meth:`BroadcastDispatcher.clean_cycle`). The cycle is stamped ``cleaned_at``
+before the first delete call and each chat is recorded ``CLEANED`` as its message
+goes. From then on nothing is posted about that trade in any chat, a reopen
+included; a message that could not be deleted is still edited.
 """
 
 from __future__ import annotations
@@ -75,7 +82,7 @@ import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import NamedTuple, Optional
+from typing import Awaitable, Callable, NamedTuple, Optional
 
 from broker.constants import (
   CLOSED_MESSAGE_EXPIRY_KEY,
@@ -88,6 +95,7 @@ from broker.constants import (
 )
 from broker.db.listener import BROADCAST_LOG_CHANNEL, PostgresChangeListener
 from broker.db.models import BroadcastMessageChat, Trade
+from broker.domain.broadcast_clean import is_cleaned, is_in_scope
 from broker.domain.broadcast_expiry import is_closed, is_expired, is_expiry_enabled
 from broker.domain.broadcast_status import is_reopen_event
 from broker.domain.trade_status import TradeStatusPolicy
@@ -104,7 +112,12 @@ from broker.interfaces import (
 )
 from broker.logger import get_logger
 from broker.schemas.account_schema import MarketTypeEnum, compose_worker_id
-from broker.schemas.core import BroadcastAudienceEnum, SignalActionEnum
+from broker.schemas.core import (
+  BroadcastAudienceEnum,
+  BroadcastCleanScopeEnum,
+  BroadcastTelegramStateEnum,
+  SignalActionEnum,
+)
 from broker.schemas.trade_event_schema import PositionEvent
 from broker.schemas.webhook_schema import WebhookPayload
 from broker.services.chart_service import UNKNOWN_ATTACHMENT, ChartImage, ChartStore
@@ -443,6 +456,28 @@ _DELETE_PRECEDENCE = {
 }
 
 
+class CycleDeletion(NamedTuple):
+  """What deleting one cycle's messages came to."""
+
+  outcome: DeleteOutcome
+  #: Messages and reply notices taken out of Telegram and recorded as gone,
+  #: counted one by one as the run goes.
+  deleted: int = 0
+  #: Seconds until a chat that held the deletion up takes calls again (a 429's
+  #: ``retry_after``); 0 when none said.
+  retry_after: float = 0.0
+
+
+class _Deletion(NamedTuple):
+  """One message of a cycle to take out of Telegram."""
+
+  row: BroadcastMessageChat
+  chat: ChatTarget
+  message_id: str
+  #: True for the cycle's own message, False for a reply notice under it.
+  is_body: bool
+
+
 class _Announced(NamedTuple):
   """What one run of reply notices left behind in a chat."""
 
@@ -465,6 +500,38 @@ def _owed_after_reopen(message, chat) -> bool:
   events = [event for event in (message.events or []) if isinstance(event, dict)]
   seen = getattr(chat, "notified_event_count", None) or 0
   return any(is_reopen_event(event) for event in events[seen:])
+
+
+def _deletion_key(chat_id: str, message_id: str) -> str:
+  """Identity of one message to delete — ids are only unique within a chat."""
+  return f"{chat_id}:{message_id}"
+
+
+def _next_deletion(
+  view: BroadcastCycleView, skip: set[str], stalled: set[str]
+) -> _Deletion | None:
+  """The cycle's next message to delete, or None when none is left to try.
+
+  *skip* holds the keys of messages Telegram refused this time round and
+  *stalled* the chats whose turn ended early, so each answer moves the run on
+  instead of asking about the same message again.
+
+  A chat's reply notices go before the message they hang under: deleting that
+  message is what records the chat as finished, and a notice left behind would
+  then be an orphan nothing looks for again.
+  """
+  for row in view.chats or []:
+    if row.chat_id in stalled:
+      continue
+    chats = parse_chat_targets(row.chat_id)
+    if not chats:
+      continue
+    for notice_id in row.notice_message_ids or []:
+      if _deletion_key(row.chat_id, notice_id) not in skip:
+        return _Deletion(row, chats[0], notice_id, False)
+    if row.message_id and _deletion_key(row.chat_id, row.message_id) not in skip:
+      return _Deletion(row, chats[0], row.message_id, True)
+  return None
 
 
 @dataclass
@@ -774,6 +841,9 @@ class BroadcastDispatcher:
           )
         elif outcome is EditOutcome.MISSING:
           # Deleted from the chat: the next pass re-sends the cycle, as a photo.
+          await self._repository.mark_chat_message_gone(
+            view.message.id, chat_id=stored_chat_id
+          )
           log.warning(
             "Chart not attached chat_id=%s message_id=%s — message is gone",
             chat.label,
@@ -915,14 +985,19 @@ class BroadcastDispatcher:
     """Chat rows owed a body newer than what they show.
 
     Either a posted message older than the cycle's latest seq, or a message
-    deleted after an earlier close of a cycle that has been reopened since.
+    deleted after an earlier close of a cycle that has been reopened since —
+    unless an operator has cleaned the trade, which is owed no new message.
     """
     seq = view.message.last_seq or 0
+    cleaned = is_cleaned(view.message)
     return [
       chat
       for chat in (view.chats or [])
       if (chat.delivered_seq or 0) < seq
-      and (getattr(chat, "message_id", None) or _owed_after_reopen(view.message, chat))
+      and (
+        getattr(chat, "message_id", None)
+        or (not cleaned and _owed_after_reopen(view.message, chat))
+      )
     ]
 
   def _targets(
@@ -978,13 +1053,17 @@ class BroadcastDispatcher:
     to date.
     """
     seq = view.message.last_seq or 0
-    # Past its deadline the cycle is only corrected, never posted: an edit that
-    # is still owed (the close itself may not have landed yet) goes out, a new
+    # Past its deadline, or cleaned by an operator, the cycle is only corrected
+    # and never posted: an edit that is still owed (the close itself may not
+    # have landed yet, a clean may not have got every message) goes out, a new
     # message or a reply notice does not.
-    expired = self._past_deadline(view, settings_values)
+    cleaned = is_cleaned(view.message)
+    edit_only = cleaned or self._past_deadline(view, settings_values)
     # Whatever the switch says now: a message of this cycle that has gone
     # missing may be one the nightly job deleted without getting to record it.
-    replace_missing = not is_expired(view.message, datetime.now(timezone.utc))
+    replace_missing = not cleaned and not is_expired(
+      view.message, datetime.now(timezone.utc)
+    )
 
     bodies = self._render(view, settings_values, caption=False)
     image, attached = await self._chart_state(view)
@@ -1030,8 +1109,8 @@ class BroadcastDispatcher:
         seq=seq,
         notices=notices,
         existing=existing,
-        notify_enabled=reply_enabled[audience] and not expired,
-        edit_only=expired,
+        notify_enabled=reply_enabled[audience] and not edit_only,
+        edit_only=edit_only,
         replace_missing=replace_missing,
         view=view,
         caption=captions.get(audience),
@@ -1112,9 +1191,10 @@ class BroadcastDispatcher:
     or closed. ``notify_enabled`` is this audience's reply-notify setting —
     when it is off, notices are still tracked as delivered (see
     ``_notify_updates``) but nothing is sent. ``edit_only`` is a cycle past its
-    deadline: a chat with no message gets none, and a message that turns out to
-    be gone is not replaced. ``replace_missing`` is the second half on its own,
-    False once the deadline has passed even with the feature switched off.
+    deadline or cleaned by an operator: a chat with no message gets none, and a
+    message that turns out to be gone is not replaced. ``replace_missing`` is the
+    second half on its own, False once the deadline has passed even with the
+    feature switched off.
     """
     if existing is not None and (existing.delivered_seq or 0) >= seq:
       # Another dispatcher (or an earlier pass) already showed this chat a body
@@ -1178,6 +1258,11 @@ class BroadcastDispatcher:
           last_error="edit failed",
         )
         return False
+      # Telegram no longer has it: somebody deleted it by hand. Recorded before
+      # anything else, because the id and the state have to agree — a row still
+      # naming a dead id counts as a message in the chat, and a later clean run
+      # would "delete" it and report a message removed that was not there.
+      await self._repository.mark_chat_message_gone(record_id, chat_id=stored_chat_id)
       if edit_only or not replace_missing:
         return True
       log.warning(
@@ -1454,7 +1539,7 @@ class BroadcastDispatcher:
       sent = index + 1
     return _Announced(sent, posted)
 
-  # ── expiry ─────────────────────────────────────────────────────────
+  # ── deletion ───────────────────────────────────────────────────────
 
   async def delete_expired_cycle(
     self,
@@ -1470,123 +1555,234 @@ class BroadcastDispatcher:
     timeout, a rate limit, a database that did not answer — and REFUSED when
     what is left is what Telegram will not let this bot delete. FAILED wins when
     both happened, so a refusal is also reported on its own: the cycle's id is
-    added to *refusals*.
+    added to *refusals*. A trade that went live again keeps its other messages.
+    """
 
-    One chat at a time, each under the cycle's lock, like :meth:`dispatch`, so a
-    delivery cannot edit or re-send a message while it is being deleted. The
-    cycle is re-read for every chat: a reopen is a database write that does not
-    take this lock, and a trade that went live again keeps its other messages.
-    *pause_seconds* per Telegram call is waited between chats, outside the lock:
-    notifications are delivered one by one, so a dispatch waiting on this lock
-    holds up every other cycle's.
+    async def refused(now: datetime) -> None:
+      # The only outcome that starts the give-up clock: a timeout or a rate
+      # limit says nothing about whether the message can be deleted.
+      await self._repository.mark_delete_refused(cycle_id, refused_at=now)
+      if refusals is not None:
+        refusals.add(cycle_id)
+
+    deletion = await self._delete_cycle(
+      cycle_id,
+      is_due=lambda view, now: is_expired(view.message, now),
+      state=BroadcastTelegramStateEnum.EXPIRED,
+      pause_seconds=pause_seconds,
+      on_refused=refused,
+    )
+    return deletion.outcome
+
+  async def clean_cycle(
+    self,
+    cycle_id: uuid.UUID,
+    *,
+    scope: BroadcastCleanScopeEnum,
+    pause_seconds: float = 0.0,
+  ) -> CycleDeletion:
+    """Delete a cycle's message and reply notices on an operator's request.
+
+    The cycle is stamped ``cleaned_at`` before the first delete call, and each
+    chat is recorded ``CLEANED`` as its message goes; between them they keep the
+    trade off Telegram from then on. The stamp comes first on purpose: a delete
+    Telegram carries out without answering, or a run cut short by a restart,
+    must not be followed by a fresh message in the deleted one's place.
+
+    *scope* is asked again for every message: a trade that closed while it
+    waited its turn has left the running ones. Once the cycle carries the stamp
+    it is cleaned to the end, whatever its status has become.
+    """
+
+    async def claim(cycle: uuid.UUID, now: datetime) -> bool:
+      return await self._repository.mark_cycle_cleaning(cycle, cleaned_at=now)
+
+    return await self._delete_cycle(
+      cycle_id,
+      is_due=lambda view, _: (
+        is_cleaned(view.message) or is_in_scope(view.message, scope)
+      ),
+      state=BroadcastTelegramStateEnum.CLEANED,
+      pause_seconds=pause_seconds,
+      claim=claim,
+    )
+
+  async def _delete_cycle(
+    self,
+    cycle_id: uuid.UUID,
+    *,
+    is_due: Callable[[BroadcastCycleView, datetime], bool],
+    state: BroadcastTelegramStateEnum,
+    pause_seconds: float,
+    claim: Callable[[uuid.UUID, datetime], Awaitable[bool]] | None = None,
+    on_refused: Callable[[datetime], Awaitable[None]] | None = None,
+  ) -> CycleDeletion:
+    """Delete what a cycle has in Telegram, for as long as *is_due* says to.
+
+    **One Telegram call per turn of the cycle's lock.** The lock is taken for
+    each message, like :meth:`dispatch`, so a delivery cannot edit or re-send a
+    message while it is being deleted — and released between them, with
+    *pause_seconds* waited there rather than inside. Both halves matter: the
+    listener hands notifications over one at a time, so a lock held across a
+    chat full of messages stops every *other* cycle's broadcast as well, and a
+    burst of deletes with no gap is what opens the 429 window that the live
+    broadcast shares with this.
+
+    Each message is recorded as it goes, so a run stopped by a rate limit
+    resumes where it left off instead of spending its next allowance on
+    messages that are already gone. The cycle is re-read, and *is_due* asked
+    again, for every one: a reopen or a close is a database write that does not
+    take this lock. *claim*, when given, records the operator's decision before
+    anything is deleted, and is what makes the deletion safe to interrupt.
 
     The chats come from the cycle's own rows rather than the configured targets
-    — a chat since removed from the settings still holds its message.
+    — a chat since removed from the settings still holds its message. *state* is
+    what a chat whose message is gone is recorded as.
     """
     result = DeleteOutcome.OK
-    visited: set[str] = set()
+    deleted = 0
+    retry_after = 0.0
+    claimed = claim is None
+    # Messages Telegram refused and chats whose turn ended early. Both are for
+    # this call only: the ids stay on the row, for a later run to try again.
+    skip: set[str] = set()
+    stalled: set[str] = set()
+    complained: set[str] = set()
+    told_of_refusal: set[str] = set()
+    reported_unaddressable = False
     while True:
       async with self._cycle_lock(cycle_id):
         view = await self._repository.load_cycle(cycle_id)
         if view is None:
           # Unreadable right now, or deleted. Only the first is worth a retry,
           # and a deleted cycle is not listed again, so both can ask for one.
-          return DeleteOutcome.FAILED
+          return CycleDeletion(DeleteOutcome.FAILED, deleted, retry_after)
         now = datetime.now(timezone.utc)
-        if not is_expired(view.message, now):
-          return result
-        row = next(
-          (
-            chat
-            for chat in view.chats
-            if chat.chat_id not in visited
-            and (chat.message_id or chat.notice_message_ids)
-          ),
-          None,
-        )
-        if row is None:
-          return result
-        visited.add(row.chat_id)
-        outcome, calls = await self._delete_chat(view, row, now)
+        if not is_due(view, now):
+          break
+        unaddressable = self._unaddressable_chats(view, complained)
+        if unaddressable is DeleteOutcome.REFUSED:
+          result = max(result, unaddressable, key=_DELETE_PRECEDENCE.__getitem__)
+          if on_refused is not None and not reported_unaddressable:
+            # Reported exactly as a refusal from Telegram is, and once per run:
+            # an id nothing can address is as final as a message Telegram will
+            # not delete. Without this the give-up clock never starts, and the
+            # nightly job lists the cycle again every night for ever.
+            reported_unaddressable = True
+            await on_refused(now)
+        target = _next_deletion(view, skip, stalled)
+        if target is None:
+          break
+        if not claimed:
+          if not await claim(cycle_id, now):
+            # Nothing is deleted before the decision is recorded: a message
+            # Telegram removes without answering must not be able to come back.
+            return CycleDeletion(DeleteOutcome.FAILED, deleted, retry_after)
+          claimed = True
+        outcome, gone = await self._delete_one(view, target, now, state)
         if outcome is DeleteOutcome.REFUSED:
-          # The only outcome that starts the give-up clock: a timeout or a rate
-          # limit says nothing about whether the message can be deleted.
-          await self._repository.mark_delete_refused(cycle_id, refused_at=now)
-          if refusals is not None:
-            refusals.add(cycle_id)
+          skip.add(_deletion_key(target.row.chat_id, target.message_id))
+          if target.row.chat_id not in told_of_refusal:
+            # Once per chat: a bot without the right is refused every message
+            # of every cycle, and a line each would bury the real failures.
+            told_of_refusal.add(target.row.chat_id)
+            log.warning(
+              "Telegram refused to delete a broadcast message chat_id=%s "
+              "message_id=%s — check that the bot is an admin there with the "
+              "'Delete messages' right",
+              target.chat.label,
+              target.message_id,
+            )
+          if on_refused is not None:
+            await on_refused(now)
+      deleted += gone
       result = max(result, outcome, key=_DELETE_PRECEDENCE.__getitem__)
-      if pause_seconds > 0 and calls:
-        await asyncio.sleep(pause_seconds * calls)
+      if outcome is DeleteOutcome.FAILED:
+        # The rest of this chat would fail the same way, and inside a 429 window
+        # every further call pushes the window out for the live broadcast too.
+        stalled.add(target.row.chat_id)
+        retry_after = max(retry_after, self._cooldown_remaining(target.chat))
+      if pause_seconds > 0:
+        await asyncio.sleep(pause_seconds)
+    return CycleDeletion(result, deleted, retry_after)
 
-  async def _delete_chat(
-    self, view: BroadcastCycleView, row: BroadcastMessageChat, now: datetime
+  def _unaddressable_chats(
+    self, view: BroadcastCycleView, complained: set[str]
+  ) -> DeleteOutcome:
+    """REFUSED when a chat holding messages has an id nothing can address.
+
+    Logged once per chat per run: the row is stuck until an operator fixes the
+    setting it came from, and nothing here can move it on.
+    """
+    outcome = DeleteOutcome.OK
+    for row in view.chats or []:
+      if not (row.message_id or row.notice_message_ids):
+        continue
+      if parse_chat_targets(row.chat_id):
+        continue
+      outcome = DeleteOutcome.REFUSED
+      if row.chat_id not in complained:
+        complained.add(row.chat_id)
+        log.warning("Broadcast chat id cannot be parsed: %r", row.chat_id)
+    return outcome
+
+  async def _delete_one(
+    self,
+    view: BroadcastCycleView,
+    target: _Deletion,
+    now: datetime,
+    state: BroadcastTelegramStateEnum,
   ) -> tuple[DeleteOutcome, int]:
-    """Delete what one chat holds of the cycle; the outcome, and the calls made.
+    """Delete one message of the cycle and record that it is gone.
 
-    The chat is marked deleted as soon as its message is gone, whatever became
-    of the notices under it: a row that went on naming a deleted message would
-    have the next edit answer MISSING and post the closed trade again.
+    Returns the outcome and how many messages the row now agrees have left
+    Telegram — 1 or 0. A message Telegram no longer has (MISSING) counts as
+    deleted: that is the answer a delete repeated after a timeout gives, and
+    either way the row must stop naming it.
+
+    The cycle's own message goes last of a chat's, and taking it out is what
+    marks the chat deleted, whatever became of the notices under it: a row that
+    went on naming a deleted message would have the next edit answer MISSING and
+    post the trade again.
     """
-    parsed = parse_chat_targets(row.chat_id)
-    if not parsed:
-      log.warning("Expired broadcast chat id cannot be parsed: %r", row.chat_id)
-      return DeleteOutcome.REFUSED, 0
-    message_ids = list(row.notice_message_ids or [])
-    if row.message_id:
-      message_ids.append(row.message_id)
-    outcome, calls, refused = await self._delete_messages(parsed[0], message_ids)
-    if outcome is DeleteOutcome.FAILED or row.message_id in refused:
-      return outcome, calls
-    events = [event for event in (view.message.events or []) if isinstance(event, dict)]
-    marked = await self._repository.mark_chat_deleted(
-      view.message.id,
-      chat_id=row.chat_id,
-      deleted_at=now,
-      event_count=len(events),
-      notice_message_ids=refused,
-    )
-    if not marked:
-      # The messages are gone but the row still names them. The next pass asks
-      # again, is told they are missing, and records it then.
-      return DeleteOutcome.FAILED, calls
-    return outcome, calls
-
-  async def _delete_messages(
-    self, chat: ChatTarget, message_ids: list[str]
-  ) -> tuple[DeleteOutcome, int, list[str]]:
-    """OK once none of *message_ids* is in *chat* any more.
-
-    Also returns the calls made and the ids Telegram refused. A refusal moves
-    on to the next id, since it can be about that one message. A failure — a
-    timeout, a rate limit — ends the chat's turn: the calls after it would fail
-    the same way, and inside a 429 window they would also push the window out
-    for the live broadcast, which shares it.
-    """
-    refused: list[str] = []
-    for calls, message_id in enumerate(message_ids, start=1):
-      outcome = await self._notifier.delete_message(chat, message_id)
-      if outcome is DeleteOutcome.REFUSED:
-        refused.append(message_id)
-      elif outcome is DeleteOutcome.FAILED:
-        log.log(
-          self._failure_level(chat),
-          "Expired broadcast message not deleted chat_id=%s message_id=%s — "
-          "retrying later",
-          chat.label,
-          message_id,
-        )
-        return DeleteOutcome.FAILED, calls, refused
-    if refused:
-      log.warning(
-        "Telegram refused to delete %d expired broadcast message(s) chat_id=%s "
-        "message_ids=%s — check that the bot is an admin there with the "
-        "'Delete messages' right",
-        len(refused),
-        chat.label,
-        ",".join(refused),
+    outcome = await self._notifier.delete_message(target.chat, target.message_id)
+    if outcome is DeleteOutcome.REFUSED:
+      return outcome, 0
+    if outcome is DeleteOutcome.FAILED:
+      log.log(
+        self._failure_level(target.chat),
+        "Broadcast message not deleted chat_id=%s message_id=%s — retrying later",
+        target.chat.label,
+        target.message_id,
       )
-      return DeleteOutcome.REFUSED, len(message_ids), refused
-    return DeleteOutcome.OK, len(message_ids), refused
+      return outcome, 0
+
+    notices = [
+      notice
+      for notice in (target.row.notice_message_ids or [])
+      if notice != target.message_id
+    ]
+    if target.is_body:
+      events = [
+        event for event in (view.message.events or []) if isinstance(event, dict)
+      ]
+      recorded = await self._repository.mark_chat_deleted(
+        view.message.id,
+        chat_id=target.row.chat_id,
+        deleted_at=now,
+        event_count=len(events),
+        state=state,
+        notice_message_ids=notices,
+      )
+    else:
+      recorded = await self._repository.keep_chat_notices(
+        view.message.id, chat_id=target.row.chat_id, notice_message_ids=notices
+      )
+    if not recorded:
+      # The message is gone but the row still names it. Asking again is
+      # harmless — Telegram answers MISSING — so a later pass records it.
+      return DeleteOutcome.FAILED, 0
+    return DeleteOutcome.OK, 1
 
   # ── internals ──────────────────────────────────────────────────────
 

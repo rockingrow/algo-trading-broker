@@ -29,6 +29,7 @@ from broker.helpers.timezone_helper import (
 from broker.providers import (
   get_account_repository,
   get_admin_notifier,
+  get_broadcast_cleaner,
   get_publisher,
   get_setting_repository,
   get_signal_broadcaster,
@@ -51,6 +52,9 @@ from broker.schemas.account_schema import (
 from broker.schemas.admin_schema import (
   AdminLinkTelegramRequest,
   AdminResponse,
+  BroadcastCleanRequest,
+  BroadcastCleanRunResponse,
+  BroadcastMessagesResponse,
   ClosedMessageExpiryRequest,
   ClosedMessageTtlRequest,
   CreateAccountRequest,
@@ -65,10 +69,16 @@ from broker.schemas.admin_schema import (
   SettingValueResponse,
   StrategyMagicMapRequest,
   FlatRequest,
+  TelegramMessageCountResponse,
 )
 from broker.schemas.publisher_schema import (
   AdminActionEnum,
   SystemActionEnum,
+)
+from broker.services.broadcast_clean_service import (
+  BroadcastCleanService,
+  CleanInProgressError,
+  CleanUnavailableError,
 )
 from broker.services.account_settings_service import (
   parse_account_settings,
@@ -896,6 +906,97 @@ def get_admin_router() -> APIRouter:
     )
 
     return SettingValueResponse(setting=NOTIFICATION_TIMEZONE_KEY, value=value)
+
+  @router.get(
+    "/broadcast-messages",
+    tags=["broadcast"],
+    summary="Signal messages still on Telegram",
+    description=(
+      "How many signal messages and reply notices are still in the broadcast chats, "
+      "per clean scope, and how the latest clean run is doing."
+    ),
+    response_model=BroadcastMessagesResponse,
+    responses={
+      **AUTH_RESPONSES,
+      503: {"description": "The messages could not be counted."},
+    },
+  )
+  async def get_broadcast_messages(
+    cleaner: BroadcastCleanService = Depends(get_broadcast_cleaner),
+  ) -> BroadcastMessagesResponse:
+    # Taken before the counting, not after: a cycle broadcast while the query
+    # runs is newer than the stamp, and a clean bounded by it leaves that cycle
+    # alone rather than deleting a message nobody was shown.
+    counted_at = datetime.now(timezone.utc)
+    try:
+      counts = await cleaner.counts()
+    except Exception as exc:
+      log.exception("Failed to count the broadcast messages on Telegram: %s", exc)
+      raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Failed to count the broadcast messages",
+      ) from exc
+    run = cleaner.latest_run
+    return BroadcastMessagesResponse(
+      counted_at=counted_at,
+      trades_per_run=cleaner.trades_per_run,
+      scopes={
+        scope: TelegramMessageCountResponse.model_validate(count)
+        for scope, count in counts.items()
+      },
+      run=BroadcastCleanRunResponse.model_validate(run) if run else None,
+    )
+
+  @router.post(
+    "/broadcast-messages/clean",
+    tags=["broadcast"],
+    summary="Delete signal messages from Telegram",
+    description=(
+      "Start deleting the signal messages and reply notices still in the broadcast "
+      "chats, for closed trades (CLOSED) or for every trade (ALL, which reaches "
+      "the running ones too). "
+      "**Deleted messages cannot be restored**, and nothing more is posted about a "
+      "trade whose messages were deleted.\n\n"
+      "One run takes at most `trades_per_run` trades, the oldest first, and "
+      "answers `capped` when it left some out.\n\n"
+      "Answers as soon as the run has started; follow it with "
+      "`GET /admin/broadcast-messages`. Pass that endpoint's `counted_at` as "
+      "`created_before` to delete exactly what was counted there."
+    ),
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=BroadcastCleanRunResponse,
+    responses={
+      **AUTH_RESPONSES,
+      409: {
+        "description": "A run is already in progress, or Telegram is switched off."
+      },
+      503: {"description": "The messages to delete could not be listed."},
+    },
+  )
+  async def clean_broadcast_messages(
+    body: BroadcastCleanRequest,
+    cleaner: BroadcastCleanService = Depends(get_broadcast_cleaner),
+  ) -> BroadcastCleanRunResponse:
+    try:
+      run = await cleaner.start_clean(
+        body.scope, created_before=body.created_before, limit=body.limit
+      )
+    except CleanInProgressError as exc:
+      raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="A clean run is already in progress",
+      ) from exc
+    except CleanUnavailableError as exc:
+      raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+      ) from exc
+    except Exception as exc:
+      log.exception("Failed to start a broadcast clean run: %s", exc)
+      raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Failed to list the broadcast messages",
+      ) from exc
+    return BroadcastCleanRunResponse.model_validate(run)
 
   @router.get(
     "/strategies",

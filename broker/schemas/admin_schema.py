@@ -1,12 +1,15 @@
 import uuid
+from datetime import datetime
 from typing import Optional
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from broker.constants import (
+  MAX_BROADCAST_CLEAN_TRADES,
   MAX_CLOSED_MESSAGE_TTL_SECONDS,
   MIN_CLOSED_MESSAGE_TTL_SECONDS,
 )
 from broker.schemas.account_schema import MarketTypeEnum
+from broker.schemas.core import BroadcastCleanRunStateEnum, BroadcastCleanScopeEnum
 
 
 class SettingToggleResponse(BaseModel):
@@ -21,6 +24,106 @@ class SettingValueResponse(BaseModel):
 
   setting: str
   value: str
+
+
+class BroadcastCleanRequest(BaseModel):
+  """Request body for POST /admin/broadcast-messages/clean."""
+
+  scope: BroadcastCleanScopeEnum = Field(
+    ...,
+    description=(
+      "Which trades' messages to delete: CLOSED, or ALL — which reaches the "
+      "running trades as well"
+    ),
+  )
+  created_before: Optional[datetime] = Field(
+    None,
+    description=(
+      "Only trades broadcast before this moment, normally the `counted_at` of "
+      "the `GET /admin/broadcast-messages` the operator was shown. Leave it out "
+      "to delete whatever is there when the run starts"
+    ),
+  )
+  limit: Optional[int] = Field(
+    None,
+    ge=1,
+    le=MAX_BROADCAST_CLEAN_TRADES,
+    description=(
+      "How many trades this run takes, the oldest first. Left out, the broker's "
+      "own `trades_per_run` applies. The run answers `capped` when it left any "
+      "out, so there is more to delete"
+    ),
+  )
+
+
+class TelegramMessageCountResponse(BaseModel):
+  """What one scope of trades still has in the broadcast chats."""
+
+  model_config = ConfigDict(from_attributes=True)
+
+  trades: int = Field(..., description="Trades with a message that can be deleted")
+  messages: int = Field(
+    ..., description="Messages and reply notices that can be deleted, over every chat"
+  )
+  unconfirmed: int = Field(
+    ...,
+    description=(
+      "Messages probably posted but never confirmed by Telegram: there is no id to "
+      "delete them by"
+    ),
+  )
+
+
+class BroadcastCleanRunResponse(BaseModel):
+  """A clean run: what it was asked for and how far it has come."""
+
+  model_config = ConfigDict(from_attributes=True)
+
+  scope: BroadcastCleanScopeEnum
+  state: BroadcastCleanRunStateEnum
+  trades: int = Field(..., description="Trades listed when the run started")
+  processed: int = Field(..., description="Trades the run has been through")
+  capped: bool = Field(
+    False,
+    description=(
+      "Whether the limit left trades out. True means there is more to delete: "
+      "run the clean again, and it carries on from the oldest trade left"
+    ),
+  )
+  deleted: int = Field(..., description="Messages and reply notices deleted")
+  refused: int = Field(
+    ..., description="Trades left with a message Telegram would not delete"
+  )
+  failed: int = Field(
+    ..., description="Trades left with a message because a call did not get through"
+  )
+  started_at: datetime
+  finished_at: Optional[datetime] = None
+
+
+class BroadcastMessagesResponse(BaseModel):
+  """Response of GET /admin/broadcast-messages."""
+
+  counted_at: datetime = Field(
+    ...,
+    description=(
+      "When these counts were taken. Send it back as the clean request's "
+      "`created_before` so the run deletes what was counted here and nothing "
+      "broadcast since"
+    ),
+  )
+  trades_per_run: int = Field(
+    ...,
+    description=(
+      "How many trades one clean run takes unless the request asks for another "
+      "number. A scope with more than this needs several runs"
+    ),
+  )
+  scopes: dict[BroadcastCleanScopeEnum, TelegramMessageCountResponse]
+  run: Optional[BroadcastCleanRunResponse] = Field(
+    None,
+    description="The clean run in progress, else the last one since the broker started",
+  )
 
 
 class RotateTokenResponse(BaseModel):

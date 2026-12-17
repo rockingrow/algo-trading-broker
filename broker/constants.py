@@ -39,6 +39,13 @@ CLOSED_MESSAGE_TTL_KEY = "broadcast_closed_message_ttl_seconds"
 MIN_CLOSED_MESSAGE_TTL_SECONDS = 60
 MAX_CLOSED_MESSAGE_TTL_SECONDS = 10 * 365 * 86400
 
+# The most trades one clean run may be asked for (see
+# broker/services/broadcast_clean_service.py, which holds the default). Deleting
+# is one paced Telegram call per message, so a run is minutes per hundred
+# trades: past this it outlives the attention of whoever started it, and a
+# restart would end it with nothing to show but what the next run has to redo.
+MAX_BROADCAST_CLEAN_TRADES = 5000
+
 # broker_settings key holding the strategy → magic-number map as a JSON text
 # blob (e.g. ``{"MT5_GOLD_M5_V1": 20260409, ...}``). Sent to every worker in the
 # ``strategy_magic_map`` block of its WORKER_CONNECTED_ACK, filtered down to the

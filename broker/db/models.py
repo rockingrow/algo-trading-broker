@@ -34,6 +34,7 @@ from broker.schemas.core import (
   BroadcastLogKindEnum,
   BroadcastLogStatusEnum,
   BroadcastStatusEnum,
+  BroadcastTelegramStateEnum,
   SignalActionEnum,
   SignalStatusEnum,
 )
@@ -554,6 +555,15 @@ class BroadcastMessage(Base):
   delete_first_refused_at: Mapped[datetime | None] = mapped_column(
     DateTime(timezone=True), nullable=True
   )
+  # When an operator asked for this cycle to be taken off Telegram. Stamped
+  # *before* the first delete call, which is the point: from then on the cycle
+  # is only ever corrected, never posted again, so a delete Telegram carried out
+  # without answering cannot be followed by a fresh message. It stays set
+  # whatever becomes of the individual messages — including a reopen — because
+  # an operator asking for a trade to go is not something a later event undoes.
+  cleaned_at: Mapped[datetime | None] = mapped_column(
+    DateTime(timezone=True), nullable=True
+  )
 
   def __repr__(self) -> str:
     return (
@@ -627,9 +637,20 @@ class BroadcastMessageChat(Base):
   notice_message_ids: Mapped[list] = mapped_column(
     JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
   )
-  # When this chat's message was deleted after the cycle expired. A chat
-  # carrying it is finished (no edit, no re-send, no notice) unless the cycle
-  # is reopened; ``notified_event_count`` then says which reopen is new to it.
+  # Whether this chat's message is on Telegram: posted, never posted, or
+  # deleted and by whom. See ``BroadcastTelegramStateEnum``.
+  telegram_state: Mapped[BroadcastTelegramStateEnum] = mapped_column(
+    Enum(BroadcastTelegramStateEnum),
+    nullable=False,
+    default=BroadcastTelegramStateEnum.NOT_SENT,
+    server_default=BroadcastTelegramStateEnum.NOT_SENT.value,
+  )
+  # When this chat's message was deleted *by the broker*. After an expiry the
+  # chat is finished (no edit, no re-send, no notice) unless the cycle is
+  # reopened; ``notified_event_count`` then says which reopen is new to it.
+  # After an operator's clean run it is finished for good
+  # (``BroadcastMessage.cleaned_at``). NULL for a message deleted by hand, which
+  # the broker only ever learns about from a failed edit (``GONE``).
   deleted_at: Mapped[datetime | None] = mapped_column(
     DateTime(timezone=True), nullable=True
   )

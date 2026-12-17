@@ -22,6 +22,9 @@ String(50) and never contains ':'):
                                 aflat_strategies, or "a" for All)
 - aflm:{market|a}              /aflat scope picker → market ("a" for All)
 - aflg:{gateway|a}             /aflat scope picker → gateway ("a" for All)
+- aclean:pick:{scope}          /admin_clean_signals scope buttons
+- aclean:confirm|cancel        picked scope kept in FSM data with the message id
+- aclean:status                refresh the clean run's progress
 - arotp:{account_id}           picker → rotate confirm
 - arot:{account_id}:ok|no      rotate confirm
 - aset:{slug}                  toggle a broker setting
@@ -37,6 +40,7 @@ from __future__ import annotations
 
 import html
 import json
+import time
 from typing import Awaitable, Callable, Optional
 
 from aiogram import F, Router
@@ -1508,3 +1512,176 @@ async def cmd_closed_ttl(
     f"<b>{seconds}s ({_format_duration(seconds)})</b>\n"
     "Applies to trades that close from now on."
   )
+
+
+# ── /admin_clean_signals ────────────────────────────────────────────
+# Deletes the signal messages still in the broadcast chats, for running trades,
+# closed trades or both. The broker does the deleting in the background (see
+# broker/services/broadcast_clean_service.py); the bot picks the scope, asks for
+# a confirmation that says how much will go, and shows how far the run has come.
+#
+# The picked scope lives in FSM data together with the id of the message asking
+# for the confirmation, and is spent by the first answer: a Confirm button left
+# behind in an older message deletes nothing.
+#
+# Two more things ride along with it, because the confirmation names a number of
+# messages and deleting cannot be undone: when it was asked, so a stale screen
+# is asked again rather than acted on, and the broker's own ``counted_at``,
+# which bounds the run to the trades that were counted into that number.
+
+#: How long a confirmation screen stays answerable.
+CLEAN_CONFIRM_TTL_SECONDS = 300.0
+
+_CLEAN_PENDING_CLEARED = {
+  "aclean_scope": None,
+  "aclean_message_id": None,
+  "aclean_counted_at": None,
+  "aclean_asked_at": None,
+}
+
+
+@router.message(Command("admin_clean_signals", "clean_signals"))
+async def cmd_clean_signals(
+  message: Message, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  await state.update_data(**_CLEAN_PENDING_CLEARED)
+  overview = await broker_admin.get_broadcast_messages()
+  if overview is None:
+    await message.answer(
+      f"{emojis.CROSS} Couldn't count the signal messages. Try again in a moment."
+    )
+    return
+
+  run = overview.get("run")
+  if run and run.get("state") == "RUNNING":
+    await message.answer(
+      messages.AdminMessages.format_clean_run(run),
+      reply_markup=inline.clean_refresh_keyboard(),
+    )
+    return
+
+  await message.answer(
+    messages.AdminMessages.format_clean_overview(overview),
+    reply_markup=inline.clean_scope_keyboard(),
+  )
+
+
+@router.callback_query(F.data.startswith("aclean:pick:"))
+async def cb_clean_pick(
+  call: CallbackQuery, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  scope = call.data.split(":", 2)[2]
+  if scope not in inline.CLEAN_SCOPES:
+    await call.answer()
+    return
+
+  # Counted again: the numbers in the confirmation are what is agreed to.
+  overview = await broker_admin.get_broadcast_messages()
+  if overview is None:
+    await call.answer(
+      f"{emojis.CROSS} Couldn't reach the broker. Try again.", show_alert=True
+    )
+    return
+  counts = (overview.get("scopes") or {}).get(scope) or {}
+  if not counts.get("messages"):
+    await call.answer(f"Nothing to delete for {scope}.", show_alert=True)
+    return
+
+  await state.update_data(
+    aclean_scope=scope,
+    aclean_message_id=call.message.message_id,
+    aclean_counted_at=overview.get("counted_at"),
+    aclean_asked_at=time.monotonic(),
+  )
+  await safe_edit_text(
+    call.message,
+    messages.AdminMessages.format_clean_confirm(
+      scope, counts, overview.get("trades_per_run", 0)
+    ),
+    inline.confirm_keyboard("aclean"),
+  )
+  await call.answer()
+
+
+@router.callback_query(F.data.in_({"aclean:confirm", "aclean:cancel"}))
+async def cb_clean(
+  call: CallbackQuery, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  decision = call.data.split(":", 1)[1]
+  data = await state.get_data()
+  scope = data.get("aclean_scope")
+  asked_in = data.get("aclean_message_id")
+  asked_at = data.get("aclean_asked_at")
+
+  if decision != "confirm":
+    await state.update_data(**_CLEAN_PENDING_CLEARED)
+    await safe_edit_text(call.message, "Cancelled.")
+    await call.answer()
+    return
+
+  if scope is None or asked_in != call.message.message_id:
+    await call.answer(
+      f"{emojis.WARNING} Expired — run /admin_clean_signals again.", show_alert=True
+    )
+    return
+
+  if asked_at is None or time.monotonic() - asked_at > CLEAN_CONFIRM_TTL_SECONDS:
+    # The count on screen is old news, and so is what the operator agreed to.
+    await state.update_data(**_CLEAN_PENDING_CLEARED)
+    await safe_edit_text(
+      call.message,
+      f"{emojis.WARNING} These numbers are out of date — nothing was deleted. "
+      "Run /admin_clean_signals again.",
+    )
+    await call.answer()
+    return
+
+  # Spent before the request, so a double tap cannot send it twice.
+  await state.update_data(**_CLEAN_PENDING_CLEARED)
+  started = await broker_admin.start_broadcast_clean(
+    scope, data.get("aclean_counted_at")
+  )
+  if started.run is not None:
+    await safe_edit_text(
+      call.message,
+      messages.AdminMessages.format_clean_run(started.run),
+      inline.clean_refresh_keyboard(),
+    )
+  elif started.unsure:
+    # It may be deleting right now: never say nothing happened.
+    await safe_edit_text(
+      call.message,
+      f"{emojis.WARNING} Couldn't tell whether the clean started — "
+      f"{html.escape(str(started.reason))}. Refresh before running it again.",
+      inline.clean_refresh_keyboard(),
+    )
+  else:
+    await safe_edit_text(
+      call.message, f"{emojis.CROSS} Not started: {html.escape(str(started.reason))}"
+    )
+  await call.answer()
+
+
+@router.callback_query(F.data == "aclean:status")
+async def cb_clean_status(call: CallbackQuery, broker_admin: BrokerClientAdmin) -> None:
+  overview = await broker_admin.get_broadcast_messages()
+  if overview is None:
+    await call.answer(
+      f"{emojis.CROSS} Couldn't reach the broker. Try again.", show_alert=True
+    )
+    return
+
+  run = overview.get("run")
+  if not run:
+    await safe_edit_text(
+      call.message,
+      f"{emojis.WARNING} The broker restarted and no longer has this run. "
+      "Run /admin_clean_signals to see what is left.",
+    )
+  else:
+    await safe_edit_text(
+      call.message,
+      messages.AdminMessages.format_clean_run(run),
+      inline.clean_refresh_keyboard() if run.get("state") == "RUNNING" else None,
+    )
+  await call.answer()

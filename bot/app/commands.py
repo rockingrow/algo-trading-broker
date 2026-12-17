@@ -94,6 +94,9 @@ ADMIN_EXTRA_COMMANDS = [
   BotCommand(
     command="admin_closed_ttl", description="[ADMIN] Closed broadcast lifetime"
   ),
+  BotCommand(
+    command="admin_clean_signals", description="[ADMIN] Delete signal messages"
+  ),
   BotCommand(command="admin_linkaccount", description="[ADMIN] Link a Telegram user"),
   BotCommand(command="admin_invite_url", description="[ADMIN] One-tap invite link"),
 ]

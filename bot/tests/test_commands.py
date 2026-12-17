@@ -22,8 +22,8 @@ def _names(commands):
 
 def test_command_list_sizes():
   assert len(USER_COMMANDS) == 16
-  # 17 admin commands + 1 divider/header row.
-  assert len(ADMIN_EXTRA_COMMANDS) == 18
+  # 18 admin commands + 1 divider/header row.
+  assert len(ADMIN_EXTRA_COMMANDS) == 19
   # Admin sees user commands plus the extras.
   assert len(ADMIN_COMMANDS) == len(USER_COMMANDS) + len(ADMIN_EXTRA_COMMANDS)
   user_names = set(_names(USER_COMMANDS))
@@ -48,6 +48,7 @@ def test_command_list_sizes():
     "admin_public_reply_notify",
     "admin_closed_expiry",
     "admin_closed_ttl",
+    "admin_clean_signals",
     "admin_linkaccount",
     "admin_invite_url",
   } <= admin_names

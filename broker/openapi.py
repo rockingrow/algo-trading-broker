@@ -46,6 +46,13 @@ OPENAPI_TAGS: List[Dict[str, Any]] = [
     "description": "Runtime broker toggles (e.g. block signals). **Requires `X-API-KEY`.**",
   },
   {
+    "name": "broadcast",
+    "description": (
+      "Signal messages in the Telegram broadcast chats: count and delete them. "
+      "**Requires `X-API-KEY`.**"
+    ),
+  },
+  {
     "name": "telegram",
     "description": (
       "Endpoints consumed by the Telegram bot service: link/unlink users, list "

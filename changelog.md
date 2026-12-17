@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Signal messages can be deleted from the broadcast chats on request.**
+  `/admin_clean_signals` in the bot, or `POST /admin/broadcast-messages/clean`,
+  deletes the messages and reply notices of the closed trades (`CLOSED`) or of
+  every trade (`ALL`), in the background; `GET /admin/broadcast-messages`
+  reports what is left and how the run is doing. There is no scope for the
+  running trades alone — a cleaned trade never updates again, so `ALL` is the
+  only way to one, and its confirmation says what that costs. Nothing more is
+  posted about a trade whose messages were deleted this way, from the moment the
+  run claims it. One run takes the oldest 500 trades (`limit`, at most 5000) and
+  answers `capped` when it left more behind, so a channel years deep is cleared
+  in runs an operator can wait out. The run is bounded to the trades counted on
+  the confirmation screen (`created_before`, the `counted_at` of the overview),
+  and a confirmation older than five minutes is not acted on.
+  `broadcast_message_chats.telegram_state` records per chat whether the message
+  is still on Telegram, `broadcast_messages.cleaned_at` that an admin asked for
+  the trade to leave it. Migration `e9d2a7c4b351` adds and backfills both: run
+  `make db-upgrade` before the broker restarts on this code.
+
 - **The broadcast message of a closed trade expires.** A cycle that closes has
   its message edited down to four lines (`[CLOSED] TP2`, symbol · timeframe ·
   side, entry and levels, signal id) and is stamped with

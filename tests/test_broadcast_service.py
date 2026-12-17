@@ -34,12 +34,14 @@ from broker.constants import (
 from broker.domain.broadcast_status import merge_status, status_for_action
 from broker.helpers import emoji_constants as em
 from broker.interfaces import BroadcastCycleView
+from broker.interfaces.db_protocol import TelegramMessageCount
 from broker.schemas.account_schema import MarketTypeEnum
 from broker.schemas.core import (
   BroadcastAudienceEnum,
   BroadcastLogKindEnum,
   BroadcastLogStatusEnum,
   BroadcastStatusEnum,
+  BroadcastTelegramStateEnum,
   SignalActionEnum,
 )
 from broker.schemas.trade_event_schema import PositionEvent
@@ -121,6 +123,8 @@ class FakeBroadcastRepository:
         status=incoming,
         events=[event],
         last_seq=0,
+        createdAt=datetime.now(timezone.utc),
+        cleaned_at=None,
       )
       self.cycles[key] = cycle
       self.by_id[cycle.id] = cycle
@@ -344,6 +348,13 @@ class FakeBroadcastRepository:
         delivered_seq=delivered_seq or 0,
         notified_event_count=notified_event_count,
         notice_message_ids=list(notice_message_ids or []),
+        telegram_state=(
+          BroadcastTelegramStateEnum.ON_TELEGRAM
+          if message_id
+          else BroadcastTelegramStateEnum.UNCONFIRMED
+          if delivered_seq
+          else BroadcastTelegramStateEnum.NOT_SENT
+        ),
         deleted_at=None,
         last_error=last_error,
       )
@@ -351,6 +362,9 @@ class FakeBroadcastRepository:
     row.audience = audience
     if message_id is not None:
       row.message_id = message_id
+      row.telegram_state = BroadcastTelegramStateEnum.ON_TELEGRAM
+    elif delivered_seq is not None and row.message_id is None:
+      row.telegram_state = BroadcastTelegramStateEnum.UNCONFIRMED
     if message_id is not None or delivered_seq is not None:
       row.deleted_at = None
     if notice_message_ids:
@@ -384,6 +398,7 @@ class FakeBroadcastRepository:
     chat_id,
     deleted_at,
     event_count,
+    state,
     notice_message_ids=None,
   ):
     row = self.chats.get(broadcast_message_id, {}).get(chat_id)
@@ -393,8 +408,70 @@ class FakeBroadcastRepository:
     row.notice_message_ids = list(notice_message_ids or [])
     row.notified_event_count = event_count
     row.deleted_at = deleted_at
+    if row.telegram_state != BroadcastTelegramStateEnum.CLEANED:
+      row.telegram_state = state
     row.last_error = None
     return True
+
+  async def keep_chat_notices(
+    self, broadcast_message_id, *, chat_id, notice_message_ids
+  ):
+    row = self.chats.get(broadcast_message_id, {}).get(chat_id)
+    if row is None:
+      return False
+    row.notice_message_ids = list(notice_message_ids)
+    return True
+
+  async def mark_chat_message_gone(self, broadcast_message_id, *, chat_id):
+    row = self.chats.get(broadcast_message_id, {}).get(chat_id)
+    if row is None:
+      return False
+    row.message_id = None
+    if row.telegram_state != BroadcastTelegramStateEnum.CLEANED:
+      row.telegram_state = BroadcastTelegramStateEnum.GONE
+    return True
+
+  # -- clean runs --
+  async def mark_cycle_cleaning(self, broadcast_message_id, *, cleaned_at):
+    cycle = self.by_id.get(broadcast_message_id)
+    if cycle is None:
+      return False
+    if getattr(cycle, "cleaned_at", None) is None:
+      cycle.cleaned_at = cleaned_at
+    return True
+
+  async def list_cycle_ids_on_telegram(
+    self, *, statuses, created_before=None, limit=None
+  ):
+    found = [
+      cycle.id
+      for cycle in self.by_id.values()
+      if cycle.status in statuses
+      and (created_before is None or cycle.createdAt <= created_before)
+      and any(
+        row.message_id or row.notice_message_ids
+        for row in self.chats.get(cycle.id, {}).values()
+      )
+    ]
+    return found if limit is None else found[:limit]
+
+  async def count_messages_on_telegram(self):
+    counts = {}
+    for cycle in self.by_id.values():
+      rows = list(self.chats.get(cycle.id, {}).values())
+      messages = sum(bool(row.message_id) + len(row.notice_message_ids) for row in rows)
+      unconfirmed = sum(
+        row.telegram_state == BroadcastTelegramStateEnum.UNCONFIRMED for row in rows
+      )
+      if not messages and not unconfirmed:
+        continue
+      before = counts.get(cycle.status, TelegramMessageCount())
+      counts[cycle.status] = TelegramMessageCount(
+        trades=before.trades + bool(messages),
+        messages=before.messages + messages,
+        unconfirmed=before.unconfirmed + unconfirmed,
+      )
+    return counts
 
 
 class FakeTelegram:

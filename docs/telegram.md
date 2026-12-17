@@ -212,6 +212,55 @@ Notes:
   was deployed, stay in the chat.
 - `SILENT_SIGNAL` does not stop the deletion: it silences what is posted.
 
+## Deleting signal messages
+
+An admin can delete the signal messages still in the broadcast chats, without
+waiting for any deadline: `/admin_clean_signals` in the bot, or
+[`POST /admin/broadcast-messages/clean`](api.md#post-adminbroadcast-messagesclean).
+The bot shows how many messages each scope would take, asks for confirmation,
+and then shows the progress with a **Refresh** button.
+
+| Scope | Trades whose messages are deleted |
+| --- | --- |
+| Only CLOSED | Closed, whether or not they have a deadline |
+| All | Those, and the ones still running (`RUNNING` or `TP1`) |
+
+There is deliberately no "Only OPENED": a cleaned trade never updates again, so
+the live ones are not offered as a group to tidy up on their own. **All** does
+reach them, and says so on its confirmation screen.
+
+Each trade loses its message and the reply notices under it, in private and
+public chats alike. Whether a chat still holds its message is recorded in
+[`broadcast_message_chats.telegram_state`](database.md#broadcast_message_chats-table),
+and the request itself in
+[`broadcast_messages.cleaned_at`](database.md#broadcast_messages-table), stamped
+before the first message is deleted.
+
+- **It cannot be undone**, and it deletes messages only: no position is closed.
+- **A cleaned trade stays off Telegram.** Nothing more is posted about it, in any
+  chat: no new message, no reply notice, not on a TP, on the close or on a
+  reopen. Trades that start afterwards are broadcast as usual.
+- **A message that could not be deleted is still edited**, so it cannot keep
+  showing the trade as running — but nothing is announced under it. Run the clean
+  again to retry the deletion.
+- **It deletes what was counted.** The number on the confirmation screen is a
+  snapshot, so the run is bounded to the trades that existed when it was taken;
+  trades broadcast while the question sat on screen are left alone. A
+  confirmation older than five minutes is not acted on at all — run the command
+  again.
+- **One run takes 500 trades**, the oldest first — about half an hour of
+  deleting. A channel holding more needs several runs: the confirmation says so
+  before you tap, and the progress message says the run took only the oldest
+  ones. Each run carries on from the oldest trade left.
+- The broker deletes about one message a second and waits out Telegram's rate
+  limits, so a full channel takes a while. Each message is recorded as it goes,
+  so a run the limits cut short resumes where it stopped. One run goes at a time.
+  A restart ends it; running the clean again deletes the rest. The result is also
+  posted to the management chat (`TELEGRAM_BROKER_LOG_CHAT_IDS`).
+- The same limits as for [expiry](#closed-messages-expire) apply: the broadcast
+  bot needs the "Delete messages" admin right, and only messages the broker knows
+  the id of can be deleted. The rest has to go by hand.
+
 ## The three header states
 
 The `[STATUS]` bracket at the top of a cycle's message — and of the owner's

@@ -63,6 +63,8 @@ Missing or invalid keys return `401 Unauthorized`. If `BROKER_API_KEY` is unset,
 | `GET /admin/settings/notification-timezone` | `X-API-KEY` |
 | `GET /admin/settings` | `X-API-KEY` |
 | `POST /admin/flat` | `X-API-KEY` |
+| `GET /admin/broadcast-messages` | `X-API-KEY` |
+| `POST /admin/broadcast-messages/clean` | `X-API-KEY` |
 | `POST /admin/accounts/{account_id}/link-token/rotate` | `X-API-KEY` |
 | `POST /admin/accounts/{account_uuid}/link-telegram` | `X-API-KEY` |
 | `POST /v1/telegram/link` | `X-API-KEY` |
@@ -609,6 +611,90 @@ Reads or sets how long, in seconds, the message of a closed trade is kept before
 ```
 
 `seconds` must be between `60` and `315360000` (10 years), `422` otherwise. While the setting is unset, `GET` returns `BROADCAST_CLOSED_MESSAGE_TTL_SECONDS` (default `259200`, 3 days). The deadline is stamped when a trade closes, so a new value applies to trades that close from then on.
+
+---
+
+## GET `/admin/broadcast-messages`
+
+How many signal messages are still in the Telegram broadcast chats, per clean scope, and how the latest [clean run](telegram.md#deleting-signal-messages) is doing. Requires the `X-API-KEY` header.
+
+**Response:**
+
+```json
+{
+  "counted_at": "2026-12-17T03:21:04Z",
+  "trades_per_run": 500,
+  "scopes": {
+    "ALL": { "trades": 13, "messages": 48, "unconfirmed": 2 },
+    "CLOSED": { "trades": 10, "messages": 41, "unconfirmed": 2 }
+  },
+  "run": {
+    "scope": "CLOSED",
+    "state": "RUNNING",
+    "trades": 10,
+    "capped": false,
+    "processed": 4,
+    "deleted": 17,
+    "refused": 0,
+    "failed": 0,
+    "started_at": "2026-12-17T03:21:09Z",
+    "finished_at": null
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `counted_at` | When the counts were taken. Send it back as the clean's `created_before` so the run deletes what was counted here and nothing broadcast since |
+| `trades_per_run` | How many trades one clean run takes unless the request asks for another number. A scope with more than this needs several runs |
+| `scopes.*.trades` | Trades with at least one message or reply notice that can be deleted |
+| `scopes.*.messages` | Messages and reply notices that can be deleted, over every chat |
+| `scopes.*.unconfirmed` | Messages probably posted but never confirmed by Telegram. There is no id to delete them by |
+| `run` | The run in progress, else the last one since the broker started; `null` if there has been none |
+| `run.state` | `RUNNING`, `FINISHED`, `FAILED` (gave up before the end) or `STOPPED` (the broker shut down) |
+| `run.trades` / `run.processed` | Trades listed when the run started / trades it has been through |
+| `run.capped` | Whether the limit left trades out. `true` means there is more to delete: run the clean again and it carries on from the oldest trade left |
+| `run.deleted` | Messages and reply notices deleted |
+| `run.refused` / `run.failed` | Trades left with a message Telegram would not delete / because a call did not get through |
+
+`503` if the messages cannot be counted.
+
+---
+
+## POST `/admin/broadcast-messages/clean`
+
+Starts deleting the signal messages and reply notices still in the broadcast chats, private and public. **Deleted messages cannot be restored.** Requires the `X-API-KEY` header.
+
+**Request Body:**
+
+```json
+{
+  "scope": "CLOSED",
+  "created_before": "2026-12-17T03:21:04Z",
+  "limit": 500
+}
+```
+
+| `scope` | Trades whose messages are deleted |
+| --- | --- |
+| `CLOSED` | Closed, including those closed before messages could expire |
+| `ALL` | Those, and the ones still running (`RUNNING` or `TP1`) |
+
+There is no scope for the running trades alone. A cleaned trade is silent from then on — its message stops updating and its close is never posted — so the live ones are reached only as part of `ALL`, never as a group of their own.
+
+`created_before` is optional and bounds the run to the trades broadcast before that moment: normally the `counted_at` of the `GET /admin/broadcast-messages` whose numbers the operator agreed to, so what is deleted is what was counted. Leave it out to delete whatever is there when the run starts. A reply notice posted since under a trade that was in scope still goes — the bound is on the trade, not on each message.
+
+`limit` is optional and caps how many trades this run takes, the oldest first; left out, the broker's own `trades_per_run` (500) applies. A trade averages three messages and every message is a paced call, so a full run is around half an hour: the cap is what keeps one run to a length an operator can wait out, whatever the table has grown to. The run answers `capped: true` when it left trades behind — run the clean again for the rest. At most 5000.
+
+**Response** `202`, the run that just started (the `run` object of `GET /admin/broadcast-messages`). The deleting happens in the background, about one message a second.
+
+| Status | When |
+| --- | --- |
+| `409` | A run is already in progress, or Telegram is switched off on the broker (`detail` says which) |
+| `422` | `scope` is missing or neither of the two, `created_before` is not a timestamp, or `limit` is outside 1–5000 |
+| `503` | The messages to delete could not be listed |
+
+This deletes messages only: no position is touched and nothing is published to NATS.
 
 ---
 

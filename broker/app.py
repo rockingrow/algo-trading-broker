@@ -25,12 +25,14 @@ from broker.logger import get_logger
 from broker.nats import DEMO_SIGNAL_SUBJECT_FILTER, nats_client
 from broker.openapi import fastapi_kwargs
 from broker.providers import (
+  get_admin_notifier,
   make_broadcast_dispatcher,
   make_signal_broadcaster,
   make_signals_notifier,
 )
 from broker.router import get_core_router
 from broker.security.redaction import redact_secrets
+from broker.services.broadcast_clean_service import BroadcastCleanService
 from broker.services.broadcast_expiry_job import BroadcastExpiryJob
 from broker.services.chart_service import ChartStore, PositionChartConsumer
 from broker.services.demo_signal_service import DemoSignalConsumer
@@ -154,6 +156,14 @@ async def lifespan(app: FastAPI):
         dispatcher=broadcast_dispatcher,
       ),
     )
+    # Same reason for the order: an operator's clean run deletes through the
+    # dispatcher.
+    broadcast_cleaner = BroadcastCleanService(
+      repository=SqlAlchemyBroadcastMessageRepository(),
+      dispatcher=broadcast_dispatcher,
+      notifier=get_admin_notifier(),
+    )
+    await _start(stack, broadcast_cleaner)
 
     signal_service = SignalProcessingService(
       signal_repository=signal_repo,
@@ -202,6 +212,7 @@ async def lifespan(app: FastAPI):
       await _start(stack, producer)
 
     app.state.publisher = publisher
+    app.state.broadcast_cleaner = broadcast_cleaner
     # The webhook route builds its own request-scoped service, but the deferred
     # queue must outlive the request that filled it.
     app.state.deferred_enqueuer = deferred_enqueuer

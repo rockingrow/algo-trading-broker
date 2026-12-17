@@ -46,6 +46,7 @@ from broker.helpers.message_formatter import (
 from broker.schemas.core import (
   BroadcastAudienceEnum,
   BroadcastStatusEnum,
+  BroadcastTelegramStateEnum,
   SignalActionEnum,
 )
 from broker.schemas.trade_schema import TradeStatusEnum
@@ -625,7 +626,11 @@ async def test_marking_a_chat_deleted_drops_its_message_ids(monkeypatch):
   deleted_at = _now()
 
   assert await SqlAlchemyBroadcastMessageRepository().mark_chat_deleted(
-    row.broadcast_message_id, chat_id="-100", deleted_at=deleted_at, event_count=2
+    row.broadcast_message_id,
+    chat_id="-100",
+    deleted_at=deleted_at,
+    event_count=2,
+    state=BroadcastTelegramStateEnum.EXPIRED,
   )
 
   assert row.message_id is None
@@ -644,6 +649,7 @@ async def test_marking_a_chat_deleted_keeps_the_notices_telegram_refused(monkeyp
     chat_id="-100",
     deleted_at=_now(),
     event_count=2,
+    state=BroadcastTelegramStateEnum.EXPIRED,
     notice_message_ids=["12"],
   )
 
@@ -655,7 +661,11 @@ async def test_marking_an_unknown_chat_deleted_reports_failure(monkeypatch):
   _patch_session(monkeypatch, [[]])
 
   assert not await SqlAlchemyBroadcastMessageRepository().mark_chat_deleted(
-    uuid.uuid4(), chat_id="-100", deleted_at=_now(), event_count=1
+    uuid.uuid4(),
+    chat_id="-100",
+    deleted_at=_now(),
+    event_count=1,
+    state=BroadcastTelegramStateEnum.EXPIRED,
   )
 
 
@@ -668,7 +678,11 @@ async def test_marking_a_chat_deleted_survives_a_database_error(monkeypatch):
   monkeypatch.setattr(repositories.broadcast_message._session, "get_session", broken)
 
   assert not await SqlAlchemyBroadcastMessageRepository().mark_chat_deleted(
-    uuid.uuid4(), chat_id="-100", deleted_at=_now(), event_count=1
+    uuid.uuid4(),
+    chat_id="-100",
+    deleted_at=_now(),
+    event_count=1,
+    state=BroadcastTelegramStateEnum.EXPIRED,
   )
 
 
@@ -984,7 +998,11 @@ async def test_an_expired_cycle_is_delivered_normally_while_the_feature_is_off(r
 async def _mark_deleted(repo, cycle) -> None:
   """The private chat's message is gone, as the nightly job leaves it."""
   assert await repo.mark_chat_deleted(
-    cycle.id, chat_id="-100", deleted_at=_now(), event_count=len(cycle.events)
+    cycle.id,
+    chat_id="-100",
+    deleted_at=_now(),
+    event_count=len(cycle.events),
+    state=BroadcastTelegramStateEnum.EXPIRED,
   )
 
 
@@ -1424,7 +1442,9 @@ async def test_deletion_paces_its_calls_without_holding_the_cycle_lock(
 
   await dispatcher.delete_expired_cycle(cycle.id, pause_seconds=1.5)
 
-  assert sorted(pauses) == [(1.5, False), (3.0, False)]
+  # One pause per Telegram call, not per chat: three messages, three gaps, and
+  # the cycle's lock free in every one of them.
+  assert pauses == [(1.5, False)] * 3
 
 
 # ── Notifier: deleteMessage ─────────────────────────────────────────
@@ -1680,6 +1700,28 @@ async def test_a_night_with_refusals_is_reported_to_the_operator(
   # Once for the night, not once per pass.
   assert len(errors) == 1
   assert errors[0][1:] == (1, 14)
+
+
+async def test_a_chat_nothing_can_address_is_reported_like_a_refusal(repo):
+  """A stored chat id that resolves to no chat at all.
+
+  Nothing can be deleted there and no later night will change that, so it is
+  reported exactly as a message Telegram refuses is: without that report the
+  give-up clock never starts and the cycle is listed again every night for ever.
+  """
+  dispatcher, telegram = _dispatcher(repo)
+  cycle = await _expired_cycle(repo, dispatcher)
+  row = repo.chats[cycle.id].pop("-100")
+  row.chat_id = ""
+  repo.chats[cycle.id][""] = row
+  reported: set = set()
+
+  outcome = await dispatcher.delete_expired_cycle(cycle.id, refusals=reported)
+
+  assert outcome is DeleteOutcome.REFUSED
+  assert telegram.deleted == []
+  assert cycle.delete_first_refused_at is not None
+  assert reported == {cycle.id}
 
 
 async def test_a_refusal_is_reported_when_another_chat_of_the_trade_times_out(
