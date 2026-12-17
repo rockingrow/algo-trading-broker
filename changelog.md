@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the `SignalWorker` first handles it. The age is measured at first handling, so
   an envelope that waited out a restart or a database outage is refused too,
   while a redelivery of an entry already accepted is still finished. `TP1`,
-  `TP2`, `R_SL`, `SL` and `FLAT` are never refused for their own age, because a
+  `TP2`, `TP`, `R_SL`, `SL` and `FLAT` are never refused for their own age, because a
   late exit still has a position to close and over NATS the producer is not told
   otherwise; the `SIGNALS_DEMO` drill is not gated at all. `timestamp` was
   already a required field of `WebhookPayload`; tests now pin that.
@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for an hour. The operator channel gets a `Broker signal rejected` line
   carrying the reason. Migration `d7c1e4a92b58` adds the enum label.
 
-- **The closes of a rejected cycle are refused with it.** A `TP1`/`TP2`/`SL`/
+- **The closes of a rejected cycle are refused with it.** A `TP1`/`TP2`/`TP`/`SL`/
   `R_SL`/`FLAT` whose cycle's entry was rejected has no position to close, and
   forwarding it handed a worker an orphan `FLAT` — which a worker that tracks
   positions per `(strategy, symbol)` rather than per cycle reads as "close
@@ -61,6 +61,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `examples/webhook/` timestamps are now ISO-8601 UTC, the shape QTE sends,
   and the Bruno requests stamp the send time with `{{$isoTimestamp}}` so they
   are not refused by a limit they would otherwise trip.
+
+- **A single-target trade has its own exit, `TP`, and its own target, `tp`.**
+  A producer with one take-profit had to spell it `tp2` with `tp1 = null` and
+  close it with `TP2`. `SignalActionEnum` gains `TP` and the webhook's
+  `position` block gains `tp`, the entry's one take-profit, sent instead of
+  `tp1`/`tp2`. A position naming both shapes is relayed untouched — the broker
+  routes signals and never judges a bracket — and the worker rests `tp2`. `tp` is
+  forwarded on the `SIGNAL` payload, stored on `signals` and `trades`, captured
+  in the broadcast event and shown on the message, the trade card and the bot's
+  card in place of `TP1`/`TP2`. A `TP` closes the broadcast cycle like `TP2`,
+  a worker `TRADE` event with status `TP` closes the trade, and accounts that
+  all left at `TP` close the cycle as `TP` rather than `FLAT`. Samples:
+  `examples/webhook/{entry.long.tp,close.tp}.json`,
+  `examples/nats/{entry.long.tp,close.tp,trade.updated.tp}.json`, Bruno
+  `Webhook - TP`. Migration `7a3e5c9d1b24` adds `TP` to `signalactionenum`
+  and the two columns: run `make db-upgrade` before the broker restarts on this
+  code, and deploy workers that know `TP` before any producer sends it.
 
 ### Changed
 

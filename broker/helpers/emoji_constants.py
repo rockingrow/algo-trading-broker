@@ -15,6 +15,8 @@ LONG: str = emoji.emojize(":green_square:")  # 🟩
 SHORT: str = emoji.emojize(":red_square:")  # 🟥
 TP1: str = emoji.emojize(":bullseye:")  # 🎯
 TP2: str = emoji.emojize(":rocket:")  # 🚀
+# A single-target trade's one target: the same full exit as TP2, the same glyph.
+TP: str = emoji.emojize(":rocket:")  # 🚀
 R_SL: str = emoji.emojize(":shield:")  # 🛡️
 SL: str = emoji.emojize(":hollow_red_circle:")  # ⭕
 FLAT: str = emoji.emojize(":white_flag:")  # 🏳️

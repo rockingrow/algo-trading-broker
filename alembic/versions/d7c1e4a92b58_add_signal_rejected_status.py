@@ -19,7 +19,7 @@ difference is the age the gate measured, which is the only refusal reason the
 broker has today.
 
 Revision ID: d7c1e4a92b58
-Revises: 125875cbf61f
+Revises: 7a3e5c9d1b24
 Create Date: 2026-12-16 00:00:00.000000
 
 """
@@ -27,7 +27,7 @@ Create Date: 2026-12-16 00:00:00.000000
 from alembic import op
 
 revision = "d7c1e4a92b58"
-down_revision = "125875cbf61f"
+down_revision = "7a3e5c9d1b24"
 branch_labels = None
 depends_on = None
 

@@ -34,7 +34,7 @@ Workers publish a `TRADE` message (a `PositionEvent`) whenever a row in their lo
 | ---------------------- | --------------------- | -------- |
 | `OPENED` | `OPENED` | Yes |
 | `TP1` | `PARTIALLY_CLOSED` | Yes |
-| `TP2`, `SL`, `R_SL`, `TERMINAL_CLOSED`, `FORCED_CLOSED` | `CLOSED` | No |
+| `TP2`, `TP`, `SL`, `R_SL`, `TERMINAL_CLOSED`, `FORCED_CLOSED` | `CLOSED` | No |
 | `FLATTED` | `FLAT` | No |
 | `REJECTED` | `REJECTED` | No |
 

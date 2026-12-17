@@ -39,6 +39,7 @@ _ACTION_EMOJI: dict[str, str] = {
   "SHORT": emojis.SHORT,
   "TP1": emojis.TP1,
   "TP2": emojis.TP2,
+  "TP": emojis.TP,
   "R_SL": emojis.R_SL,
   "SL": emojis.SL,
   "FLAT": emojis.FLAT,
@@ -143,11 +144,18 @@ def format_trade_card(
     qty_risk.append(f"Risk: <code>{_num(trade.get('risk_percent'))}%</code>")
   lines.append(" | ".join(qty_risk))
 
-  lines.append(
-    f"SL: <code>{_num(trade.get('sl'))}</code> | "
-    f"TP1: <code>{_num(trade.get('tp1'))}</code> | "
-    f"TP2: <code>{_num(trade.get('tp2'))}</code>"
-  )
+  if trade.get("tp") is not None:
+    # A single-target trade has one take-profit and no TP1/TP2 to show.
+    lines.append(
+      f"SL: <code>{_num(trade.get('sl'))}</code> | "
+      f"TP: <code>{_num(trade.get('tp'))}</code>"
+    )
+  else:
+    lines.append(
+      f"SL: <code>{_num(trade.get('sl'))}</code> | "
+      f"TP1: <code>{_num(trade.get('tp1'))}</code> | "
+      f"TP2: <code>{_num(trade.get('tp2'))}</code>"
+    )
   lines.append(_DIVIDER)
 
   balance = trade.get("account_balance")

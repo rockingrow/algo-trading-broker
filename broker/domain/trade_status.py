@@ -29,6 +29,7 @@ class TradeStatusPolicy:
     "REJECTED": TradeStatusEnum.REJECTED,
     "TP1": TradeStatusEnum.PARTIALLY_CLOSED,
     "TP2": TradeStatusEnum.CLOSED,
+    "TP": TradeStatusEnum.CLOSED,
     "SL": TradeStatusEnum.CLOSED,
     "R_SL": TradeStatusEnum.CLOSED,
     "TERMINAL_CLOSED": TradeStatusEnum.CLOSED,
@@ -62,7 +63,7 @@ class TradeStatusPolicy:
 
   def to_last_action(self, position_status: str) -> str | None:
     """Label the event that moved the trade to its status, as the action an
-    operator recognises: ``TP1`` / ``TP2`` / ``SL`` / ``R_SL`` / ``FLAT`` /
+    operator recognises: ``TP1`` / ``TP2`` / ``TP`` / ``SL`` / ``R_SL`` / ``FLAT`` /
     ``TERMINAL_CLOSED`` / ``FORCED_CLOSED``. None for an unknown status."""
     if position_status not in self._POSITION_STATUS_TO_TRADE_STATUS:
       return None
@@ -106,13 +107,14 @@ _WORKER_TABLE_STATUS: dict[TradeStatusEnum, str] = {
 }
 
 #: What the ``Last`` column shows, per worker position status: the action an
-#: operator recognises. TP1/TP2/SL/R_SL already are their own word; the three
+#: operator recognises. TP1/TP2/TP/SL/R_SL already are their own word; the three
 #: closes the worker names after its own internals are renamed to what
 #: happened to the position — an operator reads ``MANUAL`` and ``TERMINATED``,
 #: not ``FORCED_CLOSED`` and ``TERMINAL_CLOSED``.
 _WORKER_TABLE_ACTIONS: dict[str, str] = {
   "TP1": "TP1",
   "TP2": "TP2",
+  "TP": "TP",
   "SL": "SL",
   "R_SL": "R_SL",
   "FLATTED": "FLAT",

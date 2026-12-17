@@ -165,7 +165,7 @@ the trade stands:
 | --- | --- | --- |
 | `[⏳RUNNING]` | the entry (`LONG` / `SHORT`) is live and nothing has come off it | — |
 | `[🎯TP1]` | `TP1` filled: part of the position is booked, the rest is still open | not `CLOSED`, because the trade is still in the market |
-| `[🏁CLOSED]` | a closing action arrived — `TP2`, `SL`, `R_SL` or `FLAT` | `TP2` takes the rest of the position off, so it closes the cycle rather than getting a header of its own |
+| `[🏁CLOSED]` | a closing action arrived — `TP2`, `TP`, `SL`, `R_SL` or `FLAT` | `TP2` takes the rest of the position off, so it closes the cycle rather than getting a header of its own |
 
 The status only ever moves forward. `CLOSED` is terminal, so a replayed or
 late `TP1` cannot advertise the position as live again; `TP1` is sticky the
@@ -184,7 +184,7 @@ notice posted under it.
 Three sources move a cycle to `[🏁CLOSED]`:
 
 1. **A closing signal from the strategy** — TradingView or QTE sending `TP2`,
-   `SL`, `R_SL` or `FLAT` for the cycle's `signal_uxid`.
+   `TP`, `SL`, `R_SL` or `FLAT` for the cycle's `signal_uxid`.
 2. **An operator FLAT issued through the broker** — `POST /admin/flat`, the
    bot's `/flat` (`POST /v1/telegram/{id}/commands/flat`) or a trade card's
    Exit (`POST /v1/telegram/{id}/trades/{trade_id}/exit`). After the directive
@@ -222,7 +222,7 @@ the workers.
    | no worker still holds it (`OPENED` / `PARTIALLY_CLOSED`) | the same guard the account-scoped FLAT uses: the header is shared |
 
    The action is the one every taker left with when they agree on `TP2`,
-   `SL` or `R_SL`; anything else — `TERMINAL_CLOSED`, `FORCED_CLOSED`,
+   `TP`, `SL` or `R_SL`; anything else — `TERMINAL_CLOSED`, `FORCED_CLOSED`,
    `FLATTED`, or accounts that left in different ways — closes as `FLAT`.
    The line carries the `closed_price` of the report that closed the last
    holder. A strategy exit that arrives later still adds its own line; the
@@ -288,7 +288,7 @@ BINANCE ****9087  REJECTED
 | `Status` | Worker position status behind it |
 | --- | --- |
 | `OPENED` | `OPENED`, `TP1` — a partial take-profit leaves the rest of the position live |
-| `CLOSED` | `TP2`, `SL`, `R_SL`, `FLATTED`, `TERMINAL_CLOSED`, `FORCED_CLOSED` |
+| `CLOSED` | `TP2`, `TP`, `SL`, `R_SL`, `FLATTED`, `TERMINAL_CLOSED`, `FORCED_CLOSED` |
 | `REJECTED` | `REJECTED` — the worker refused the entry (e.g. its MAX ORDER cap), so it never held the position and "closed" would claim a trade it never took |
 
 **`Last`** names the action that put it there, so the five ways of ending a
@@ -296,7 +296,7 @@ trade no longer collapse onto the one word `CLOSED`:
 
 | `Last` | Worker position status | Meaning |
 | --- | --- | --- |
-| `TP1` / `TP2` / `SL` / `R_SL` | same | the strategy's own levels |
+| `TP1` / `TP2` / `TP` / `SL` / `R_SL` | same | the strategy's own levels |
 | `FLAT` | `FLATTED` | an operator FLAT landed back |
 | `MANUAL` | `FORCED_CLOSED` | the worker force-closed the position — an opposing or same-direction entry arrived, a protective SL could not be placed, or a crypto liquidation |
 | `TERMINATED` | `TERMINAL_CLOSED` | the broker/exchange closed it before any signal arrived — a server-side SL/TP, a stop-out, a close by hand in the terminal, or a position the reconciler found gone |

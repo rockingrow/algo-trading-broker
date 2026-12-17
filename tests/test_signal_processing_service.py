@@ -1226,6 +1226,7 @@ async def test_a_naive_timestamp_is_read_as_utc():
   [
     SignalActionEnum.TP1,
     SignalActionEnum.TP2,
+    SignalActionEnum.TP,
     SignalActionEnum.SL,
     SignalActionEnum.R_SL,
     SignalActionEnum.FLAT,
@@ -1390,6 +1391,7 @@ async def test_an_envelope_with_no_source_is_read_as_a_direct_publish():
   [
     SignalActionEnum.TP1,
     SignalActionEnum.TP2,
+    SignalActionEnum.TP,
     SignalActionEnum.SL,
     SignalActionEnum.R_SL,
     SignalActionEnum.FLAT,

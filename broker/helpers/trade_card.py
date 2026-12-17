@@ -193,11 +193,13 @@ def format_trade_card(
     qty_risk.append(f"Risk: <code>{format_number(trade.risk_percent)}%</code>")
   lines.append(" | ".join(qty_risk))
 
-  levels = [
-    f"SL: <code>{format_number(trade.sl)}</code>",
-    f"TP1: <code>{format_number(trade.tp1)}</code>",
-    f"TP2: <code>{format_number(trade.tp2)}</code>",
-  ]
+  levels = [f"SL: <code>{format_number(trade.sl)}</code>"]
+  if getattr(trade, "tp", None) is not None:
+    # A single-target trade has one take-profit and no TP1/TP2 to show.
+    levels.append(f"TP: <code>{format_number(trade.tp)}</code>")
+  else:
+    levels.append(f"TP1: <code>{format_number(trade.tp1)}</code>")
+    levels.append(f"TP2: <code>{format_number(trade.tp2)}</code>")
   lines.append(" | ".join(levels))
   lines.append(_DIVIDER)
 

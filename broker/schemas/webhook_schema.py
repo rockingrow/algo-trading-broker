@@ -30,6 +30,12 @@ class PositionSchema(BaseModel):
   sl: Optional[float] = None
   tp1: Optional[float] = None
   tp2: Optional[float] = None
+  # A single-target entry's one take-profit, sent instead of ``tp1``/``tp2``.
+  # The worker rests it on the order exactly as it rests ``tp2`` on a split
+  # entry, and the trade's exit is the ``TP`` action. A payload naming both
+  # shapes is relayed untouched: the broker routes signals and never judges a
+  # bracket, and the worker resolves the pair first (see its ``take_profit``).
+  tp: Optional[float] = None
   risk_percent: Optional[float] = None
   tp1_percent: Optional[float] = None
   # When true the worker sizes the position off account *equity* (balance plus

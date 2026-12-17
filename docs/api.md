@@ -150,7 +150,11 @@ The wait for that ack is capped at `WEBHOOK_ENQUEUE_TIMEOUT`: past it the respon
 }
 ```
 
-**Supported Actions:** `LONG`, `SHORT`, `TP1`, `TP2`, `R_SL`, `SL`, `FLAT`.
+**Supported Actions:** `LONG`, `SHORT`, `TP1`, `TP2`, `TP`, `R_SL`, `SL`, `FLAT`.
+
+`TP` is the one exit of a **single-target** trade: a full close, handled by the
+worker exactly as `TP2`. Its entry carries the target as `position.tp` instead
+of `tp1`/`tp2` — see [Position fields](#position-fields--tp1tp2sl-vs-scaling).
 
 **`timestamp` (required, and it has to be fresh for an entry):** the moment the
 producer made the decision. A payload without one (or with `null` / `""`) is
@@ -166,7 +170,7 @@ rejected` line. The request itself is still answered `202`, because the check
 lives in the worker (the same one a NATS publisher goes through), not in the
 request path; the `REJECTED` row is how the decision is read back afterwards.
 The age is measured when the signal is first handled, so an envelope that waited
-out a broker restart is refused as well. Closes (`TP1`, `TP2`, `R_SL`, `SL`,
+out a broker restart is refused as well. Closes (`TP1`, `TP2`, `TP`, `R_SL`, `SL`,
 `FLAT`) are never refused for their age, because a late exit still has a position
 to close — but a close whose cycle's **entry** was rejected is refused too, since
 nothing was opened for it to close.
@@ -235,7 +239,8 @@ To support this, the `position` block carries two sets of exit levels:
 
 | Field | Purpose |
 | ----- | ------- |
-| `tp1`, `tp2`, `sl` | Base levels from the **primary** strategy logic — always present. |
+| `tp1`, `tp2`, `sl` | Base levels from the **primary** strategy logic. `tp1` is a partial close the worker runs only on a `TP1` signal; `tp2` is rested on the order. |
+| `tp` | A **single-target** entry's one take-profit, sent *instead of* `tp1`/`tp2` and rested on the order the same way. A position may carry both shapes: the broker routes signals and never judges a bracket, and the worker then rests `tp2` and keeps `tp` unused. The trade's exit is the `TP` action. A legacy entry with `tp2` and no `tp1` is still a single target and still closes with `TP2`. |
 | `use_equity_sizing` | `true` when the worker should size the position off account **equity** (balance + floating P/L) instead of the plain balance. Optional — omitted (or `null`) leaves the worker's own default in place. Forwarded as-is on the NATS `SIGNAL` payload. |
 | `is_scale_position` | `true` when a sub-strategy wants to **scale into** an existing open position rather than open a new one. |
 | `scale_strategy` | Name of the sub-strategy that triggered the scale-in (e.g. `LOW_RR_TIER`). Lets workers apply sub-strategy-specific position sizing or risk rules. |

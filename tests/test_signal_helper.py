@@ -222,8 +222,24 @@ def test_only_long_and_short_count_as_entries():
   for action in (
     SignalActionEnum.TP1,
     SignalActionEnum.TP2,
+    SignalActionEnum.TP,
     SignalActionEnum.SL,
     SignalActionEnum.R_SL,
     SignalActionEnum.FLAT,
   ):
     assert not is_entry_action(action)
+
+
+def test_parse_signal_carries_a_single_target_tp():
+  payload = _payload(
+    position=PositionSchema(
+      action=SignalActionEnum.LONG, price=100.0, quantity=1.0, sl=95.0, tp=110.0
+    )
+  )
+  signal = parse_signal(payload, "sig-1")
+  assert signal.tp == 110.0
+  assert signal.tp1 is None and signal.tp2 is None
+
+
+def test_tp_has_the_take_profit_glyph():
+  assert action_to_emoji(SignalActionEnum.TP) == em.TP

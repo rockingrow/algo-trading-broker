@@ -66,13 +66,17 @@ class TradeResponse(BaseModel):
   action: SignalActionEnum
   price: float
   quantity: float
-  sl: Optional[float]
-  tp1: Optional[float]
-  tp2: Optional[float]
+  sl: Optional[float] = None
+  # Every bracket level is optional and defaulted: a trade carries the shape its
+  # producer sent — ``tp`` alone, or the ``tp1``/``tp2`` pair — and the levels it
+  # does not use stay null.
+  tp1: Optional[float] = None
+  tp2: Optional[float] = None
+  tp: Optional[float] = None
   is_running: bool
   risk_percent: float
   status: TradeStatusEnum
-  # The event that last moved the trade (TP1/TP2/SL/R_SL/FLAT/...). Several map
+  # The event that last moved the trade (TP1/TP2/TP/SL/R_SL/FLAT/...). Several map
   # onto the same status, so this is what says *how* a trade ended.
   last_action: Optional[str] = None
   reject_reason: Optional[str]

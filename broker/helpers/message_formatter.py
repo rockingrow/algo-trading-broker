@@ -157,7 +157,7 @@ def _format_entry_block(event: dict) -> str:
     lines.append(" | ".join(qty_risk))
     
   levels = []
-  for name, key in (("SL", "sl"), ("TP1", "tp1"), ("TP2", "tp2")):
+  for name, key in (("SL", "sl"), ("TP", "tp"), ("TP1", "tp1"), ("TP2", "tp2")):
     if event.get(key) is not None:
       levels.append(f"{name}: {format_number(event.get(key))}")
   if levels:

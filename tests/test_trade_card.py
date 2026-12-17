@@ -878,3 +878,21 @@ def test_admin_link_telegram_unknown_account():
     json={"telegram_user_id": 999},
   )
   assert r.status_code == 404
+
+
+def test_single_target_card_shows_one_take_profit():
+  trade = _make_trade(last_action="TP")
+  trade.tp1 = None
+  trade.tp2 = None
+  trade.tp = 68000.0
+
+  body = format_trade_card(trade)
+
+  assert "TP: <code>68000</code>" in body
+  assert "TP1:" not in body and "TP2:" not in body
+
+
+def test_split_card_still_shows_both_targets():
+  body = format_trade_card(_make_trade())
+  assert "TP1: <code>67000</code>" in body
+  assert "TP2: <code>69000</code>" in body

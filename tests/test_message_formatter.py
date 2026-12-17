@@ -578,3 +578,20 @@ def test_rejected_signal_message_names_the_cycle_and_the_action():
   msg = format_rejected_signal_message(payload, reason="whatever the gate said")
   assert "LONG" in msg
   assert payload.signal_uxid in msg
+
+
+def test_single_target_entry_renders_its_one_take_profit():
+  entry = _event(tp1=None, tp2=None, tp=110.0)
+  msg = format_broadcast_message(_record(events=[entry]))
+  assert "SL: 95 | TP: 110" in msg
+  assert "TP1:" not in msg and "TP2:" not in msg
+
+
+def test_single_target_tp_closes_the_message():
+  entry = _event(tp1=None, tp2=None, tp=110.0)
+  msg = format_broadcast_message(
+    _record(
+      events=[entry, _event("TP", price=110.0)], status=BroadcastStatusEnum.CLOSED
+    )
+  )
+  assert f"{em.TP} TP" in msg

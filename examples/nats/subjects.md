@@ -33,7 +33,7 @@ only to the strategies it handles, so it never sees another strategy's traffic.
 - **Entry / target / stop payloads** are a full `TradingSignal`: `signal_id`,
   `signal_uxid`, `timestamp`, `strategy`, `action`, `symbol`, `price`,
   `quantity`, plus the
-  optional `sl` / `tp1` / `tp2` / `risk_percent` risk levels and the
+  optional `sl` / `tp1` / `tp2` / `tp` / `risk_percent` risk levels and the
   optional `use_equity_sizing` flag (size off account equity instead of
   balance). A **scale-in**
   additionally sets `is_scale_position: true`, `scale_strategy`, and a `scaling`
@@ -52,16 +52,19 @@ Two ids travel with every payload and they answer different questions:
   and every TP/SL/FLAT that follows it. Use it to **correlate** a close with the
   position it opened — never for de-duplication, since a whole trade shares one
   value.
-`action` is one of `SignalActionEnum`: `LONG`, `SHORT`, `TP1`, `TP2`, `R_SL`,
-`SL`, `FLAT`.
+`action` is one of `SignalActionEnum`: `LONG`, `SHORT`, `TP1`, `TP2`, `TP`,
+`R_SL`, `SL`, `FLAT`. A single-target entry carries `tp` instead of
+`tp1`/`tp2`, and its one exit is `TP`, a full close handled like `TP2`.
 
 | Action | Meaning | Example |
 | ------ | ------- | ------- |
 | `LONG` | Open a long entry | [`entry.long.json`](entry.long.json) |
 | `SHORT` | Open a short entry | [`entry.short.json`](entry.short.json) |
 | `LONG` (scale-in) | Add to an existing position (`is_scale_position` + `scaling` block) | [`entry.long.scale.json`](entry.long.scale.json) |
+| `LONG` (single target) | Open a long whose one take-profit is `tp` | [`entry.long.tp.json`](entry.long.tp.json) |
 | `TP1` | First partial-close target hit | [`close.tp1.json`](close.tp1.json) |
 | `TP2` | Second (final) close target hit | [`close.tp2.json`](close.tp2.json) |
+| `TP` | The one target of a single-target trade hit | [`close.tp.json`](close.tp.json) |
 | `R_SL` | Runner stop-loss (SL moved into profit) | [`close.r_sl.json`](close.r_sl.json) |
 | `SL` | Stop-loss hit | [`close.sl.json`](close.sl.json) |
 | `FLAT` | Close-all directive for the strategy (lightweight payload) | [`close.flat.json`](close.flat.json) |
@@ -159,7 +162,7 @@ when it comes back rather than lost; nothing changes on the worker side.
 Payload is a `PositionEvent`, published by a worker whenever a row in its local
 `positions` table is inserted (`event: CREATED`) or updated (`event: UPDATED`).
 Besides the trade fields (`symbol`, `action`, `volume`, `opened_price`,
-`closed_price`, `sl`/`tp1`/`tp2`, …) it carries an **account snapshot**
+`closed_price`, `sl`/`tp1`/`tp2`/`tp`, …) it carries an **account snapshot**
 (`account_id`, `account_name`, `gateway`, `account_leverage`,
 `account_balance`) the broker needs to create/upsert the trade and address the
 worker later. `ref_id` is the gateway's own order/ticket reference; `signal_id`
@@ -181,6 +184,7 @@ taken.
 | `CREATED` | `REJECTED` | `REJECTED` (open position exists, has `reject_reason`) | [`trade.created.rejected.open_position.json`](trade.created.rejected.open_position.json) |
 | `UPDATED` | `TP1` | `PARTIALLY_CLOSED` | [`trade.updated.tp1.json`](trade.updated.tp1.json) |
 | `UPDATED` | `TP2` | `CLOSED` | [`trade.updated.tp2.json`](trade.updated.tp2.json) |
+| `UPDATED` | `TP` | `CLOSED` | [`trade.updated.tp.json`](trade.updated.tp.json) |
 | `UPDATED` | `SL` | `CLOSED` | [`trade.updated.sl.json`](trade.updated.sl.json) |
 | `UPDATED` | `R_SL` | `CLOSED` | [`trade.updated.r_sl.json`](trade.updated.r_sl.json) |
 | `UPDATED` | `TERMINAL_CLOSED` | `CLOSED` | [`trade.updated.terminal_closed.json`](trade.updated.terminal_closed.json) |
