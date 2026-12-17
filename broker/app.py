@@ -143,6 +143,16 @@ async def lifespan(app: FastAPI):
     # serialize the whole run behind one HTTP timeout each.
     demo_notifier = QueuedNotifier(notifier)
     await _start(stack, demo_notifier)
+    # The dispatcher's first sweep can immediately close a stored cycle.
+    # Install media retries before that sweep, even on a cold start.
+    await _start(
+      stack,
+      PositionChartConsumer(
+        attacher=broadcast_dispatcher,
+        store=chart_store,
+        connection=nats_client,
+      ),
+    )
     # Before the producers, so it stops after them: the sweeper's last pass
     # drains anything they wrote to the broadcast log on their way out.
     await _start(stack, broadcast_dispatcher)
@@ -191,14 +201,6 @@ async def lifespan(app: FastAPI):
       DemoSignalConsumer(
         broadcaster=signal_broadcaster,
         notifier=demo_notifier,
-        connection=nats_client,
-      ),
-      # QTE's position charts: stored, then attached to the cycle's broadcast
-      # message by the dispatcher. No publisher, no signal repository — a
-      # chart can command nothing. See broker/services/chart_service.py.
-      PositionChartConsumer(
-        attacher=broadcast_dispatcher,
-        store=chart_store,
         connection=nats_client,
       ),
       SignalWorker(service=signal_service, connection=nats_client),

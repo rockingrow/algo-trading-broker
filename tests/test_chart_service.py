@@ -37,7 +37,7 @@ from broker.helpers.message_formatter import (
   visible_length,
 )
 from broker.nats import CHART_SUBJECT_FILTER, CHART_SUBJECT_PREFIX
-from broker.schemas.chart_schema import PNG_SIGNATURE, PositionChartMessage
+from broker.schemas.chart_schema import ChartRedraw, PNG_SIGNATURE, PositionChartMessage
 from broker.schemas.core import SignalActionEnum
 from broker.services import broadcast_service as bs
 from broker.services.broadcast_service import BroadcastDispatcher
@@ -221,6 +221,23 @@ def test_a_late_entry_chart_does_not_replace_the_exit(tmp_path):
   assert store.latest("XAUUSD", "strat", CYCLE_UXID).name == exit_path.name
 
 
+@pytest.mark.parametrize("exit_first", [False, True])
+def test_same_second_charts_keep_both_pictures(tmp_path, exit_first):
+  store = ChartStore(tmp_path)
+  entry = _chart()
+  closing = _chart("exit", created_at=entry.created_at)
+  pictures = [(entry, ENTRY_IMAGE), (closing, EXIT_IMAGE)]
+  if exit_first:
+    pictures.reverse()
+  for chart, image in pictures:
+    store.save(chart, image)
+
+  running = store.latest("XAUUSD", "strat", CYCLE_UXID, closed=False)
+  closed = store.latest("XAUUSD", "strat", CYCLE_UXID)
+  assert running.name != closed.name
+  assert running.png == ENTRY_IMAGE and closed.png == EXIT_IMAGE
+
+
 # ── Consumer ───────────────────────────────────────────────────────────────
 
 
@@ -244,6 +261,9 @@ class FakeNC:
 
 
 class FakeAttacher:
+  def set_chart_retry(self, callback):
+    self.retry = callback
+
   def __init__(self, answers=(True,)):
     self.answers = list(answers)
     self.calls: list[tuple[str, str, str]] = []
@@ -313,7 +333,7 @@ async def test_a_chart_arriving_mid_attach_gets_one_more_pass(tmp_path):
   release = asyncio.Event()
   calls: list[int] = []
 
-  class SlowAttacher:
+  class SlowAttacher(FakeAttacher):
     async def attach_chart(self, **_):
       calls.append(1)
       if len(calls) == 1:
@@ -413,6 +433,229 @@ async def test_the_exit_chart_replaces_the_picture_with_the_latest_body(tmp_path
   assert image == EXIT_IMAGE
   assert "TP2" in caption
   assert store.attached("XAUUSD", "strat", CYCLE_UXID)["-100"] == exit_path.name
+
+
+async def test_an_early_exit_waits_for_closed_in_private_and_public_chats(tmp_path):
+  writer, repo, store, dispatcher, channel = _setup(tmp_path, public="-200")
+  store.save(_chart(), ENTRY_IMAGE)
+  await writer.broadcast(_payload())
+  cycle = _cycle_of(repo)
+  await dispatcher.dispatch(cycle.id)
+  assert len(channel.photos_sent) == 2
+  original_ids = {chat: row.message_id for chat, row in repo.chats[cycle.id].items()}
+
+  store.save(_chart("exit", action="R_SL"), EXIT_IMAGE)
+  assert await _attach(dispatcher) is True
+  await writer.broadcast(_payload(action=SignalActionEnum.TP1))
+  await dispatcher.dispatch(cycle.id)
+  assert channel.media_edits == []
+  assert len(channel.caption_edits) == 2
+
+  await writer.broadcast(_payload(action=SignalActionEnum.R_SL))
+  await dispatcher.dispatch(cycle.id)
+  assert await _attach(dispatcher) is True
+  assert len(channel.media_edits) == 2
+  for chat, message_id, picture, caption in channel.media_edits:
+    assert message_id == original_ids[chat]
+    assert picture == EXIT_IMAGE
+    assert "CLOSED" in caption and "R_SL" in caption
+  assert len(channel.photos_sent) == 2
+
+
+async def test_exit_before_first_message_does_not_advertise_an_open_trade_as_closed(
+  tmp_path,
+):
+  writer, repo, store, dispatcher, channel = _setup(tmp_path)
+  store.save(_chart("exit"), EXIT_IMAGE)
+  await writer.broadcast(_payload())
+  cycle = _cycle_of(repo)
+  await dispatcher.dispatch(cycle.id)
+  assert not channel.photos_sent
+  assert not channel.media_edits
+
+  await writer.broadcast(_payload(action=SignalActionEnum.TP2))
+  await dispatcher.dispatch(cycle.id)
+  [(_, _, image, caption)] = channel.media_edits
+  assert image == EXIT_IMAGE and "CLOSED" in caption
+
+
+@pytest.mark.parametrize("early", [True, False])
+@pytest.mark.parametrize(
+  ("inferred", "actual"),
+  [("R_SL", "SL"), ("SL", "SL"), ("TP2", "FLAT"), (None, "TP")],
+)
+async def test_worker_close_uses_its_own_action_time_and_price(
+  tmp_path, early, inferred, actual
+):
+  writer, repo, store, dispatcher, channel = _setup(tmp_path, public="-200")
+  consumer = _consumer(tmp_path, dispatcher)
+  await consumer.start()
+  store.save(_chart(), ENTRY_IMAGE)
+  await writer.broadcast(_payload(timeframe="15"))
+  cycle = _cycle_of(repo)
+  await dispatcher.dispatch(cycle.id)
+  corrected = EXIT_IMAGE + b" worker"
+  requests = []
+
+  async def request(subject, body, timeout):
+    assert subject == "CHART_REDRAW"
+    redraw = ChartRedraw.model_validate_json(body)
+    requests.append(redraw)
+    return FakeMsg(
+      _envelope(
+        "exit",
+        action=redraw.action,
+        exit_at=redraw.exit_at.isoformat(),
+        exit_price=redraw.exit_price,
+        image_png=base64.b64encode(corrected).decode(),
+      )
+    )
+
+  consumer._conn.nc.request = request
+  stale = FakeMsg(
+    _envelope(
+      "exit", action=inferred or "TP", exit_at="2026-12-15T07:30:00Z", exit_price=100.0
+    )
+  )
+  if early and inferred:
+    await consumer.handle_chart(stale)
+    await _drain(consumer)
+    assert not channel.media_edits and not requests
+
+  closed = datetime(2026, 12, 17, 9, 27, tzinfo=timezone.utc)
+  await writer.broadcast(_payload(action=SignalActionEnum(actual), timestamp=closed))
+  cycle.events[-1].update(source="WORKERS", price=95.25)
+  await dispatcher.dispatch(cycle.id)
+  await _drain(consumer)
+  if inferred:
+    # A delayed inference, even after a restart, cannot replace the redraw.
+    await consumer.handle_chart(stale)
+    await _drain(consumer)
+  assert len(requests) == 1
+  assert requests[0].action == actual and requests[0].exit_at == closed
+  assert requests[0].exit_price == 95.25
+  assert len(channel.photos_sent) == len(channel.media_edits) == 2
+  for _, _, image, caption in channel.media_edits:
+    assert image == corrected
+    assert "CLOSED" in caption and actual in caption
+  await consumer.stop()
+
+
+@pytest.mark.parametrize(
+  "mismatch",
+  [
+    {"symbol": "XAGUSD"},
+    {"signal_uxid": "1" * 16},
+    {"action": "TP2"},
+    {"exit_at": "2026-12-15T07:30:00Z"},
+    {"exit_price": 120.0},
+    {"demo": True},
+  ],
+)
+async def test_refuse_incorrect_redraw_and_keep_closed_caption(tmp_path, mismatch):
+  writer, repo, store, dispatcher, channel = _setup(tmp_path)
+  consumer = _consumer(tmp_path, dispatcher, retry_seconds=0)
+  await consumer.start()
+  store.save(_chart(), ENTRY_IMAGE)
+  await writer.broadcast(_payload())
+  cycle = _cycle_of(repo)
+  await dispatcher.dispatch(cycle.id)
+  store.save(_chart("exit", action="R_SL"), EXIT_IMAGE)
+  replies = []
+
+  async def request(subject, body, timeout):
+    envelope = _envelope(
+      "exit", action="SL", exit_price=100.0, exit_at="2026-01-01T00:00:00Z"
+    )
+    envelope.update(mismatch)
+    replies.append(envelope)
+    return FakeMsg(envelope)
+
+  consumer._conn.nc.request = request
+  await writer.broadcast(_payload(action=SignalActionEnum.SL))
+  await dispatcher.dispatch(cycle.id)
+  await _drain(consumer)
+  assert len(replies) == 1
+  assert not channel.media_edits
+  assert "CLOSED" in channel.caption_edits[-1][-1]
+  assert len(list(tmp_path.glob("*.png"))) == 2
+  await consumer.stop()
+
+
+async def test_missing_worker_price_never_substitutes_an_inferred_result(tmp_path):
+  writer, repo, store, dispatcher, channel = _setup(tmp_path)
+  store.save(_chart(), ENTRY_IMAGE)
+  await writer.broadcast(_payload())
+  cycle = _cycle_of(repo)
+  await dispatcher.dispatch(cycle.id)
+  store.save(_chart("exit", action="TP2"), EXIT_IMAGE)
+  await writer.broadcast(_payload(action=SignalActionEnum.FLAT))
+  cycle.events[-1].update(source="WORKERS", price=None)
+  await dispatcher.dispatch(cycle.id)
+  assert await _attach(dispatcher) is True
+  assert not channel.media_edits and "CLOSED" in channel.caption_edits[-1][-1]
+
+
+async def test_timed_out_redraw_rechecks_the_close_before_retry(tmp_path):
+  writer, repo, store, dispatcher, channel = _setup(tmp_path)
+  consumer = _consumer(tmp_path, dispatcher)
+  await consumer.start()
+  store.save(_chart(), ENTRY_IMAGE)
+  await writer.broadcast(_payload())
+  cycle = _cycle_of(repo)
+  await dispatcher.dispatch(cycle.id)
+  await writer.broadcast(_payload(action=SignalActionEnum.SL))
+  cycle.events[-1].update(source="WORKERS")
+  requests = []
+
+  async def request(subject, body, timeout):
+    requests.append(subject)
+    if len(requests) == 1:
+      raise TimeoutError
+    return FakeMsg(
+      _envelope("exit", action="SL", exit_price=100.0, exit_at="2026-01-01T00:00:00Z")
+    )
+
+  consumer._conn.nc.request = request
+  await dispatcher.dispatch(cycle.id)
+  await _drain(consumer)
+  assert requests == ["CHART_REDRAW", "CHART_REDRAW"]
+  assert len(channel.media_edits) == 1
+  assert channel.media_edits[0][2] == EXIT_IMAGE
+  await consumer.stop()
+
+
+async def test_refused_early_photo_retries_only_the_failed_chat_without_notices(
+  tmp_path,
+):
+  writer, repo, store, dispatcher, channel = _setup(tmp_path, public="-200")
+  consumer = _consumer(tmp_path, dispatcher)
+  await consumer.start()
+  store.save(_chart(), ENTRY_IMAGE)
+  await writer.broadcast(_payload())
+  cycle = _cycle_of(repo)
+  await dispatcher.dispatch(cycle.id)
+  await consumer.handle_chart(FakeMsg(_envelope("exit")))
+  await _drain(consumer)
+  assert not channel.media_edits and not consumer._tasks
+  original = channel.edit_photo
+
+  async def refuse_first(*arguments):
+    outcome = await original(*arguments)
+    return EditOutcome.FAILED if len(channel.media_edits) == 1 else outcome
+
+  channel.edit_photo = refuse_first
+  await writer.broadcast(_payload(action=SignalActionEnum.TP2))
+  await dispatcher.dispatch(cycle.id)
+  notices = list(channel.replied)
+  await _drain(consumer)
+  await dispatcher.dispatch(cycle.id)
+  first, second, retry = channel.media_edits
+  assert first == retry and first[0] != second[0]
+  assert len(channel.photos_sent) == 2 and channel.replied == notices
+  assert len(set(store.attached("XAUUSD", "strat", CYCLE_UXID).values())) == 1
+  assert not consumer._tasks
+  await consumer.stop()
 
 
 async def test_a_refused_photo_still_posts_the_cycle_as_text(tmp_path):
