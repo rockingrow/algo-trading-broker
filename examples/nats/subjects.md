@@ -287,7 +287,8 @@ PNG in base64 and the cycle key (`symbol` + `strategy` + `signal_uxid`).
   `1`, a 16-hex `signal_uxid`, a `symbol`/`timeframe` safe to put in a file
   name, a real PNG under `CHART_MAX_IMAGE_BYTES`;
 - writes the PNG to `CHART_DIR` as
-  `<symbol>_<timeframe>_<signal_uxid>_<timestamp>.png` — disk, never Postgres;
+  `<symbol>_<timeframe>_<signal_uxid>_<timestamp>.png` with an additional
+  `_exit_<digest>` suffix on exit images;
 - hands it to `BroadcastDispatcher.attach_chart`, which puts it **into** the
   cycle's broadcast message in every PRIVATE and PUBLIC chat: the text message
   becomes a photo (`editMessageMedia`) whose caption is the cycle's body, and
@@ -309,10 +310,27 @@ the worker table, the settings line and the oldest actions.
 A separate first token, so it is captured by no stream; the consumer holds no
 publisher and no signal repository. The envelope's `caption` is not shown by
 the broker (the cycle's body is the caption); QTE uses it for its own chats.
-QTE publishes only cycles the broker accepted (delivery `sent`), and
+QTE publishes only cycles the broker accepted (`sent` or `sent_pending`), and
 `make demo-chart` publishes a drill with `"demo": true`.
 
 | Message | Example |
 | ------- | ------- |
 | Entry chart | [`chart_entry.json`](chart_entry.json) |
 | Exit chart | [`chart_exit.json`](chart_exit.json) |
+
+## `CHART_REDRAW` — replacement exit chart (core NATS request/reply)
+
+The exit envelope carries `exit_at` and `exit_price` for the depicted event.
+`created_at` records when QTE rendered it. The broker checks the action,
+time and price against the stored broadcast close. When a worker closes a
+charted cycle before the picture arrives or the picture conflicts, the
+broker requests a redraw using the recorded closing price and timestamp.
+For workers the timestamp is when the broker recorded the close. An
+aggregate `FLAT` stays `FLAT`, including when the workers disagree.
+
+The [redraw request](chart_redraw.json) is answered with an
+[exit envelope](chart_exit.json) in the NATS inbox. The consumer checks
+the cycle and close again before touching Telegram. If the close has no
+usable price or QTE cannot verify the entry, the broadcast keeps its
+caption and any entry picture. A refused media edit retries independently
+of the caption. Neither a redraw nor a retry sends another notice.

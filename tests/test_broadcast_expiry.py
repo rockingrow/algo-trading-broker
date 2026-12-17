@@ -1179,7 +1179,7 @@ async def test_a_chart_is_not_attached_to_an_expired_cycle(repo, monkeypatch):
     return cycle.id
 
   async def chart_state(view):
-    return SimpleNamespace(name="exit.png", png=b"png"), {}
+    return SimpleNamespace(name="exit.png", png=b"png"), {}, None
 
   monkeypatch.setattr(repo, "find_cycle_id", find_cycle_id, raising=False)
   monkeypatch.setattr(dispatcher, "_charts_on", lambda: True)
@@ -1502,10 +1502,8 @@ async def test_a_photo_past_the_deadline_collapses_only_the_public_caption(
 
   async def chart_state(view):
     # Both messages already carry the latest chart, so the edit is the caption.
-    return SimpleNamespace(name="entry.png", png=b"png"), {
-      "-100": "entry.png",
-      "-200": "entry.png",
-    }
+    attached = {"-100": "entry.png", "-200": "entry.png"}
+    return SimpleNamespace(name="entry.png", png=b"png"), attached, None
 
   monkeypatch.setattr(dispatcher, "_charts_on", lambda: True)
   monkeypatch.setattr(dispatcher, "_chart_state", chart_state)

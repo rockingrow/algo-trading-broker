@@ -115,11 +115,12 @@ from broker.db.models import BroadcastMessageChat, Trade
 from broker.domain.broadcast_clean import is_cleaned, is_in_scope
 from broker.domain.broadcast_expiry import (
   is_closed,
+  is_collapsed_chat,
   is_collapsible_chat,
   is_expired,
   is_expiry_enabled,
 )
-from broker.domain.broadcast_status import is_reopen_event
+from broker.domain.broadcast_status import CLOSING_ACTIONS, is_reopen_event
 from broker.domain.trade_status import TradeStatusPolicy
 from broker.helpers.message_formatter import (
   format_broadcast_caption,
@@ -135,6 +136,7 @@ from broker.interfaces import (
 )
 from broker.logger import get_logger
 from broker.schemas.account_schema import MarketTypeEnum, compose_worker_id
+from broker.schemas.chart_schema import ChartRedraw
 from broker.schemas.core import (
   BroadcastAudienceEnum,
   BroadcastCleanScopeEnum,
@@ -143,7 +145,12 @@ from broker.schemas.core import (
 )
 from broker.schemas.trade_event_schema import PositionEvent
 from broker.schemas.webhook_schema import WebhookPayload
-from broker.services.chart_service import UNKNOWN_ATTACHMENT, ChartImage, ChartStore
+from broker.services.chart_service import (
+  UNKNOWN_ATTACHMENT,
+  ChartImage,
+  ChartRetry,
+  ChartStore,
+)
 from broker.services.notification_service import (
   BroadcastNotifier,
   ChatTarget,
@@ -599,6 +606,7 @@ class BroadcastDispatcher:
     self._repository = repository
     # None, or CHART_ENABLED=false: messages stay text, exactly as before.
     self._charts = charts
+    self._chart_retry: ChartRetry | None = None
     self._settings = setting_repository
     self._notifier = notifier or BroadcastNotifier()
     self._listener = listener or PostgresChangeListener(
@@ -739,20 +747,43 @@ class BroadcastDispatcher:
   def _charts_on(self) -> bool:
     return self._charts is not None and settings.chart.ENABLED
 
+  def set_chart_retry(self, callback: ChartRetry | None) -> None:
+    """The chart consumer owns media retries, independently of body delivery."""
+    self._chart_retry = callback
+
+  def _retry_chart(self, view: BroadcastCycleView) -> None:
+    if self._chart_retry is not None:
+      message = view.message
+      self._chart_retry((message.symbol, message.strategy, message.signal_uxid))
+
   async def _chart_state(
     self, view: BroadcastCycleView
-  ) -> tuple[ChartImage | None, dict[str, str]]:
-    """The cycle's latest chart, and what each chat's message carries."""
+  ) -> tuple[ChartImage | None, dict[str, str], ChartRedraw | None]:
+    """Pick the chart for the broker's status, even when QTE inferred an exit first."""
     if not self._charts_on():
-      return None, {}
+      return None, {}, None
     message = view.message
-    image = await asyncio.to_thread(
-      self._charts.latest, message.symbol, message.strategy, message.signal_uxid
+    closing = None
+    if is_closed(message):
+      closing = next(
+        (
+          event
+          for event in reversed(message.events or [])
+          if isinstance(event, dict) and event.get("action") in CLOSING_ACTIONS
+        ),
+        None,
+      )
+    image, redraw = await asyncio.to_thread(
+      self._charts.for_broadcast,
+      message.symbol,
+      message.strategy,
+      message.signal_uxid,
+      closing,
     )
     attached = await asyncio.to_thread(
       self._charts.attached, message.symbol, message.strategy, message.signal_uxid
     )
-    return image, attached
+    return image, attached, redraw
 
   async def _mark_attached(
     self, view: BroadcastCycleView, chat_id: str, name: str
@@ -826,13 +857,16 @@ class BroadcastDispatcher:
       or format_broadcast_message(view.message, timezone_offset=timezone_offset),
     }
 
-  async def attach_chart(self, *, symbol: str, strategy: str, signal_uxid: str) -> bool:
+  async def attach_chart(
+    self, *, symbol: str, strategy: str, signal_uxid: str
+  ) -> bool | ChartRedraw:
     """Put the cycle's latest chart into every message that lacks it.
 
     Called by ``PositionChartConsumer`` when a chart arrives. True when there
     is nothing left to do — including when the cycle or a chat's message does
     not exist yet, because the cycle's first send posts the photo itself. False
-    only when Telegram refused an edit, so the consumer retries.
+    when Telegram refused an edit. A ChartRedraw asks for a replacement PNG
+    outside the cycle lock, before the consumer retries.
 
     Takes the cycle's lock, like :meth:`dispatch`: the media edit replaces the
     caption, so it must carry the body as it stands, not race a body edit.
@@ -850,14 +884,14 @@ class BroadcastDispatcher:
       view = await self._repository.load_cycle(cycle_id)
       if view is None:
         return True
-      image, attached = await self._chart_state(view)
-      if image is None:
+      image, attached, redraw = await self._chart_state(view)
+      if image is None and redraw is None:
         return True
       settings_values = await self._load_settings()
       if settings_values.get(SILENT_SIGNAL) == "1":
         # The parked edit of the next pass attaches it once switched back on.
         return True
-      if self._past_deadline(view, settings_values):
+      if self._past_deadline(view, settings_values) or is_cleaned(view.message):
         return True
       chats = {chat.chat_id: chat for chat in view.chats}
       captions: dict[BroadcastAudienceEnum, str] | None = None
@@ -868,7 +902,13 @@ class BroadcastDispatcher:
         stored_chat_id = _raw_id(chat)
         existing = chats.get(stored_chat_id)
         message_id = getattr(existing, "message_id", None)
-        if not message_id or attached.get(stored_chat_id) == image.name:
+        # A delayed media retry replaces the caption too. Even if expiry was
+        # disabled since, only a new delivery may restore a collapsed copy.
+        if not message_id or is_collapsed_chat(existing):
+          continue
+        if redraw is not None:
+          return redraw
+        if attached.get(stored_chat_id) == image.name:
           continue
         if captions is None:
           captions = self._render(view, settings_values, caption=True)
@@ -1120,7 +1160,9 @@ class BroadcastDispatcher:
     )
 
     bodies = self._render(view, settings_values, caption=False, collapsed=collapsed)
-    image, attached = await self._chart_state(view)
+    image, attached, redraw = await self._chart_state(view)
+    if redraw and not edit_only:
+      self._retry_chart(view)
     # A photo's caption: for a message that carries a chart or is about to.
     # Rendered whenever charts are on, because a message may turn out to be a
     # photo the index forgot (see ``EditOutcome.NOT_TEXT``).
@@ -1276,6 +1318,15 @@ class BroadcastDispatcher:
       if outcome is EditOutcome.OK and now_carries is not None and view is not None:
         await self._mark_attached(view, stored_chat_id, now_carries)
       if outcome is EditOutcome.OK:
+        if (
+          view is not None
+          and image is not None
+          and (now_carries if now_carries is not None else attached) != image.name
+          and not edit_only
+        ):
+          # The caption succeeded. Once delivered_seq advances there may
+          # never be another broadcast pass to retry a refused early exit.
+          self._retry_chart(view)
         announced = await self._notify_updates(
           chat=chat,
           message_id=message_id,
@@ -1351,6 +1402,8 @@ class BroadcastDispatcher:
         # A fresh text message replaced a photo that was deleted: it carries
         # nothing yet, so its edits go back to editMessageText.
         await self._mark_attached(view, stored_chat_id, "")
+      if image is not None and not sent_photo:
+        self._retry_chart(view)
     if outcome is SendOutcome.UNKNOWN:
       # Telegram never answered, so there is no message id — but the message
       # is very likely in the chat already. Sending this body again would post
