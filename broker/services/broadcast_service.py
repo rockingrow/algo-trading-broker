@@ -56,6 +56,15 @@ message, charts included, because a media edit replaces the caption too and
 must carry the current body. A caption holds 1024 characters, not 4096, and a
 photo never becomes text again, so every body a photo receives goes through
 ``format_broadcast_caption``.
+
+**A closed cycle's message does not stay.** The transaction that closes a cycle
+stamps it with ``expires_at`` (unless the feature is switched off), the body is
+cut down to four lines, and once the deadline has passed the dispatcher posts
+nothing new for the cycle — no message, no reply notice, though a message still
+there is edited, so it cannot keep showing the trade as live — and
+``BroadcastExpiryJob`` has it delete the message and its reply notices
+(:meth:`BroadcastDispatcher.delete_expired_cycle`). A chat whose messages were
+deleted is finished, unless the cycle is reopened.
 """
 
 from __future__ import annotations
@@ -65,10 +74,11 @@ import contextlib
 import logging
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Optional
+from datetime import datetime, timezone
+from typing import NamedTuple, Optional
 
 from broker.constants import (
+  CLOSED_MESSAGE_EXPIRY_KEY,
   NOTIFICATION_INCLUDE_SIGNAL_RAW,
   NOTIFICATION_TIMEZONE_KEY,
   PRIVATE_REPLY_NOTIFY_KEY,
@@ -78,6 +88,8 @@ from broker.constants import (
 )
 from broker.db.listener import BROADCAST_LOG_CHANNEL, PostgresChangeListener
 from broker.db.models import BroadcastMessageChat, Trade
+from broker.domain.broadcast_expiry import is_closed, is_expired, is_expiry_enabled
+from broker.domain.broadcast_status import is_reopen_event
 from broker.domain.trade_status import TradeStatusPolicy
 from broker.helpers.message_formatter import (
   format_broadcast_caption,
@@ -99,6 +111,7 @@ from broker.services.chart_service import UNKNOWN_ATTACHMENT, ChartImage, ChartS
 from broker.services.notification_service import (
   BroadcastNotifier,
   ChatTarget,
+  DeleteOutcome,
   EditOutcome,
   SendOutcome,
   SendResult,
@@ -420,6 +433,40 @@ def _market_of(event: PositionEvent, trade: Trade | None) -> MarketTypeEnum | No
     return None
 
 
+#: Which of two deletion outcomes says more about what to do next: a failure is
+#: worth another try tonight, a refusal waits for an operator.
+_DELETE_PRECEDENCE = {
+  DeleteOutcome.OK: 0,
+  DeleteOutcome.MISSING: 0,
+  DeleteOutcome.REFUSED: 1,
+  DeleteOutcome.FAILED: 2,
+}
+
+
+class _Announced(NamedTuple):
+  """What one run of reply notices left behind in a chat."""
+
+  #: The chat's new ``notified_event_count``.
+  count: int
+  #: Ids of the replies posted, for the chat row: they are deleted with the
+  #: cycle's message once it expires.
+  message_ids: list[str]
+
+
+def _owed_after_reopen(message, chat) -> bool:
+  """Whether *chat*'s message was deleted and the cycle has gone live since.
+
+  Deletion stamps the chat with the number of events the cycle had by then, so
+  a reopen past that count is one this chat has never been shown. It is owed a
+  message even if the trade has closed again by the time one can be posted.
+  """
+  if getattr(chat, "deleted_at", None) is None or getattr(chat, "message_id", None):
+    return False
+  events = [event for event in (message.events or []) if isinstance(event, dict)]
+  seen = getattr(chat, "notified_event_count", None) or 0
+  return any(is_reopen_event(event) for event in events[seen:])
+
+
 @dataclass
 class _CycleLock:
   """Serialises the dispatches of one cycle, so two notifications for the same
@@ -580,8 +627,16 @@ class BroadcastDispatcher:
         PUBLIC_BROADCAST_CHAT_IDS_KEY,
         PRIVATE_REPLY_NOTIFY_KEY,
         PUBLIC_REPLY_NOTIFY_KEY,
+        CLOSED_MESSAGE_EXPIRY_KEY,
       ]
     )
+
+  @staticmethod
+  def _past_deadline(view: BroadcastCycleView, settings_values: dict[str, str]) -> bool:
+    """Whether the cycle's messages are due for deletion, the feature being on."""
+    return is_expiry_enabled(
+      settings_values.get(CLOSED_MESSAGE_EXPIRY_KEY)
+    ) and is_expired(view.message, datetime.now(timezone.utc))
 
   def _charts_on(self) -> bool:
     return self._charts is not None and settings.chart.ENABLED
@@ -690,6 +745,8 @@ class BroadcastDispatcher:
       settings_values = await self._load_settings()
       if settings_values.get(SILENT_SIGNAL) == "1":
         # The parked edit of the next pass attaches it once switched back on.
+        return True
+      if self._past_deadline(view, settings_values):
         return True
       chats = {chat.chat_id: chat for chat in view.chats}
       captions: dict[BroadcastAudienceEnum, str] | None = None
@@ -836,6 +893,10 @@ class BroadcastDispatcher:
       [event for event in (view.message.events or []) if isinstance(event, dict)]
     )
     for chat in behind:
+      if not chat.message_id:
+        # Deleted, then reopened: there is no message to park, and counting its
+        # events as announced would hide the reopen it is owed a message for.
+        continue
       await self._repository.upsert_chat(
         view.message.id,
         audience=chat.audience,
@@ -851,12 +912,17 @@ class BroadcastDispatcher:
 
   @staticmethod
   def _chats_behind(view: BroadcastCycleView) -> list[BroadcastMessageChat]:
-    """Chat rows holding a posted message older than the cycle's latest seq."""
+    """Chat rows owed a body newer than what they show.
+
+    Either a posted message older than the cycle's latest seq, or a message
+    deleted after an earlier close of a cycle that has been reopened since.
+    """
     seq = view.message.last_seq or 0
     return [
       chat
       for chat in (view.chats or [])
-      if getattr(chat, "message_id", None) and (chat.delivered_seq or 0) < seq
+      if (chat.delivered_seq or 0) < seq
+      and (getattr(chat, "message_id", None) or _owed_after_reopen(view.message, chat))
     ]
 
   def _targets(
@@ -912,6 +978,13 @@ class BroadcastDispatcher:
     to date.
     """
     seq = view.message.last_seq or 0
+    # Past its deadline the cycle is only corrected, never posted: an edit that
+    # is still owed (the close itself may not have landed yet) goes out, a new
+    # message or a reply notice does not.
+    expired = self._past_deadline(view, settings_values)
+    # Whatever the switch says now: a message of this cycle that has gone
+    # missing may be one the nightly job deleted without getting to record it.
+    replace_missing = not is_expired(view.message, datetime.now(timezone.utc))
 
     bodies = self._render(view, settings_values, caption=False)
     image, attached = await self._chart_state(view)
@@ -940,6 +1013,15 @@ class BroadcastDispatcher:
     ok = True
     only_rate_limited = True
     for audience, chat in targets:
+      existing = chats.get(_raw_id(chat))
+      if (
+        getattr(existing, "deleted_at", None) is not None
+        and is_closed(view.message)
+        and not _owed_after_reopen(view.message, existing)
+      ):
+        # This chat's message was deleted after the cycle expired. Only a
+        # reopen earns it a new one, even if the trade has closed again since.
+        continue
       delivered = await self._deliver(
         record_id=view.message.id,
         audience=audience,
@@ -947,8 +1029,10 @@ class BroadcastDispatcher:
         text=bodies[audience],
         seq=seq,
         notices=notices,
-        existing=chats.get(_raw_id(chat)),
-        notify_enabled=reply_enabled[audience],
+        existing=existing,
+        notify_enabled=reply_enabled[audience] and not expired,
+        edit_only=expired,
+        replace_missing=replace_missing,
         view=view,
         caption=captions.get(audience),
         image=image,
@@ -976,6 +1060,14 @@ class BroadcastDispatcher:
     outcome = SendOutcome.OK if message_id else SendOutcome.FAILED
     return SendResult(outcome, message_id)
 
+  async def _reply(self, chat: ChatTarget, message_id: str, notice: str) -> SendResult:
+    """Post a reply notice, tolerating a notifier that does not hand back its id."""
+    replier = getattr(self._notifier, "send_reply", None)
+    if replier is not None:
+      return SendResult(*await replier(chat, message_id, notice))
+    outcome = await self._notifier.reply_message(chat, message_id, notice)
+    return SendResult(outcome, None)
+
   async def _deliver(
     self,
     *,
@@ -987,6 +1079,8 @@ class BroadcastDispatcher:
     notices: list[str | None],
     existing,
     notify_enabled: bool = True,
+    edit_only: bool = False,
+    replace_missing: bool = True,
     view: BroadcastCycleView | None = None,
     caption: str | None = None,
     image: ChartImage | None = None,
@@ -1017,7 +1111,10 @@ class BroadcastDispatcher:
     reader who saw the trade open would otherwise never learn that it hit TP1
     or closed. ``notify_enabled`` is this audience's reply-notify setting —
     when it is off, notices are still tracked as delivered (see
-    ``_notify_updates``) but nothing is sent.
+    ``_notify_updates``) but nothing is sent. ``edit_only`` is a cycle past its
+    deadline: a chat with no message gets none, and a message that turns out to
+    be gone is not replaced. ``replace_missing`` is the second half on its own,
+    False once the deadline has passed even with the feature switched off.
     """
     if existing is not None and (existing.delivered_seq or 0) >= seq:
       # Another dispatcher (or an earlier pass) already showed this chat a body
@@ -1034,6 +1131,8 @@ class BroadcastDispatcher:
 
     stored_chat_id = _raw_id(chat)
     message_id = getattr(existing, "message_id", None)
+    if edit_only and not message_id:
+      return True
 
     if message_id:
       outcome, text, now_carries = await self._edit(
@@ -1042,7 +1141,7 @@ class BroadcastDispatcher:
       if outcome is EditOutcome.OK and now_carries is not None and view is not None:
         await self._mark_attached(view, stored_chat_id, now_carries)
       if outcome is EditOutcome.OK:
-        notified = await self._notify_updates(
+        announced = await self._notify_updates(
           chat=chat,
           message_id=message_id,
           notices=notices,
@@ -1056,10 +1155,11 @@ class BroadcastDispatcher:
           message_id=message_id,
           message=text,
           delivered_seq=seq,
-          notified_event_count=notified,
-          last_error=self._notice_error(chat, notified, len(notices)),
+          notified_event_count=announced.count,
+          notice_message_ids=announced.message_ids,
+          last_error=self._notice_error(chat, announced.count, len(notices)),
         )
-        return self._notices_settled(chat, notified, len(notices))
+        return self._notices_settled(chat, announced.count, len(notices))
       if outcome is EditOutcome.FAILED:
         log.log(
           self._failure_level(chat),
@@ -1078,6 +1178,8 @@ class BroadcastDispatcher:
           last_error="edit failed",
         )
         return False
+      if edit_only or not replace_missing:
+        return True
       log.warning(
         "Broadcast message gone chat_id=%s message_id=%s — resending",
         chat.label,
@@ -1243,7 +1345,7 @@ class BroadcastDispatcher:
       return True
     if getattr(existing, "last_error", None) != NOTICE_RATE_LIMITED:
       return True
-    notified = await self._notify_updates(
+    announced = await self._notify_updates(
       chat=chat,
       message_id=message_id,
       notices=notices,
@@ -1256,10 +1358,11 @@ class BroadcastDispatcher:
       chat_id=_raw_id(chat),
       message_id=None,
       message=None,
-      notified_event_count=notified,
-      last_error=self._notice_error(chat, notified, len(notices)),
+      notified_event_count=announced.count,
+      notice_message_ids=announced.message_ids,
+      last_error=self._notice_error(chat, announced.count, len(notices)),
     )
-    return self._notices_settled(chat, notified, len(notices))
+    return self._notices_settled(chat, announced.count, len(notices))
 
   def _notice_error(self, chat: ChatTarget, notified: int, total: int) -> str | None:
     """The chat row's ``last_error`` after a body landed and its notices ran.
@@ -1298,13 +1401,14 @@ class BroadcastDispatcher:
     notices: list[str | None],
     already_notified: int | None,
     enabled: bool = True,
-  ) -> int:
+  ) -> _Announced:
     """Reply to *message_id* once per event this chat has not seen announced.
 
     Returns the new ``notified_event_count`` for the chat — only ever the count
     of notices Telegram did not refuse, so a reply that failed is retried on
     the next pass instead of being silently skipped, while one whose request
-    merely timed out counts as announced rather than being posted twice.
+    merely timed out counts as announced rather than being posted twice — and
+    the ids of the replies it posted.
 
     ``already_notified`` is None for a chat row written before notices existed:
     what it announced is unknowable, so it is caught up silently rather than
@@ -1315,17 +1419,20 @@ class BroadcastDispatcher:
     re-enabling it later does not dump the trade's backlog into the chat.
     """
     if already_notified is None:
-      return len(notices)
+      return _Announced(len(notices), [])
     if not enabled:
-      return len(notices)
+      return _Announced(len(notices), [])
 
     sent = already_notified
+    posted: list[str] = []
     for index in range(already_notified, len(notices)):
       notice = notices[index]
       if notice is None:
         sent = index + 1
         continue
-      outcome = await self._notifier.reply_message(chat, message_id, notice)
+      outcome, notice_id = await self._reply(chat, message_id, notice)
+      if notice_id:
+        posted.append(notice_id)
       if outcome is SendOutcome.FAILED:
         log.log(
           self._failure_level(chat),
@@ -1345,7 +1452,141 @@ class BroadcastDispatcher:
           message_id,
         )
       sent = index + 1
-    return sent
+    return _Announced(sent, posted)
+
+  # ── expiry ─────────────────────────────────────────────────────────
+
+  async def delete_expired_cycle(
+    self,
+    cycle_id: uuid.UUID,
+    *,
+    pause_seconds: float = 0.0,
+    refusals: set[uuid.UUID] | None = None,
+  ) -> DeleteOutcome:
+    """Delete an expired cycle's message and reply notices from every chat.
+
+    Returns OK when nothing is left to delete (or the cycle turned out not to be
+    expired after all), FAILED when some chat is worth another try tonight — a
+    timeout, a rate limit, a database that did not answer — and REFUSED when
+    what is left is what Telegram will not let this bot delete. FAILED wins when
+    both happened, so a refusal is also reported on its own: the cycle's id is
+    added to *refusals*.
+
+    One chat at a time, each under the cycle's lock, like :meth:`dispatch`, so a
+    delivery cannot edit or re-send a message while it is being deleted. The
+    cycle is re-read for every chat: a reopen is a database write that does not
+    take this lock, and a trade that went live again keeps its other messages.
+    *pause_seconds* per Telegram call is waited between chats, outside the lock:
+    notifications are delivered one by one, so a dispatch waiting on this lock
+    holds up every other cycle's.
+
+    The chats come from the cycle's own rows rather than the configured targets
+    — a chat since removed from the settings still holds its message.
+    """
+    result = DeleteOutcome.OK
+    visited: set[str] = set()
+    while True:
+      async with self._cycle_lock(cycle_id):
+        view = await self._repository.load_cycle(cycle_id)
+        if view is None:
+          # Unreadable right now, or deleted. Only the first is worth a retry,
+          # and a deleted cycle is not listed again, so both can ask for one.
+          return DeleteOutcome.FAILED
+        now = datetime.now(timezone.utc)
+        if not is_expired(view.message, now):
+          return result
+        row = next(
+          (
+            chat
+            for chat in view.chats
+            if chat.chat_id not in visited
+            and (chat.message_id or chat.notice_message_ids)
+          ),
+          None,
+        )
+        if row is None:
+          return result
+        visited.add(row.chat_id)
+        outcome, calls = await self._delete_chat(view, row, now)
+        if outcome is DeleteOutcome.REFUSED:
+          # The only outcome that starts the give-up clock: a timeout or a rate
+          # limit says nothing about whether the message can be deleted.
+          await self._repository.mark_delete_refused(cycle_id, refused_at=now)
+          if refusals is not None:
+            refusals.add(cycle_id)
+      result = max(result, outcome, key=_DELETE_PRECEDENCE.__getitem__)
+      if pause_seconds > 0 and calls:
+        await asyncio.sleep(pause_seconds * calls)
+
+  async def _delete_chat(
+    self, view: BroadcastCycleView, row: BroadcastMessageChat, now: datetime
+  ) -> tuple[DeleteOutcome, int]:
+    """Delete what one chat holds of the cycle; the outcome, and the calls made.
+
+    The chat is marked deleted as soon as its message is gone, whatever became
+    of the notices under it: a row that went on naming a deleted message would
+    have the next edit answer MISSING and post the closed trade again.
+    """
+    parsed = parse_chat_targets(row.chat_id)
+    if not parsed:
+      log.warning("Expired broadcast chat id cannot be parsed: %r", row.chat_id)
+      return DeleteOutcome.REFUSED, 0
+    message_ids = list(row.notice_message_ids or [])
+    if row.message_id:
+      message_ids.append(row.message_id)
+    outcome, calls, refused = await self._delete_messages(parsed[0], message_ids)
+    if outcome is DeleteOutcome.FAILED or row.message_id in refused:
+      return outcome, calls
+    events = [event for event in (view.message.events or []) if isinstance(event, dict)]
+    marked = await self._repository.mark_chat_deleted(
+      view.message.id,
+      chat_id=row.chat_id,
+      deleted_at=now,
+      event_count=len(events),
+      notice_message_ids=refused,
+    )
+    if not marked:
+      # The messages are gone but the row still names them. The next pass asks
+      # again, is told they are missing, and records it then.
+      return DeleteOutcome.FAILED, calls
+    return outcome, calls
+
+  async def _delete_messages(
+    self, chat: ChatTarget, message_ids: list[str]
+  ) -> tuple[DeleteOutcome, int, list[str]]:
+    """OK once none of *message_ids* is in *chat* any more.
+
+    Also returns the calls made and the ids Telegram refused. A refusal moves
+    on to the next id, since it can be about that one message. A failure — a
+    timeout, a rate limit — ends the chat's turn: the calls after it would fail
+    the same way, and inside a 429 window they would also push the window out
+    for the live broadcast, which shares it.
+    """
+    refused: list[str] = []
+    for calls, message_id in enumerate(message_ids, start=1):
+      outcome = await self._notifier.delete_message(chat, message_id)
+      if outcome is DeleteOutcome.REFUSED:
+        refused.append(message_id)
+      elif outcome is DeleteOutcome.FAILED:
+        log.log(
+          self._failure_level(chat),
+          "Expired broadcast message not deleted chat_id=%s message_id=%s — "
+          "retrying later",
+          chat.label,
+          message_id,
+        )
+        return DeleteOutcome.FAILED, calls, refused
+    if refused:
+      log.warning(
+        "Telegram refused to delete %d expired broadcast message(s) chat_id=%s "
+        "message_ids=%s — check that the bot is an admin there with the "
+        "'Delete messages' right",
+        len(refused),
+        chat.label,
+        ",".join(refused),
+      )
+      return DeleteOutcome.REFUSED, len(message_ids), refused
+    return DeleteOutcome.OK, len(message_ids), refused
 
   # ── internals ──────────────────────────────────────────────────────
 

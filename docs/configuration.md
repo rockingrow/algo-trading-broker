@@ -85,6 +85,11 @@ TELEGRAM_HTTP_READ_TIMEOUT=20.0  # seconds to wait for its answer
 TELEGRAM_LOG_BOT_TOKEN=        # dedicated log bot (falls back to TELEGRAM_BOT_TOKEN)
 TELEGRAM_LOG_CHAT_ID=          # dedicated log chat (falls back to TELEGRAM_BROKER_LOG_CHAT_IDS)
 
+# Seconds the broadcast message of a closed trade is kept before the nightly job
+# deletes it (60 to 315360000). Default 3 days; a value set with /admin_closed_ttl
+# wins over it.
+BROADCAST_CLOSED_MESSAGE_TTL_SECONDS=259200
+
 # ── Telegram bot service (interactive, ./bot) ────────
 # A *second* BotFather bot, separate from TELEGRAM_BOT_TOKEN above.
 # Full reference: bot/README.md → Configuration
@@ -162,8 +167,8 @@ environment if you really need to:
 
 > **Settings layout** — In code, settings are grouped into nested sub-models on
 > the `Settings` object (`settings.webhook`, `.broker_api`, `.nats`,
-> `.postgres`, `.logging`, `.docs`, `.telegram`, `.notification`, `.signal`,
-> `.jetstream`), e.g. `settings.webhook.HOST`. The **env var names are flat and
+> `.postgres`, `.logging`, `.docs`, `.telegram`, `.notification`, `.broadcast`,
+> `.signal`, `.jetstream`), e.g. `settings.webhook.HOST`. The **env var names are flat and
 > unchanged** — each sub-model carries an `env_prefix`, so `WEBHOOK_HOST` still
 > populates `settings.webhook.HOST`. The `settings.broker_url` / `nats_url` /
 > `postgres_dsn` convenience properties remain on the top-level object.

@@ -155,6 +155,63 @@ Notes:
   way still counts as delivered (`notified_event_count` advances), so
   re-enabling later does not replay the trade's backlog into the chat.
 
+## Closed messages expire
+
+A trade that is over does not keep its message in the channel. When a cycle
+moves to `CLOSED` — by any of the three [sources below](#what-closes-a-cycle) —
+two things happen:
+
+1. **The message is cut down to four lines**, in PRIVATE and PUBLIC chats alike
+   (and in the caption, when the message carries a chart):
+
+   ```
+   [CLOSED] TP2
+   XAGUSD · M15 · LONG
+   Entry 42.407 | SL 41.488 | TP — | TP1 — | TP2 44.233
+   Signal: 9F2C4B7E18A3D605
+   ```
+
+   The first line names the last closing action. The levels are the entry's
+   own; a level the producer did not send shows as `—`.
+2. **It is given a deadline**: `broadcast_messages.expires_at`, the close plus
+   the time to live. A job wakes every day at **00:00 in the
+   `notification_timezone`** and deletes the message of every cycle past its
+   deadline, with the reply notices under it. A message is therefore deleted
+   at the first midnight *after* its time to live has passed.
+
+| Setting | Default | Admin API | Bot |
+| --- | --- | --- | --- |
+| On / off | on | `GET`/`POST /admin/settings/closed-message-expiry` | `/admin_closed_expiry [enable\|disable]` |
+| Time to live | `259200` s (3 days), from `BROADCAST_CLOSED_MESSAGE_TTL_SECONDS` | `GET`/`POST /admin/settings/closed-message-ttl` | `/admin_closed_ttl [seconds]` |
+
+Notes:
+
+- **The bot must be an admin with the "Delete messages" right** in every
+  broadcast chat. The Bot API documents a 48-hour limit on deleting messages
+  alongside that right, and with the default time to live every message is
+  older than 48 hours when its turn comes — try it on a test chat first. A
+  refusal is reported once a night to the error log chat, and the delete is
+  tried again on later nights, for 14 days from the first refusal. A timeout or
+  a rate limit does not start those 14 days, and they start over if a midnight
+  passes with the feature switched off.
+- The switch and the time to live are read when a trade closes. A trade that
+  closed while the feature was off keeps its full message for good, and so does
+  every trade that closed before the feature was deployed. Switching the
+  feature off later pauses the deletion of messages already waiting.
+- Once the deadline has passed, nothing new is posted for the cycle: no reply
+  notice, and no new message in place of a deleted one. A message that has not
+  been deleted yet is still edited, so a close that was held back (silence, a
+  rate limit) lands instead of leaving the trade shown as running.
+- A trade whose entry was never recorded keeps its full message until it is
+  deleted: the four lines would have no price to show.
+- A cycle that is [reopened](#what-closes-a-cycle) loses its deadline and goes
+  back to the full body; a chat whose message was already deleted gets a new
+  one.
+- Only messages the broker knows the id of can be deleted. A message or notice
+  whose send Telegram never answered, and notices posted before this feature
+  was deployed, stay in the chat.
+- `SILENT_SIGNAL` does not stop the deletion: it silences what is posted.
+
 ## The three header states
 
 The `[STATUS]` bracket at the top of a cycle's message — and of the owner's

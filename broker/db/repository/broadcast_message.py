@@ -10,16 +10,19 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from broker.constants import CLOSED_MESSAGE_EXPIRY_KEY, CLOSED_MESSAGE_TTL_KEY
 from broker.db.models import (
   BroadcastMessage,
   BroadcastMessageChat,
   BroadcastMessageLog,
   BroadcastMessageWorker,
+  BrokerSetting,
 )
+from broker.domain.broadcast_expiry import is_expiry_enabled, resolve_ttl_seconds
 from broker.domain.broadcast_status import (
   REOPEN_KEY,
   WORKERS_CLOSE_SOURCE,
@@ -115,6 +118,8 @@ class SqlAlchemyBroadcastMessageRepository:
               events=[event],
               last_seq=1,
             )
+            if row.status == BroadcastStatusEnum.CLOSED:
+              await _stamp_expiry(session, [row])
             session.add(row)
             await session.flush()
             session.add(
@@ -144,7 +149,10 @@ class SqlAlchemyBroadcastMessageRepository:
             )
             return row
 
+          was_closed = row.status == BroadcastStatusEnum.CLOSED
           _append_event(session, row, action, event)
+          if not was_closed and row.status == BroadcastStatusEnum.CLOSED:
+            await _stamp_expiry(session, [row])
           await session.flush()
           await session.refresh(row)
           log.debug(
@@ -272,6 +280,7 @@ class SqlAlchemyBroadcastMessageRepository:
           return []
         for row in rows:
           _append_event(session, row, SignalActionEnum.FLAT, dict(event))
+        await _stamp_expiry(session, rows)
         await session.flush()
         return rows
     except Exception as exc:
@@ -486,6 +495,11 @@ class SqlAlchemyBroadcastMessageRepository:
       },
       status=restored,
     )
+    # The trade is live again, so it no longer has a deadline; its next close
+    # stamps a new one. Chats whose message was already deleted get a fresh
+    # one from the dispatcher.
+    row.expires_at = None
+    row.delete_first_refused_at = None
     log.info(
       "broadcast cycle reopened by a late holder symbol=%s strategy=%s "
       "signal_uxid=%s worker_id=%s status=%s",
@@ -560,6 +574,7 @@ class SqlAlchemyBroadcastMessageRepository:
         "attempt": None,
       },
     )
+    await _stamp_expiry(session, [row])
     log.info(
       "broadcast cycle closed by its workers symbol=%s strategy=%s "
       "signal_uxid=%s action=%s workers=%d",
@@ -837,6 +852,7 @@ class SqlAlchemyBroadcastMessageRepository:
     delivered_seq: int | None = None,
     notified_event_count: int | None = None,
     last_error: str | None = None,
+    notice_message_ids: list[str] | None = None,
   ) -> bool:
     """Record what a single chat currently holds for this cycle.
 
@@ -845,7 +861,8 @@ class SqlAlchemyBroadcastMessageRepository:
     again later. ``delivered_seq`` and ``notified_event_count`` only ever move
     forward, which is what makes a late delivery harmless: it cannot pull the
     chat back to an older body, nor make it repeat a reply notice it has
-    already posted.
+    already posted. ``notice_message_ids`` are the replies just posted and are
+    added to the ones already recorded.
     """
     try:
       async with _session.get_session() as session:
@@ -867,6 +884,7 @@ class SqlAlchemyBroadcastMessageRepository:
               message=message,
               delivered_seq=delivered_seq or 0,
               notified_event_count=notified_event_count,
+              notice_message_ids=list(notice_message_ids or []),
               last_error=last_error,
             )
           )
@@ -875,6 +893,18 @@ class SqlAlchemyBroadcastMessageRepository:
         row.audience = audience
         if message_id is not None:
           row.message_id = message_id
+        if message_id is not None or delivered_seq is not None:
+          # A body went out again after the chat's message had been deleted: a
+          # reopened cycle. That includes a send Telegram never answered, which
+          # has no id but is probably in the chat and owed the trade's close.
+          row.deleted_at = None
+        if notice_message_ids:
+          # Reassigned, not extended: SQLAlchemy does not track in-place
+          # mutation of a JSONB list.
+          row.notice_message_ids = [
+            *(row.notice_message_ids or []),
+            *notice_message_ids,
+          ]
         if message is not None:
           row.message = message
         if delivered_seq is not None and delivered_seq > (row.delivered_seq or 0):
@@ -910,6 +940,137 @@ class SqlAlchemyBroadcastMessageRepository:
       log.exception(
         "Failed to stamp broadcast time broadcast_message_id=%s: %s",
         broadcast_message_id,
+        exc,
+      )
+      return False
+
+  # ── Expiry ─────────────────────────────────────────────────────────
+
+  async def list_expired_cycle_ids(
+    self, *, now: datetime, give_up_before: datetime
+  ) -> list[uuid.UUID]:
+    """Closed cycles due for deletion that still have something in Telegram.
+
+    Due means ``expires_at`` has passed. A cycle Telegram first refused to let
+    go of before *give_up_before* is left out: such a message is retried night
+    after night until then, and not for ever. One never refused is always due,
+    however old its deadline — the feature may have been off, or Telegram
+    unreachable. Oldest deadline first. Errors are raised, so the job can tell
+    "nothing to delete" from "could not look".
+    """
+    holds_messages = (
+      select(BroadcastMessageChat.id)
+      .where(
+        BroadcastMessageChat.broadcast_message_id == BroadcastMessage.id,
+        or_(
+          BroadcastMessageChat.message_id.is_not(None),
+          func.jsonb_array_length(BroadcastMessageChat.notice_message_ids) > 0,
+        ),
+      )
+      .exists()
+    )
+    async with _session.get_session() as session:
+      result = await session.execute(
+        select(BroadcastMessage.id)
+        .where(
+          BroadcastMessage.status == BroadcastStatusEnum.CLOSED,
+          BroadcastMessage.expires_at.is_not(None),
+          BroadcastMessage.expires_at <= now,
+          or_(
+            BroadcastMessage.delete_first_refused_at.is_(None),
+            BroadcastMessage.delete_first_refused_at > give_up_before,
+          ),
+          holds_messages,
+        )
+        .order_by(BroadcastMessage.expires_at.asc())
+      )
+      return list(result.scalars().all())
+
+  async def mark_delete_refused(
+    self, broadcast_message_id: uuid.UUID, *, refused_at: datetime
+  ) -> bool:
+    """Start the cycle's give-up clock: Telegram refused to delete a message of it.
+
+    Later refusals leave it where it is. False when it could not be written
+    (logged).
+    """
+    try:
+      async with _session.get_session() as session:
+        result = await session.execute(
+          select(BroadcastMessage).where(BroadcastMessage.id == broadcast_message_id)
+        )
+        row: Optional[BroadcastMessage] = result.scalars().first()
+        if row is None:
+          return False
+        if row.delete_first_refused_at is None:
+          row.delete_first_refused_at = refused_at
+      return True
+    except Exception as exc:
+      log.exception(
+        "Failed to record a refused delete broadcast_message_id=%s: %s",
+        broadcast_message_id,
+        exc,
+      )
+      return False
+
+  async def clear_delete_refusals(self) -> bool:
+    """Stop every cycle's give-up clock; its next refusal starts a new one.
+
+    For a night on which no delete is tried: the days a refused message is
+    retried for must not run out while the feature is switched off. False when
+    it could not be written (logged).
+    """
+    try:
+      async with _session.get_session() as session:
+        await session.execute(
+          update(BroadcastMessage)
+          .where(BroadcastMessage.delete_first_refused_at.is_not(None))
+          .values(delete_first_refused_at=None)
+        )
+      return True
+    except Exception as exc:
+      log.exception("Failed to clear the refused-delete clocks: %s", exc)
+      return False
+
+  async def mark_chat_deleted(
+    self,
+    broadcast_message_id: uuid.UUID,
+    *,
+    chat_id: str,
+    deleted_at: datetime,
+    event_count: int,
+    notice_message_ids: list[str] | None = None,
+  ) -> bool:
+    """Record that a chat no longer holds the cycle's message.
+
+    *event_count* is how many events the cycle had by then: a reopen recorded
+    after them is what earns the chat a new message. *notice_message_ids* are
+    reply notices Telegram would not delete; they stay on the row for a later
+    try. Every other id goes, so nothing later edits or deletes a message that
+    is gone. False when the row could not be updated (logged).
+    """
+    try:
+      async with _session.get_session() as session:
+        result = await session.execute(
+          select(BroadcastMessageChat).where(
+            BroadcastMessageChat.broadcast_message_id == broadcast_message_id,
+            BroadcastMessageChat.chat_id == chat_id,
+          )
+        )
+        row: Optional[BroadcastMessageChat] = result.scalars().first()
+        if row is None:
+          return False
+        row.message_id = None
+        row.notice_message_ids = list(notice_message_ids or [])
+        row.notified_event_count = event_count
+        row.deleted_at = deleted_at
+        row.last_error = None
+      return True
+    except Exception as exc:
+      log.exception(
+        "Failed to mark broadcast chat deleted broadcast_message_id=%s chat_id=%s: %s",
+        broadcast_message_id,
+        chat_id,
         exc,
       )
       return False
@@ -1066,6 +1227,35 @@ def _append_event(
   session.add(
     _log_entry(row, seq=row.last_seq, kind=BroadcastLogKindEnum.SIGNAL, payload=event)
   )
+
+
+async def _stamp_expiry(session: AsyncSession, rows: list[BroadcastMessage]) -> None:
+  """Give the cycles in *rows*, closed by this transaction, their deletion time.
+
+  Written in the same transaction as the close, so a cycle is never seen closed
+  without the deadline it is rendered and deleted by. The switch and the TTL
+  are read here rather than cached: an operator's change applies to the next
+  trade that closes. With the feature off nothing is stamped, and the cycle's
+  messages stay as they always did.
+  """
+  if not rows:
+    return
+  result = await session.execute(
+    select(BrokerSetting).where(
+      BrokerSetting.key.in_((CLOSED_MESSAGE_EXPIRY_KEY, CLOSED_MESSAGE_TTL_KEY))
+    )
+  )
+  values = {setting.key: setting.value for setting in result.scalars().all()}
+  if not is_expiry_enabled(values.get(CLOSED_MESSAGE_EXPIRY_KEY)):
+    return
+  ttl = timedelta(seconds=resolve_ttl_seconds(values.get(CLOSED_MESSAGE_TTL_KEY)))
+  expires_at = datetime.now(timezone.utc) + ttl
+  for row in rows:
+    row.expires_at = expires_at
+    # A new deadline gets a new give-up period. A delete for the previous one
+    # can still be in flight when the trade reopens, and its refusal is then
+    # recorded after the reopen has cleared this.
+    row.delete_first_refused_at = None
 
 
 def _log_entry(

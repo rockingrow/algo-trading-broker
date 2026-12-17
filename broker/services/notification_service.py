@@ -335,6 +335,23 @@ class SendResult(NamedTuple):
   message_id: str | None
 
 
+class DeleteOutcome(Enum):
+  """Result of trying to delete a broadcast message.
+
+  MISSING is a success for the caller — the message is not in the chat, which is
+  what it asked for. REFUSED and FAILED both leave it there; they differ in what
+  would help. A refusal is Telegram saying this bot may not delete this message
+  (no "Delete messages" right, too old, kicked from the chat) and needs an
+  operator, while a failure is a timeout or a rate limit and needs only another
+  try.
+  """
+
+  OK = "OK"
+  MISSING = "MISSING"
+  REFUSED = "REFUSED"
+  FAILED = "FAILED"
+
+
 #: Exceptions that leave the outcome of a send genuinely unknown: the request
 #: was on the wire when it broke, so Telegram may have accepted it.
 _UNKNOWN_SEND_ERRORS = (
@@ -350,6 +367,9 @@ _MESSAGE_GONE_MARKERS = (
   "message can't be edited",
   "message_id_invalid",
 )
+
+#: What ``deleteMessage`` answers for a message that is already gone.
+_DELETE_GONE_MARKERS = ("message to delete not found", "message_id_invalid")
 
 #: What ``editMessageText`` answers when the message carries media instead.
 _NOT_TEXT_MARKER = "there is no text in the message to edit"
@@ -542,6 +562,12 @@ class BroadcastNotifier:
   async def reply_message(
     self, target: ChatTarget, reply_to_message_id: str, text: str
   ) -> SendOutcome:
+    """:meth:`send_reply`, keeping only the outcome."""
+    return (await self.send_reply(target, reply_to_message_id, text)).outcome
+
+  async def send_reply(
+    self, target: ChatTarget, reply_to_message_id: str, text: str
+  ) -> SendResult:
     """Post *text* as a reply to an existing broadcast message.
 
     Editing a message notifies nobody: a reader who already opened the cycle
@@ -557,10 +583,12 @@ class BroadcastNotifier:
     Reports a :class:`SendOutcome` rather than a bool, for the reason that
     class exists: a reply whose request timed out is probably *in* the chat,
     and treating that as a failure made the next dispatcher pass post the same
-    notice again. Best-effort throughout — failures never raise.
+    notice again. The reply's own id comes with OK, so the notice can be
+    deleted with its message later. Best-effort throughout — failures never
+    raise.
     """
     if not self._ready(target) or self._cooling_down("reply", target):
-      return SendOutcome.FAILED
+      return SendResult(SendOutcome.FAILED, None)
     payload = self._payload(target, text)
     payload["reply_to_message_id"] = reply_to_message_id
     payload["allow_sending_without_reply"] = True
@@ -577,7 +605,7 @@ class BroadcastNotifier:
         type(exc).__name__,
         exc,
       )
-      return SendOutcome.UNKNOWN
+      return SendResult(SendOutcome.UNKNOWN, None)
     except Exception as exc:
       logger.exception(
         "Exception on Telegram reply chat_id=%s reply_to=%s: %s",
@@ -585,10 +613,13 @@ class BroadcastNotifier:
         reply_to_message_id,
         exc,
       )
-      return SendOutcome.FAILED
+      return SendResult(SendOutcome.FAILED, None)
 
     if response.status_code == 200:
-      return SendOutcome.OK
+      message_id = _safe_json(response).get("message_id")
+      return SendResult(
+        SendOutcome.OK, str(message_id) if message_id is not None else None
+      )
     self._note_rate_limit(response, target)
     logger.error(
       "Telegram reply failed chat_id=%s reply_to=%s: %s",
@@ -596,7 +627,48 @@ class BroadcastNotifier:
       reply_to_message_id,
       response.text,
     )
-    return SendOutcome.FAILED
+    return SendResult(SendOutcome.FAILED, None)
+
+  async def delete_message(self, target: ChatTarget, message_id: str) -> DeleteOutcome:
+    """Remove a message this bot posted. See :class:`DeleteOutcome`.
+
+    A request that times out is FAILED even though Telegram may have acted on
+    it: asking again is harmless, and answers MISSING.
+    """
+    if not self._ready(target) or self._cooling_down("deleteMessage", target):
+      return DeleteOutcome.FAILED
+    try:
+      async with httpx.AsyncClient(timeout=_telegram_timeout()) as client:
+        response = await client.post(
+          self._api_url("deleteMessage"),
+          json={"chat_id": target.chat_id, "message_id": message_id},
+        )
+    except Exception as exc:
+      logger.error(
+        "Telegram deleteMessage chat_id=%s message_id=%s raised: %s: %s",
+        target.label,
+        message_id,
+        type(exc).__name__,
+        exc,
+      )
+      return DeleteOutcome.FAILED
+    if response.status_code == 200:
+      return DeleteOutcome.OK
+    self._note_rate_limit(response, target)
+    body = (response.text or "").lower()
+    if any(marker in body for marker in _DELETE_GONE_MARKERS):
+      return DeleteOutcome.MISSING
+    refused = response.status_code in (400, 401, 403)
+    # A refusal repeats for every message of every expired cycle until an
+    # operator acts, so it stays below the level that is forwarded to Telegram.
+    logger.log(
+      logging.WARNING if refused else logging.ERROR,
+      "Telegram deleteMessage failed chat_id=%s message_id=%s: %s",
+      target.label,
+      message_id,
+      response.text,
+    )
+    return DeleteOutcome.REFUSED if refused else DeleteOutcome.FAILED
 
   async def edit_message(
     self,

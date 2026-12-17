@@ -1,0 +1,1941 @@
+"""Tests for the expiry of closed broadcast messages.
+
+One topic, followed through the layers that take part in it: the deadline a
+close is stamped with (repository), the compact body it renders as (formatter),
+what the dispatcher does and no longer does for the cycle, the Telegram call
+that removes a message (notifier) and the nightly job that drives it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import uuid
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from sqlalchemy.dialects import postgresql
+
+from broker.constants import (
+  CLOSED_MESSAGE_EXPIRY_KEY,
+  CLOSED_MESSAGE_TTL_KEY,
+  NOTIFICATION_TIMEZONE_KEY,
+  PUBLIC_BROADCAST_CHAT_IDS_KEY,
+  SILENT_SIGNAL,
+)
+from broker.db import repository as repositories
+from broker.db.models import (
+  BroadcastMessage,
+  BroadcastMessageChat,
+  BroadcastMessageWorker,
+  BrokerSetting,
+)
+from broker.db.repository import SqlAlchemyBroadcastMessageRepository
+from broker.domain.broadcast_expiry import (
+  is_expired,
+  is_expiry_enabled,
+  resolve_ttl_seconds,
+)
+from broker.helpers.message_formatter import (
+  format_broadcast_caption,
+  format_broadcast_message,
+)
+from broker.schemas.core import (
+  BroadcastAudienceEnum,
+  BroadcastStatusEnum,
+  SignalActionEnum,
+)
+from broker.schemas.trade_schema import TradeStatusEnum
+from broker.services import broadcast_expiry_job as job_module
+from broker.services import broadcast_service as bs
+from broker.services import notification_service as ns
+from broker.services.broadcast_expiry_job import BroadcastExpiryJob, next_midnight
+from broker.services.broadcast_service import BroadcastDispatcher
+from broker.services.notification_service import (
+  BroadcastNotifier,
+  ChatTarget,
+  DeleteOutcome,
+  EditOutcome,
+  SendOutcome,
+  SendResult,
+)
+
+THREE_DAYS = 3 * 86400
+
+
+def _now() -> datetime:
+  return datetime.now(timezone.utc)
+
+
+def _past() -> datetime:
+  return _now() - timedelta(hours=1)
+
+
+def _future() -> datetime:
+  return _now() + timedelta(days=1)
+
+
+# ── Settings and the deadline rule ──────────────────────────────────
+
+
+@pytest.mark.parametrize(("raw", "expected"), [(None, True), ("1", True), ("0", False)])
+def test_the_feature_is_on_until_switched_off(raw, expected):
+  assert is_expiry_enabled(raw) is expected
+
+
+@pytest.mark.parametrize(
+  ("raw", "expected"),
+  [
+    (None, THREE_DAYS),
+    ("3600", 3600),
+    (" 7200 ", 7200),
+    ("", THREE_DAYS),
+    ("soon", THREE_DAYS),
+    ("59", THREE_DAYS),
+    ("-1", THREE_DAYS),
+    ("999999999999", THREE_DAYS),
+  ],
+)
+def test_ttl_falls_back_to_the_env_default(raw, expected):
+  assert resolve_ttl_seconds(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["0", "59", "259200000000"])
+def test_an_env_default_out_of_bounds_is_refused_at_startup(monkeypatch, raw):
+  from broker.settings import BroadcastSettings
+
+  monkeypatch.setenv("BROADCAST_CLOSED_MESSAGE_TTL_SECONDS", raw)
+  with pytest.raises(ValueError, match="CLOSED_MESSAGE_TTL_SECONDS"):
+    BroadcastSettings()
+
+
+def test_the_env_default_is_read_from_settings(monkeypatch):
+  from broker.settings import settings
+
+  monkeypatch.setattr(settings.broadcast, "CLOSED_MESSAGE_TTL_SECONDS", 120)
+  assert resolve_ttl_seconds(None) == 120
+
+
+@pytest.mark.parametrize(
+  ("status", "expires_at", "expected"),
+  [
+    (BroadcastStatusEnum.CLOSED, _past(), True),
+    ("CLOSED", _past(), True),
+    (BroadcastStatusEnum.CLOSED, _future(), False),
+    (BroadcastStatusEnum.CLOSED, None, False),
+    (BroadcastStatusEnum.RUNNING, _past(), False),
+    (BroadcastStatusEnum.TP1, _past(), False),
+  ],
+)
+def test_only_a_closed_cycle_past_its_deadline_is_expired(status, expires_at, expected):
+  cycle = SimpleNamespace(status=status, expires_at=expires_at)
+  assert is_expired(cycle, _now()) is expected
+
+
+# ── The compact body ────────────────────────────────────────────────
+
+
+def _record(
+  events, *, status=BroadcastStatusEnum.CLOSED, expires_at="future", **overrides
+):
+  values = dict(
+    strategy="strat",
+    signal_uxid="9F2C4B7E18A3D605",
+    symbol="XAGUSD",
+    timeframe="15",
+    status=status,
+    events=events,
+    expires_at=_future() if expires_at == "future" else expires_at,
+  )
+  values.update(overrides)
+  return SimpleNamespace(**values)
+
+
+_ENTRY = {
+  "action": "LONG",
+  "price": 42.407,
+  "quantity": 0.5,
+  "sl": 41.488,
+  "tp1": None,
+  "tp2": 44.233,
+  "tp": None,
+  "timestamp": "2026-01-01T00:00:00+00:00",
+}
+
+
+def test_closed_body_is_the_four_compact_lines():
+  record = _record([_ENTRY, {"action": "TP2", "price": 44.233}])
+
+  assert format_broadcast_message(record) == (
+    "[CLOSED] TP2\n"
+    "XAGUSD · M15 · LONG\n"
+    "Entry 42.407 | SL 41.488 | TP — | TP1 — | TP2 44.233\n"
+    "Signal: 9F2C4B7E18A3D605"
+  )
+
+
+def test_private_and_public_get_the_same_closed_body():
+  record = _record([_ENTRY, {"action": "SL", "price": 41.488}])
+  workers = [
+    SimpleNamespace(
+      account_id="12345678",
+      gateway="MT5",
+      market=None,
+      latest_status=TradeStatusEnum.CLOSED,
+      latest_action="SL",
+    )
+  ]
+
+  private = format_broadcast_message(
+    record, workers=workers, include_meta=True, include_raw=True
+  )
+  assert private == format_broadcast_message(record)
+  assert "Workers" not in private
+  assert "strat" not in private
+
+
+def test_a_single_target_trade_shows_its_tp():
+  entry = {**_ENTRY, "action": "SHORT", "tp2": None, "tp": 40.1, "sl": 43.0}
+  body = format_broadcast_message(_record([entry, {"action": "TP"}]))
+
+  assert body.splitlines()[:3] == [
+    "[CLOSED] TP",
+    "XAGUSD · M15 · SHORT",
+    "Entry 42.407 | SL 43 | TP 40.1 | TP1 — | TP2 —",
+  ]
+
+
+def test_the_last_closing_action_names_the_close():
+  events = [_ENTRY, {"action": "TP1"}, {"action": "FLAT"}, {"action": "R_SL"}]
+  assert format_broadcast_message(_record(events)).startswith("[CLOSED] R_SL\n")
+
+
+def test_a_late_partial_does_not_rename_the_close():
+  events = [_ENTRY, {"action": "SL"}, {"action": "TP1"}]
+  assert format_broadcast_message(_record(events)).startswith("[CLOSED] SL\n")
+
+
+def test_levels_come_from_the_entry_not_from_the_close():
+  events = [_ENTRY, {"action": "FLAT", "price": 99.9, "sl": 98.0}]
+  body = format_broadcast_message(_record(events))
+  assert "Entry 42.407 | SL 41.488" in body
+
+
+def test_a_cycle_without_a_recorded_entry_keeps_the_full_body():
+  """The close's own price is the only one there is, so it must stay."""
+  record = _record([{"action": "SL", "price": 41.25}], timeframe=None)
+
+  body = format_broadcast_message(record)
+
+  assert "41.25" in body
+  assert "Entry —" not in body
+
+
+def test_producer_text_is_escaped():
+  body = format_broadcast_message(
+    _record([_ENTRY, {"action": "TP2"}], symbol="A<B", signal_uxid="x&y")
+  )
+  assert "A&lt;B · M15 · LONG" in body
+  assert "Signal: x&amp;y" in body
+
+
+def test_a_close_without_a_deadline_keeps_the_full_body():
+  record = _record([_ENTRY, {"action": "TP2"}], expires_at=None)
+  assert "Actions:" in format_broadcast_message(record)
+
+
+def test_a_record_without_the_column_keeps_the_full_body():
+  record = _record([_ENTRY, {"action": "TP2"}])
+  del record.expires_at
+  assert "Actions:" in format_broadcast_message(record)
+
+
+def test_an_open_cycle_keeps_the_full_body_whatever_its_deadline():
+  record = _record([_ENTRY], status=BroadcastStatusEnum.RUNNING)
+  body = format_broadcast_message(record)
+  assert "RUNNING" in body
+  assert "Entry 42.407 |" not in body
+
+
+def test_a_cycle_whose_events_closed_it_renders_compact():
+  """The body folds the status from the events, like the reply notices do."""
+  record = _record([_ENTRY, {"action": "SL"}], status=BroadcastStatusEnum.RUNNING)
+  assert format_broadcast_message(record).startswith("[CLOSED] SL\n")
+
+
+def test_the_caption_of_a_photo_message_is_the_same_body():
+  record = _record([_ENTRY, {"action": "TP2"}])
+  assert format_broadcast_caption(record, include_meta=True) == (
+    format_broadcast_message(record)
+  )
+
+
+# ── Repository: stamping the deadline ───────────────────────────────
+
+
+class _Result:
+  def __init__(self, rows):
+    self._rows = rows
+
+  def scalars(self):
+    return self
+
+  def first(self):
+    return self._rows[0] if self._rows else None
+
+  def all(self):
+    return list(self._rows)
+
+
+class _Session:
+  """AsyncSession stand-in: ``execute`` pops pre-seeded results in order."""
+
+  def __init__(self, results):
+    self._results = list(results)
+    self.statements = []
+    self.added = []
+
+  async def execute(self, statement):
+    self.statements.append(statement)
+    return _Result(self._results.pop(0) if self._results else [])
+
+  def add(self, obj):
+    self.added.append(obj)
+
+  async def flush(self):
+    pass
+
+  async def refresh(self, obj):
+    pass
+
+
+def _patch_session(monkeypatch, results) -> _Session:
+  session = _Session(results)
+
+  @contextlib.asynccontextmanager
+  async def get_session():
+    yield session
+
+  monkeypatch.setattr(
+    repositories.broadcast_message._session, "get_session", get_session
+  )
+  return session
+
+
+def _cycle(**overrides) -> BroadcastMessage:
+  values = dict(
+    id=uuid.uuid4(),
+    strategy="strat",
+    signal_uxid="9F2C4B7E18A3D605",
+    symbol="XAUUSD",
+    timeframe="60",
+    actions="LONG",
+    latest_action=SignalActionEnum.LONG,
+    status=BroadcastStatusEnum.RUNNING,
+    events=[{"action": "LONG", "timestamp": "2026-01-01T00:00:00+00:00"}],
+    last_seq=1,
+  )
+  values.update(overrides)
+  return BroadcastMessage(**values)
+
+
+def _setting(key: str, value: str) -> BrokerSetting:
+  return BrokerSetting(key=key, value=value)
+
+
+async def _signal(action: SignalActionEnum):
+  return await SqlAlchemyBroadcastMessageRepository().record_event(
+    strategy="strat",
+    signal_uxid="9F2C4B7E18A3D605",
+    symbol="XAUUSD",
+    timeframe="60",
+    action=action,
+    event={"action": action.value, "timestamp": "2026-01-01T01:00:00+00:00"},
+  )
+
+
+def _assert_due_in(expires_at: datetime | None, seconds: int) -> None:
+  assert expires_at is not None
+  expected = _now() + timedelta(seconds=seconds)
+  assert abs((expires_at - expected).total_seconds()) < 30
+
+
+@pytest.mark.parametrize(
+  "action",
+  [
+    SignalActionEnum.TP2,
+    SignalActionEnum.TP,
+    SignalActionEnum.SL,
+    SignalActionEnum.R_SL,
+    SignalActionEnum.FLAT,
+  ],
+)
+async def test_a_closing_signal_stamps_the_deadline(monkeypatch, action):
+  _patch_session(monkeypatch, [[_cycle()], []])
+
+  row = await _signal(action)
+
+  assert row.status == BroadcastStatusEnum.CLOSED
+  _assert_due_in(row.expires_at, THREE_DAYS)
+
+
+async def test_a_new_deadline_starts_without_a_give_up_clock(monkeypatch):
+  """A delete refused while the trade was reopened belongs to the old deadline."""
+  _patch_session(monkeypatch, [[_cycle(delete_first_refused_at=_past())], []])
+
+  row = await _signal(SignalActionEnum.SL)
+
+  _assert_due_in(row.expires_at, THREE_DAYS)
+  assert row.delete_first_refused_at is None
+
+
+async def test_the_stored_ttl_wins_over_the_env(monkeypatch):
+  _patch_session(monkeypatch, [[_cycle()], [_setting(CLOSED_MESSAGE_TTL_KEY, "3600")]])
+
+  row = await _signal(SignalActionEnum.SL)
+
+  _assert_due_in(row.expires_at, 3600)
+
+
+async def test_nothing_is_stamped_while_the_feature_is_off(monkeypatch):
+  _patch_session(monkeypatch, [[_cycle()], [_setting(CLOSED_MESSAGE_EXPIRY_KEY, "0")]])
+
+  row = await _signal(SignalActionEnum.SL)
+
+  assert row.status == BroadcastStatusEnum.CLOSED
+  assert row.expires_at is None
+
+
+async def test_a_partial_take_profit_neither_stamps_nor_reads_settings(monkeypatch):
+  session = _patch_session(monkeypatch, [[_cycle()]])
+
+  row = await _signal(SignalActionEnum.TP1)
+
+  assert row.expires_at is None
+  assert len(session.statements) == 1  # the locked cycle, nothing else
+
+
+async def test_a_late_event_on_a_closed_cycle_does_not_move_the_deadline(monkeypatch):
+  deadline = _now() + timedelta(hours=5)
+  closed = _cycle(status=BroadcastStatusEnum.CLOSED, expires_at=deadline)
+  _patch_session(monkeypatch, [[closed]])
+
+  row = await _signal(SignalActionEnum.FLAT)
+
+  assert row.expires_at == deadline
+
+
+async def test_a_cycle_closed_before_the_feature_is_never_stamped(monkeypatch):
+  _patch_session(monkeypatch, [[_cycle(status=BroadcastStatusEnum.CLOSED)]])
+
+  row = await _signal(SignalActionEnum.TP2)
+
+  assert row.expires_at is None
+
+
+async def test_a_cycle_that_opens_with_its_exit_is_stamped(monkeypatch):
+  _patch_session(monkeypatch, [[], []])
+
+  row = await _signal(SignalActionEnum.SL)
+
+  _assert_due_in(row.expires_at, THREE_DAYS)
+
+
+async def test_a_replayed_close_stamps_nothing(monkeypatch):
+  event = {"action": "SL", "timestamp": "2026-01-01T01:00:00+00:00"}
+  closed = _cycle(status=BroadcastStatusEnum.CLOSED, events=[event])
+  session = _patch_session(monkeypatch, [[closed]])
+
+  await _signal(SignalActionEnum.SL)
+
+  assert len(session.statements) == 1
+
+
+async def test_an_admin_flat_stamps_every_cycle_it_closes(monkeypatch):
+  first, second = _cycle(), _cycle(status=BroadcastStatusEnum.TP1)
+  session = _patch_session(monkeypatch, [[first, second], []])
+
+  closed = await SqlAlchemyBroadcastMessageRepository().close_open_cycles(
+    event={"action": "FLAT", "timestamp": "2026-01-01T02:00:00+00:00"}
+  )
+
+  assert closed == [first, second]
+  _assert_due_in(first.expires_at, THREE_DAYS)
+  assert second.expires_at == first.expires_at
+  assert len(session.statements) == 2  # the cycles, then the settings once
+
+
+async def test_an_admin_flat_that_closes_nothing_reads_no_settings(monkeypatch):
+  session = _patch_session(monkeypatch, [[]])
+
+  closed = await SqlAlchemyBroadcastMessageRepository().close_open_cycles(
+    event={"action": "FLAT"}
+  )
+
+  assert closed == []
+  assert len(session.statements) == 1
+
+
+async def _report(status: TradeStatusEnum, action: str):
+  return await SqlAlchemyBroadcastMessageRepository().record_worker_execution(
+    symbol="XAUUSD",
+    strategy="strat",
+    signal_uxid="9F2C4B7E18A3D605",
+    worker_id="FOREX-MT5-12345678",
+    account_id="12345678",
+    market=None,
+    gateway="MT5",
+    latest_status=status,
+    latest_action=action,
+  )
+
+
+def _worker(cycle: BroadcastMessage, status: TradeStatusEnum) -> BroadcastMessageWorker:
+  return BroadcastMessageWorker(
+    broadcast_message_id=cycle.id,
+    worker_id="FOREX-MT5-12345678",
+    account_id="12345678",
+    latest_status=status,
+    latest_action=status.value,
+  )
+
+
+async def test_the_last_worker_out_stamps_the_deadline(monkeypatch):
+  cycle = _cycle()
+  own = _worker(cycle, TradeStatusEnum.OPENED)
+  # cycle, this worker's row, the other workers (none), the settings.
+  _patch_session(monkeypatch, [[cycle], [own], [], []])
+
+  row = await _report(TradeStatusEnum.CLOSED, "SL")
+
+  assert row.status == BroadcastStatusEnum.CLOSED
+  _assert_due_in(row.expires_at, THREE_DAYS)
+
+
+async def test_a_reopened_cycle_loses_its_deadline(monkeypatch):
+  cycle = _cycle(
+    status=BroadcastStatusEnum.CLOSED,
+    expires_at=_future(),
+    delete_first_refused_at=_past(),
+    events=[
+      {"action": "LONG", "timestamp": "2026-01-01T00:00:00+00:00"},
+      {"action": "FLAT", "source": "WORKERS"},
+    ],
+    last_seq=2,
+  )
+  _patch_session(monkeypatch, [[cycle], []])
+
+  row = await _report(TradeStatusEnum.OPENED, "OPENED")
+
+  assert row.status == BroadcastStatusEnum.RUNNING
+  assert row.expires_at is None
+  assert row.delete_first_refused_at is None
+
+
+# ── Repository: chat rows and the job's query ───────────────────────
+
+
+def _chat_row(**overrides) -> BroadcastMessageChat:
+  values = dict(
+    id=uuid.uuid4(),
+    broadcast_message_id=uuid.uuid4(),
+    audience=BroadcastAudienceEnum.PRIVATE,
+    chat_id="-100",
+    message_id="10",
+    message="body",
+    delivered_seq=1,
+    notified_event_count=1,
+    notice_message_ids=["11"],
+  )
+  values.update(overrides)
+  return BroadcastMessageChat(**values)
+
+
+async def _upsert(row: BroadcastMessageChat, **kwargs) -> bool:
+  return await SqlAlchemyBroadcastMessageRepository().upsert_chat(
+    row.broadcast_message_id,
+    audience=row.audience,
+    chat_id=row.chat_id,
+    message=None,
+    **kwargs,
+  )
+
+
+async def test_notice_ids_accumulate_on_the_chat_row(monkeypatch):
+  row = _chat_row()
+  _patch_session(monkeypatch, [[row]])
+
+  assert await _upsert(row, message_id=None, notice_message_ids=["12", "13"])
+
+  assert row.notice_message_ids == ["11", "12", "13"]
+
+
+async def test_an_upsert_without_notices_keeps_the_recorded_ones(monkeypatch):
+  row = _chat_row()
+  _patch_session(monkeypatch, [[row]])
+
+  assert await _upsert(row, message_id=None, notice_message_ids=[])
+
+  assert row.notice_message_ids == ["11"]
+
+
+async def test_a_new_chat_row_starts_with_the_notices_it_is_given(monkeypatch):
+  session = _patch_session(monkeypatch, [[]])
+
+  assert await _upsert(_chat_row(), message_id="10")
+
+  assert session.added[0].notice_message_ids == []
+
+
+async def test_a_new_message_clears_the_deleted_mark(monkeypatch):
+  row = _chat_row(message_id=None, deleted_at=_past())
+  _patch_session(monkeypatch, [[row]])
+
+  assert await _upsert(row, message_id="20")
+
+  assert row.deleted_at is None
+
+
+async def test_an_upsert_without_a_message_keeps_the_deleted_mark(monkeypatch):
+  deleted_at = _past()
+  row = _chat_row(message_id=None, deleted_at=deleted_at)
+  _patch_session(monkeypatch, [[row]])
+
+  assert await _upsert(row, message_id=None)
+
+  assert row.deleted_at == deleted_at
+
+
+async def test_an_unanswered_send_clears_the_deleted_mark(monkeypatch):
+  """No id, but a delivered sequence: the body is assumed to be in the chat."""
+  row = _chat_row(message_id=None, deleted_at=_past())
+  _patch_session(monkeypatch, [[row]])
+
+  assert await _upsert(row, message_id=None, delivered_seq=3)
+
+  assert row.deleted_at is None
+
+
+async def test_marking_a_chat_deleted_drops_its_message_ids(monkeypatch):
+  row = _chat_row(last_error="edit failed")
+  _patch_session(monkeypatch, [[row]])
+  deleted_at = _now()
+
+  assert await SqlAlchemyBroadcastMessageRepository().mark_chat_deleted(
+    row.broadcast_message_id, chat_id="-100", deleted_at=deleted_at, event_count=2
+  )
+
+  assert row.message_id is None
+  assert row.notice_message_ids == []
+  assert row.notified_event_count == 2
+  assert row.deleted_at == deleted_at
+  assert row.last_error is None
+
+
+async def test_marking_a_chat_deleted_keeps_the_notices_telegram_refused(monkeypatch):
+  row = _chat_row(notice_message_ids=["11", "12"])
+  _patch_session(monkeypatch, [[row]])
+
+  assert await SqlAlchemyBroadcastMessageRepository().mark_chat_deleted(
+    row.broadcast_message_id,
+    chat_id="-100",
+    deleted_at=_now(),
+    event_count=2,
+    notice_message_ids=["12"],
+  )
+
+  assert row.message_id is None
+  assert row.notice_message_ids == ["12"]
+
+
+async def test_marking_an_unknown_chat_deleted_reports_failure(monkeypatch):
+  _patch_session(monkeypatch, [[]])
+
+  assert not await SqlAlchemyBroadcastMessageRepository().mark_chat_deleted(
+    uuid.uuid4(), chat_id="-100", deleted_at=_now(), event_count=1
+  )
+
+
+async def test_marking_a_chat_deleted_survives_a_database_error(monkeypatch):
+  @contextlib.asynccontextmanager
+  async def broken():
+    raise RuntimeError("db down")
+    yield
+
+  monkeypatch.setattr(repositories.broadcast_message._session, "get_session", broken)
+
+  assert not await SqlAlchemyBroadcastMessageRepository().mark_chat_deleted(
+    uuid.uuid4(), chat_id="-100", deleted_at=_now(), event_count=1
+  )
+
+
+async def test_the_job_query_asks_for_closed_due_cycles_that_hold_messages(
+  monkeypatch,
+):
+  cycle_id = uuid.uuid4()
+  session = _patch_session(monkeypatch, [[cycle_id]])
+  now = _now()
+
+  found = await SqlAlchemyBroadcastMessageRepository().list_expired_cycle_ids(
+    now=now, give_up_before=now - timedelta(days=14)
+  )
+
+  assert found == [cycle_id]
+  sql = str(session.statements[0].compile(dialect=postgresql.dialect()))
+  assert "broadcast_messages.status = " in sql
+  assert "broadcast_messages.expires_at IS NOT NULL" in sql
+  assert "broadcast_messages.expires_at <= " in sql
+  assert "broadcast_messages.expires_at > " not in sql
+  assert "broadcast_messages.delete_first_refused_at IS NULL" in sql
+  assert "broadcast_messages.delete_first_refused_at > " in sql
+  assert "broadcast_message_chats.message_id IS NOT NULL" in sql
+  assert "jsonb_array_length(broadcast_message_chats.notice_message_ids) > " in sql
+
+
+async def test_the_first_refusal_starts_the_give_up_clock(monkeypatch):
+  cycle = _cycle()
+  _patch_session(monkeypatch, [[cycle]])
+  refused_at = _now()
+
+  assert await SqlAlchemyBroadcastMessageRepository().mark_delete_refused(
+    cycle.id, refused_at=refused_at
+  )
+
+  assert cycle.delete_first_refused_at == refused_at
+
+
+async def test_a_later_refusal_leaves_the_give_up_clock(monkeypatch):
+  first = _now() - timedelta(days=3)
+  cycle = _cycle(delete_first_refused_at=first)
+  _patch_session(monkeypatch, [[cycle]])
+
+  assert await SqlAlchemyBroadcastMessageRepository().mark_delete_refused(
+    cycle.id, refused_at=_now()
+  )
+
+  assert cycle.delete_first_refused_at == first
+
+
+async def test_recording_a_refusal_on_an_unknown_cycle_reports_failure(monkeypatch):
+  _patch_session(monkeypatch, [[]])
+
+  assert not await SqlAlchemyBroadcastMessageRepository().mark_delete_refused(
+    uuid.uuid4(), refused_at=_now()
+  )
+
+
+async def test_recording_a_refusal_survives_a_database_error(monkeypatch):
+  @contextlib.asynccontextmanager
+  async def broken():
+    raise RuntimeError("db down")
+    yield
+
+  monkeypatch.setattr(repositories.broadcast_message._session, "get_session", broken)
+
+  assert not await SqlAlchemyBroadcastMessageRepository().mark_delete_refused(
+    uuid.uuid4(), refused_at=_now()
+  )
+
+
+async def test_clearing_the_refusals_stops_every_give_up_clock(monkeypatch):
+  session = _patch_session(monkeypatch, [])
+
+  assert await SqlAlchemyBroadcastMessageRepository().clear_delete_refusals()
+
+  statement = session.statements[0].compile(dialect=postgresql.dialect())
+  sql = str(statement)
+  assert sql.startswith("UPDATE broadcast_messages SET ")
+  assert "delete_first_refused_at=" in sql
+  assert "WHERE broadcast_messages.delete_first_refused_at IS NOT NULL" in sql
+  assert statement.params["delete_first_refused_at"] is None
+
+
+async def test_clearing_the_refusals_survives_a_database_error(monkeypatch):
+  @contextlib.asynccontextmanager
+  async def broken():
+    raise RuntimeError("db down")
+    yield
+
+  monkeypatch.setattr(repositories.broadcast_message._session, "get_session", broken)
+
+  assert not await SqlAlchemyBroadcastMessageRepository().clear_delete_refusals()
+
+
+# ── Dispatcher ──────────────────────────────────────────────────────
+
+
+class _Telegram:
+  """Records every call; message ids count up from 101, notice ids from 501."""
+
+  def __init__(self, delete_outcomes: dict | None = None):
+    self.sent: list[tuple[str, str]] = []
+    self.edited: list[tuple[str, str, str]] = []
+    self.replied: list[tuple[str, str]] = []
+    self.deleted: list[tuple[str, str]] = []
+    self.photo_edits: list[str] = []
+    self.delete_outcomes = delete_outcomes or {}
+    self._message_id = 100
+    self._notice_id = 500
+
+  async def send_message(self, chat, text):
+    self.sent.append((chat.chat_id, text))
+    self._message_id += 1
+    return SendResult(SendOutcome.OK, str(self._message_id))
+
+  async def edit_message(self, chat, message_id, text):
+    self.edited.append((chat.chat_id, message_id, text))
+    return EditOutcome.OK
+
+  async def edit_photo(self, chat, message_id, png, caption):
+    self.photo_edits.append(message_id)
+    return EditOutcome.OK
+
+  async def send_reply(self, chat, reply_to_message_id, text):
+    self.replied.append((chat.chat_id, reply_to_message_id))
+    self._notice_id += 1
+    return SendResult(SendOutcome.OK, str(self._notice_id))
+
+  async def delete_message(self, chat, message_id):
+    self.deleted.append((chat.chat_id, message_id))
+    return self.delete_outcomes.get(message_id, DeleteOutcome.OK)
+
+
+class _Settings:
+  def __init__(self, **values):
+    self.values = dict(values)
+    self.fail = False
+
+  async def get(self, key):
+    return self.values.get(key)
+
+  async def get_strict(self, key):
+    if self.fail:
+      raise RuntimeError("db down")
+    return self.values.get(key)
+
+  async def get_many(self, keys):
+    return {key: value for key, value in self.values.items() if key in keys}
+
+
+@pytest.fixture
+def repo():
+  from tests.test_broadcast_service import FakeBroadcastRepository
+
+  return FakeBroadcastRepository()
+
+
+def _dispatcher(repo, *, settings_values=None, telegram=None, public=""):
+  channel = telegram or _Telegram()
+  values = {PUBLIC_BROADCAST_CHAT_IDS_KEY: public, **(settings_values or {})}
+  dispatcher = BroadcastDispatcher(
+    repository=repo,
+    setting_repository=_Settings(**values),
+    notifier=channel,
+    listener=SimpleNamespace(),
+    private_chat_ids=["-100"],
+  )
+  return dispatcher, channel
+
+
+async def _event(repo, action: SignalActionEnum, minute: int):
+  return await repo.record_event(
+    strategy="strat",
+    signal_uxid="9F2C4B7E18A3D605",
+    symbol="XAGUSD",
+    timeframe="15",
+    action=action,
+    event={**_ENTRY, "action": action.value, "timestamp": f"2026-01-01T00:{minute:02}"},
+  )
+
+
+async def _closed_cycle(repo, dispatcher):
+  """A cycle that opened, was delivered, then closed and was delivered again."""
+  cycle = await _event(repo, SignalActionEnum.LONG, 0)
+  cycle.expires_at = None
+  await dispatcher.dispatch(cycle.id)
+  cycle = await _event(repo, SignalActionEnum.TP2, 5)
+  cycle.expires_at = _future()
+  await dispatcher.dispatch(cycle.id)
+  return cycle
+
+
+async def test_the_close_edits_the_message_to_the_compact_body(repo):
+  dispatcher, telegram = _dispatcher(repo)
+
+  await _closed_cycle(repo, dispatcher)
+
+  assert telegram.edited == [
+    (
+      "-100",
+      "101",
+      "[CLOSED] TP2\n"
+      "XAGUSD · M15 · LONG\n"
+      "Entry 42.407 | SL 41.488 | TP — | TP1 — | TP2 44.233\n"
+      "Signal: 9F2C4B7E18A3D605",
+    )
+  ]
+
+
+async def test_the_reply_notice_of_the_close_is_remembered(repo):
+  dispatcher, _ = _dispatcher(repo)
+
+  cycle = await _closed_cycle(repo, dispatcher)
+
+  assert repo.chats[cycle.id]["-100"].notice_message_ids == ["501"]
+
+
+async def test_a_notifier_that_returns_no_reply_id_records_none(repo):
+  class Legacy(_Telegram):
+    send_reply = None
+
+    async def reply_message(self, chat, reply_to_message_id, text):
+      self.replied.append((chat.chat_id, reply_to_message_id))
+      return SendOutcome.OK
+
+  dispatcher, telegram = _dispatcher(repo, telegram=Legacy())
+
+  cycle = await _closed_cycle(repo, dispatcher)
+
+  assert telegram.replied == [("-100", "101")]
+  assert repo.chats[cycle.id]["-100"].notice_message_ids == []
+
+
+async def test_a_late_event_on_an_expired_cycle_posts_nothing_new(repo):
+  dispatcher, telegram = _dispatcher(repo)
+  cycle = await _closed_cycle(repo, dispatcher)
+  cycle.expires_at = _past()
+  replies = len(telegram.replied)
+
+  await _event(repo, SignalActionEnum.FLAT, 10)
+  await dispatcher.dispatch(cycle.id)
+
+  assert len(telegram.sent) == 1
+  assert len(telegram.replied) == replies
+  assert all(entry.status.value == "DELIVERED" for entry in repo.logs)
+
+
+async def test_a_close_that_had_not_landed_by_the_deadline_is_still_edited_in(repo):
+  """Or the message would keep saying RUNNING, for good if it cannot be deleted."""
+  dispatcher, telegram = _dispatcher(repo)
+  cycle = await _event(repo, SignalActionEnum.LONG, 0)
+  cycle.expires_at = None
+  await dispatcher.dispatch(cycle.id)
+
+  cycle = await _event(repo, SignalActionEnum.TP2, 5)
+  cycle.expires_at = _past()
+  await dispatcher.dispatch(cycle.id)
+
+  assert [(chat, message_id) for chat, message_id, _ in telegram.edited] == [
+    ("-100", "101")
+  ]
+  assert telegram.edited[0][2].startswith("[CLOSED] TP2\n")
+  assert telegram.replied == []
+  assert len(telegram.sent) == 1
+
+
+async def test_an_expired_cycle_is_not_posted_to_a_chat_without_a_message(repo):
+  dispatcher, telegram = _dispatcher(repo)
+  cycle = await _closed_cycle(repo, dispatcher)
+  cycle.expires_at = _past()
+  dispatcher, telegram = _dispatcher(repo, telegram=telegram, public="-200")
+
+  await _event(repo, SignalActionEnum.FLAT, 10)
+  await dispatcher.dispatch(cycle.id)
+
+  assert [chat for chat, _ in telegram.sent] == ["-100"]
+
+
+async def test_an_expired_message_found_missing_is_not_replaced(repo):
+  class Gone(_Telegram):
+    async def edit_message(self, chat, message_id, text):
+      return EditOutcome.MISSING
+
+  dispatcher, _ = _dispatcher(repo)
+  cycle = await _event(repo, SignalActionEnum.LONG, 0)
+  cycle.expires_at = None
+  await dispatcher.dispatch(cycle.id)
+
+  dispatcher, telegram = _dispatcher(repo, telegram=Gone())
+  cycle = await _event(repo, SignalActionEnum.TP2, 5)
+  cycle.expires_at = _past()
+  await dispatcher.dispatch(cycle.id)
+
+  assert telegram.sent == []
+  assert all(entry.status.value == "DELIVERED" for entry in repo.logs)
+
+
+async def test_an_expired_cycle_is_delivered_normally_while_the_feature_is_off(repo):
+  dispatcher, telegram = _dispatcher(
+    repo, settings_values={CLOSED_MESSAGE_EXPIRY_KEY: "0"}
+  )
+  cycle = await _closed_cycle(repo, dispatcher)
+  cycle.expires_at = _past()
+  edits = len(telegram.edited)
+
+  await _event(repo, SignalActionEnum.FLAT, 10)
+  await dispatcher.dispatch(cycle.id)
+
+  assert len(telegram.edited) == edits + 1
+
+
+async def _mark_deleted(repo, cycle) -> None:
+  """The private chat's message is gone, as the nightly job leaves it."""
+  assert await repo.mark_chat_deleted(
+    cycle.id, chat_id="-100", deleted_at=_now(), event_count=len(cycle.events)
+  )
+
+
+def _reopen(repo, cycle) -> None:
+  """A late holder takes the trade again, as ``_reopen_for_late_holder`` records."""
+  cycle.events = [
+    *cycle.events,
+    {"action": "LONG", "source": "WORKERS", "reopen": True, "status": "RUNNING"},
+  ]
+  cycle.status = BroadcastStatusEnum.RUNNING
+  cycle.expires_at = None
+  repo._append_log(cycle, "SIGNAL", {})
+
+
+async def test_a_deleted_chat_is_not_posted_to_again(repo):
+  dispatcher, telegram = _dispatcher(repo)
+  cycle = await _closed_cycle(repo, dispatcher)
+  await _mark_deleted(repo, cycle)
+
+  await _event(repo, SignalActionEnum.FLAT, 10)
+  await dispatcher.dispatch(cycle.id)
+
+  assert len(telegram.sent) == 1
+  assert repo.chats[cycle.id]["-100"].message_id is None
+
+
+async def test_a_chat_that_never_had_the_message_still_gets_the_closed_body(repo):
+  """Only a chat whose message was deleted is finished."""
+  dispatcher, telegram = _dispatcher(repo)
+  cycle = await _closed_cycle(repo, dispatcher)
+  await _mark_deleted(repo, cycle)
+  dispatcher, telegram = _dispatcher(repo, telegram=telegram, public="-200")
+
+  await _event(repo, SignalActionEnum.FLAT, 10)
+  await dispatcher.dispatch(cycle.id)
+
+  assert [chat for chat, _ in telegram.sent] == ["-100", "-200"]
+  assert telegram.sent[-1][1].startswith("[CLOSED] FLAT\n")
+
+
+async def test_a_reopened_cycle_gets_a_new_message(repo):
+  dispatcher, telegram = _dispatcher(repo)
+  cycle = await _closed_cycle(repo, dispatcher)
+  await _mark_deleted(repo, cycle)
+
+  _reopen(repo, cycle)
+  await dispatcher.dispatch(cycle.id)
+
+  assert len(telegram.sent) == 2
+  assert "RUNNING" in telegram.sent[-1][1]
+  chat = repo.chats[cycle.id]["-100"]
+  assert chat.message_id == "102"
+  assert chat.deleted_at is None
+
+
+async def test_a_trade_reopened_and_closed_again_before_delivery_is_posted(repo):
+  dispatcher, telegram = _dispatcher(repo)
+  cycle = await _closed_cycle(repo, dispatcher)
+  await _mark_deleted(repo, cycle)
+
+  _reopen(repo, cycle)
+  cycle = await _event(repo, SignalActionEnum.SL, 20)
+  cycle.expires_at = _future()
+  await dispatcher.dispatch(cycle.id)
+
+  assert len(telegram.sent) == 2
+  assert telegram.sent[-1][1].startswith("[CLOSED] SL\n")
+  assert repo.chats[cycle.id]["-100"].message_id == "102"
+
+
+async def test_the_close_is_posted_after_a_repost_telegram_never_answered(repo):
+  class RepostTimesOut(_Telegram):
+    async def send_message(self, chat, text):
+      result = await super().send_message(chat, text)
+      if len(self.sent) == 2:
+        return SendResult(SendOutcome.UNKNOWN, None)
+      return result
+
+  dispatcher, telegram = _dispatcher(repo, telegram=RepostTimesOut())
+  cycle = await _closed_cycle(repo, dispatcher)
+  await _mark_deleted(repo, cycle)
+
+  _reopen(repo, cycle)
+  await dispatcher.dispatch(cycle.id)
+  assert len(telegram.sent) == 2
+
+  cycle = await _event(repo, SignalActionEnum.SL, 20)
+  cycle.expires_at = _future()
+  await dispatcher.dispatch(cycle.id)
+
+  assert len(telegram.sent) == 3
+  assert telegram.sent[-1][1].startswith("[CLOSED] SL\n")
+
+
+async def test_a_reopen_the_chat_has_already_seen_does_not_bring_it_back(repo):
+  """Reopened, closed and deleted again: the second deletion is final too."""
+  dispatcher, telegram = _dispatcher(repo)
+  cycle = await _closed_cycle(repo, dispatcher)
+  _reopen(repo, cycle)
+  await dispatcher.dispatch(cycle.id)
+  cycle = await _event(repo, SignalActionEnum.SL, 20)
+  cycle.expires_at = _future()
+  await dispatcher.dispatch(cycle.id)
+  await _mark_deleted(repo, cycle)
+
+  await _event(repo, SignalActionEnum.FLAT, 30)
+  await dispatcher.dispatch(cycle.id)
+
+  assert len(telegram.sent) == 1
+  assert repo.chats[cycle.id]["-100"].message_id is None
+
+
+async def test_a_trade_reopened_while_silenced_is_posted_once_unsilenced(repo):
+  dispatcher, telegram = _dispatcher(repo)
+  cycle = await _closed_cycle(repo, dispatcher)
+  await _mark_deleted(repo, cycle)
+  _reopen(repo, cycle)
+
+  dispatcher._settings.values[SILENT_SIGNAL] = "1"
+  await dispatcher.dispatch(cycle.id)
+  assert repo.logs[-1].status.value == "PENDING"
+  assert len(telegram.sent) == 1
+
+  dispatcher._settings.values[SILENT_SIGNAL] = "0"
+  await dispatcher.sweep()
+
+  assert len(telegram.sent) == 2
+  assert "RUNNING" in telegram.sent[-1][1]
+
+
+async def test_a_deleted_chat_owes_nothing_while_silenced(repo):
+  """Without a reopen there is nothing to hold the entry for."""
+  dispatcher, _ = _dispatcher(repo)
+  cycle = await _closed_cycle(repo, dispatcher)
+  await _mark_deleted(repo, cycle)
+
+  await _event(repo, SignalActionEnum.FLAT, 10)
+  dispatcher._settings.values[SILENT_SIGNAL] = "1"
+  await dispatcher.dispatch(cycle.id)
+
+  assert repo.logs[-1].status.value == "DELIVERED"
+
+
+async def test_a_chart_is_not_attached_to_an_expired_cycle(repo, monkeypatch):
+  dispatcher, telegram = _dispatcher(repo)
+  cycle = await _closed_cycle(repo, dispatcher)
+  cycle.expires_at = _past()
+
+  async def find_cycle_id(**_):
+    return cycle.id
+
+  async def chart_state(view):
+    return SimpleNamespace(name="exit.png", png=b"png"), {}
+
+  monkeypatch.setattr(repo, "find_cycle_id", find_cycle_id, raising=False)
+  monkeypatch.setattr(dispatcher, "_charts_on", lambda: True)
+  monkeypatch.setattr(dispatcher, "_chart_state", chart_state)
+
+  assert await dispatcher.attach_chart(
+    symbol="XAGUSD", strategy="strat", signal_uxid="9F2C4B7E18A3D605"
+  )
+  assert telegram.photo_edits == []
+
+
+# ── Dispatcher: deleting an expired cycle ───────────────────────────
+
+
+async def _expired_cycle(repo, dispatcher):
+  cycle = await _closed_cycle(repo, dispatcher)
+  cycle.expires_at = _past()
+  return cycle
+
+
+async def test_deleting_takes_the_notices_and_the_message(repo):
+  dispatcher, telegram = _dispatcher(repo)
+  cycle = await _expired_cycle(repo, dispatcher)
+
+  assert await dispatcher.delete_expired_cycle(cycle.id) is DeleteOutcome.OK
+
+  assert telegram.deleted == [("-100", "501"), ("-100", "101")]
+  chat = repo.chats[cycle.id]["-100"]
+  assert chat.message_id is None
+  assert chat.notice_message_ids == []
+  assert chat.deleted_at is not None
+  assert getattr(cycle, "delete_first_refused_at", None) is None
+
+
+async def test_deleting_covers_every_chat_of_the_cycle(repo):
+  dispatcher, telegram = _dispatcher(repo, public="-200")
+  cycle = await _expired_cycle(repo, dispatcher)
+  # The public chat has been taken out of the settings since.
+  dispatcher, telegram = _dispatcher(repo, telegram=telegram)
+
+  assert await dispatcher.delete_expired_cycle(cycle.id) is DeleteOutcome.OK
+
+  assert {chat for chat, _ in telegram.deleted} == {"-100", "-200"}
+
+
+async def test_deleting_from_a_topic_addresses_its_group(repo):
+  dispatcher, telegram = _dispatcher(repo)
+  cycle = await _expired_cycle(repo, dispatcher)
+  row = repo.chats[cycle.id].pop("-100")
+  row.chat_id = "-100_42"
+  repo.chats[cycle.id]["-100_42"] = row
+
+  assert await dispatcher.delete_expired_cycle(cycle.id) is DeleteOutcome.OK
+
+  assert {chat for chat, _ in telegram.deleted} == {"-100"}
+
+
+async def test_a_message_already_gone_counts_as_deleted(repo):
+  telegram = _Telegram(delete_outcomes={"101": DeleteOutcome.MISSING})
+  dispatcher, _ = _dispatcher(repo, telegram=telegram)
+  cycle = await _expired_cycle(repo, dispatcher)
+
+  assert await dispatcher.delete_expired_cycle(cycle.id) is DeleteOutcome.OK
+
+  assert repo.chats[cycle.id]["-100"].deleted_at is not None
+
+
+async def test_a_refused_message_leaves_the_chat_for_another_night(repo):
+  telegram = _Telegram(delete_outcomes={"101": DeleteOutcome.REFUSED})
+  dispatcher, _ = _dispatcher(repo, telegram=telegram)
+  cycle = await _expired_cycle(repo, dispatcher)
+
+  assert await dispatcher.delete_expired_cycle(cycle.id) is DeleteOutcome.REFUSED
+
+  chat = repo.chats[cycle.id]["-100"]
+  assert chat.message_id == "101"
+  assert chat.deleted_at is None
+  assert cycle.delete_first_refused_at is not None
+
+
+async def test_a_refused_notice_does_not_keep_the_deleted_message_on_the_row(repo):
+  telegram = _Telegram(delete_outcomes={"501": DeleteOutcome.REFUSED})
+  dispatcher, _ = _dispatcher(repo, telegram=telegram)
+  cycle = await _expired_cycle(repo, dispatcher)
+
+  assert await dispatcher.delete_expired_cycle(cycle.id) is DeleteOutcome.REFUSED
+
+  # A refusal is about that one message; the rest is still tried.
+  assert telegram.deleted == [("-100", "501"), ("-100", "101")]
+  chat = repo.chats[cycle.id]["-100"]
+  assert chat.message_id is None
+  assert chat.deleted_at is not None
+  assert chat.notice_message_ids == ["501"]
+  assert cycle.delete_first_refused_at is not None
+
+  # The next night asks for the notice alone.
+  telegram.deleted.clear()
+  telegram.delete_outcomes = {}
+  assert await dispatcher.delete_expired_cycle(cycle.id) is DeleteOutcome.OK
+  assert telegram.deleted == [("-100", "501")]
+  assert chat.notice_message_ids == []
+
+
+async def test_a_delete_that_landed_without_an_answer_is_not_posted_again(repo):
+  class AnswerLost(_Telegram):
+    async def delete_message(self, chat, message_id):
+      outcome = await super().delete_message(chat, message_id)
+      return DeleteOutcome.FAILED if message_id == "101" else outcome
+
+    async def edit_message(self, chat, message_id, text):
+      if (chat.chat_id, message_id) in self.deleted:
+        return EditOutcome.MISSING
+      return await super().edit_message(chat, message_id, text)
+
+  telegram = AnswerLost()
+  dispatcher, _ = _dispatcher(repo, telegram=telegram)
+  cycle = await _expired_cycle(repo, dispatcher)
+  assert await dispatcher.delete_expired_cycle(cycle.id) is DeleteOutcome.FAILED
+  assert repo.chats[cycle.id]["-100"].message_id == "101"
+
+  # Switched off, so the deadline alone stands between the edit and a re-send.
+  dispatcher._settings.values[CLOSED_MESSAGE_EXPIRY_KEY] = "0"
+  await _event(repo, SignalActionEnum.FLAT, 30)
+  await dispatcher.dispatch(cycle.id)
+
+  assert len(telegram.sent) == 1
+  assert all(entry.status.value == "DELIVERED" for entry in repo.logs)
+
+
+async def test_a_missing_message_is_still_replaced_before_the_deadline(repo):
+  class Gone(_Telegram):
+    async def edit_message(self, chat, message_id, text):
+      return EditOutcome.MISSING
+
+  dispatcher, _ = _dispatcher(repo)
+  cycle = await _closed_cycle(repo, dispatcher)
+
+  dispatcher, telegram = _dispatcher(repo, telegram=Gone())
+  await _event(repo, SignalActionEnum.FLAT, 30)
+  await dispatcher.dispatch(cycle.id)
+
+  assert len(telegram.sent) == 1
+
+
+async def test_a_half_deleted_closed_trade_is_not_posted_again(repo):
+  class MessageGone(_Telegram):
+    async def edit_message(self, chat, message_id, text):
+      if ("-100", message_id) in self.deleted:
+        return EditOutcome.MISSING
+      return await super().edit_message(chat, message_id, text)
+
+  telegram = MessageGone(delete_outcomes={"501": DeleteOutcome.REFUSED})
+  dispatcher, _ = _dispatcher(repo, telegram=telegram)
+  cycle = await _expired_cycle(repo, dispatcher)
+  await dispatcher.delete_expired_cycle(cycle.id)
+
+  # Switched off, so nothing but the chat row stands in the way of a re-send.
+  dispatcher._settings.values[CLOSED_MESSAGE_EXPIRY_KEY] = "0"
+  await _event(repo, SignalActionEnum.FLAT, 30)
+  await dispatcher.dispatch(cycle.id)
+
+  assert len(telegram.sent) == 1
+
+
+async def test_a_failed_delete_ends_the_chats_turn(repo):
+  telegram = _Telegram(delete_outcomes={"501": DeleteOutcome.FAILED})
+  dispatcher, _ = _dispatcher(repo, telegram=telegram)
+  cycle = await _expired_cycle(repo, dispatcher)
+
+  assert await dispatcher.delete_expired_cycle(cycle.id) is DeleteOutcome.FAILED
+
+  assert telegram.deleted == [("-100", "501")]
+  # A timeout or a rate limit is no reason to start counting towards giving up.
+  assert getattr(cycle, "delete_first_refused_at", None) is None
+
+
+async def test_one_chat_failing_does_not_keep_the_other(repo):
+  dispatcher, telegram = _dispatcher(repo, public="-200")
+  cycle = await _expired_cycle(repo, dispatcher)
+  private = repo.chats[cycle.id]["-100"]
+  telegram.delete_outcomes = {
+    message_id: DeleteOutcome.FAILED for message_id in private.notice_message_ids
+  }
+  public = repo.chats[cycle.id]["-200"]
+  public.message_id = "900"
+  public.notice_message_ids = ["901"]
+
+  assert await dispatcher.delete_expired_cycle(cycle.id) is DeleteOutcome.FAILED
+
+  assert public.deleted_at is not None
+  assert private.deleted_at is None
+
+
+async def test_a_failure_outranks_a_refusal_in_another_chat(repo):
+  dispatcher, telegram = _dispatcher(repo, public="-200")
+  cycle = await _expired_cycle(repo, dispatcher)
+  private, public = repo.chats[cycle.id]["-100"], repo.chats[cycle.id]["-200"]
+  private.message_id, private.notice_message_ids = "800", []
+  public.message_id, public.notice_message_ids = "900", []
+  telegram.delete_outcomes = {
+    "800": DeleteOutcome.FAILED,
+    "900": DeleteOutcome.REFUSED,
+  }
+
+  assert await dispatcher.delete_expired_cycle(cycle.id) is DeleteOutcome.FAILED
+
+
+async def test_a_row_that_could_not_be_marked_is_retried(repo, monkeypatch):
+  dispatcher, _ = _dispatcher(repo)
+  cycle = await _expired_cycle(repo, dispatcher)
+
+  async def cannot_mark(*_, **__):
+    return False
+
+  monkeypatch.setattr(repo, "mark_chat_deleted", cannot_mark)
+
+  assert await dispatcher.delete_expired_cycle(cycle.id) is DeleteOutcome.FAILED
+
+
+async def test_a_cycle_reopened_since_it_was_listed_is_left_alone(repo):
+  dispatcher, telegram = _dispatcher(repo)
+  cycle = await _expired_cycle(repo, dispatcher)
+  cycle.status = BroadcastStatusEnum.RUNNING
+  cycle.expires_at = None
+
+  assert await dispatcher.delete_expired_cycle(cycle.id) is DeleteOutcome.OK
+
+  assert telegram.deleted == []
+
+
+async def test_a_cycle_reopened_halfway_keeps_its_other_messages(repo):
+  class Reopening(_Telegram):
+    async def delete_message(self, chat, message_id):
+      outcome = await super().delete_message(chat, message_id)
+      cycle.status = BroadcastStatusEnum.RUNNING
+      cycle.expires_at = None
+      return outcome
+
+  dispatcher, _ = _dispatcher(repo, public="-200")
+  cycle = await _expired_cycle(repo, dispatcher)
+  dispatcher, telegram = _dispatcher(repo, telegram=Reopening())
+
+  await dispatcher.delete_expired_cycle(cycle.id)
+
+  assert len({chat for chat, _ in telegram.deleted}) == 1
+
+
+async def test_a_cycle_that_cannot_be_loaded_is_retried(repo):
+  dispatcher, telegram = _dispatcher(repo)
+
+  outcome = await dispatcher.delete_expired_cycle(uuid.uuid4())
+
+  assert outcome is DeleteOutcome.FAILED
+  assert telegram.deleted == []
+
+
+async def test_deletion_waits_for_a_delivery_of_the_same_cycle(repo):
+  dispatcher, telegram = _dispatcher(repo)
+  cycle = await _expired_cycle(repo, dispatcher)
+
+  async with dispatcher._cycle_lock(cycle.id):
+    deletion = asyncio.create_task(dispatcher.delete_expired_cycle(cycle.id))
+    for _ in range(5):
+      await asyncio.sleep(0)
+    assert telegram.deleted == []
+
+  assert await deletion is DeleteOutcome.OK
+
+
+async def test_deletion_paces_its_calls_without_holding_the_cycle_lock(
+  repo, monkeypatch
+):
+  dispatcher, _ = _dispatcher(repo, public="-200")
+  cycle = await _expired_cycle(repo, dispatcher)
+  private, public = repo.chats[cycle.id]["-100"], repo.chats[cycle.id]["-200"]
+  private.message_id, private.notice_message_ids = "800", ["801"]
+  public.message_id, public.notice_message_ids = "900", []
+  pauses: list[tuple[float, bool]] = []
+
+  async def fake_sleep(seconds):
+    pauses.append((seconds, str(cycle.id) in dispatcher._locks))
+
+  monkeypatch.setattr(bs.asyncio, "sleep", fake_sleep)
+
+  await dispatcher.delete_expired_cycle(cycle.id, pause_seconds=1.5)
+
+  assert sorted(pauses) == [(1.5, False), (3.0, False)]
+
+
+# ── Notifier: deleteMessage ─────────────────────────────────────────
+
+
+def _http(monkeypatch, *, status: int = 200, json_body=None, raises=None) -> list:
+  calls: list[tuple[str, dict]] = []
+
+  def handler(request: httpx.Request) -> httpx.Response:
+    import json
+
+    calls.append((str(request.url), json.loads(request.content)))
+    if raises is not None:
+      raise raises
+    return httpx.Response(status, json=json_body if json_body is not None else {})
+
+  real_client = httpx.AsyncClient
+  monkeypatch.setattr(
+    httpx,
+    "AsyncClient",
+    lambda **_: real_client(transport=httpx.MockTransport(handler)),
+  )
+  return calls
+
+
+@pytest.fixture
+def notifier(monkeypatch) -> BroadcastNotifier:
+  monkeypatch.setattr(ns.settings.telegram, "ENABLED", True)
+  monkeypatch.setattr(ns.settings.telegram, "BOT_TOKEN", "tok")
+  return BroadcastNotifier()
+
+
+async def test_delete_message_calls_the_bot_api(monkeypatch, notifier):
+  calls = _http(monkeypatch, json_body={"ok": True, "result": True})
+
+  outcome = await notifier.delete_message(ChatTarget("-100111", 42), "7")
+
+  assert outcome is DeleteOutcome.OK
+  assert calls == [
+    (
+      "https://api.telegram.org/bottok/deleteMessage",
+      {"chat_id": "-100111", "message_id": "7"},
+    )
+  ]
+
+
+@pytest.mark.parametrize(
+  ("status", "description", "expected"),
+  [
+    (400, "Bad Request: message to delete not found", DeleteOutcome.MISSING),
+    (400, "Bad Request: MESSAGE_ID_INVALID", DeleteOutcome.MISSING),
+    (400, "Bad Request: message can't be deleted", DeleteOutcome.REFUSED),
+    (400, "Bad Request: chat not found", DeleteOutcome.REFUSED),
+    (403, "Forbidden: bot was kicked from the channel chat", DeleteOutcome.REFUSED),
+    (429, "Too Many Requests: retry after 5", DeleteOutcome.FAILED),
+    (502, "Bad Gateway", DeleteOutcome.FAILED),
+  ],
+)
+async def test_delete_message_classifies_telegrams_answer(
+  monkeypatch, notifier, status, description, expected
+):
+  _http(monkeypatch, status=status, json_body={"ok": False, "description": description})
+
+  assert await notifier.delete_message(ChatTarget("-100111"), "7") is expected
+
+
+@pytest.mark.parametrize(("status", "level"), [(403, "WARNING"), (502, "ERROR")])
+async def test_only_a_delete_that_failed_is_logged_as_an_error(
+  monkeypatch, notifier, status, level
+):
+  _http(monkeypatch, status=status, json_body={"ok": False})
+  levels: list[int] = []
+  monkeypatch.setattr(ns.logger, "log", lambda value, *_, **__: levels.append(value))
+
+  await notifier.delete_message(ChatTarget("-100111"), "7")
+
+  assert levels == [getattr(logging, level)]
+
+
+async def test_a_delete_that_timed_out_is_failed(monkeypatch, notifier):
+  _http(monkeypatch, raises=httpx.ReadTimeout("slow"))
+
+  outcome = await notifier.delete_message(ChatTarget("-100111"), "7")
+
+  assert outcome is DeleteOutcome.FAILED
+
+
+async def test_a_429_on_a_delete_opens_the_chats_cooldown(monkeypatch, notifier):
+  calls = _http(
+    monkeypatch, status=429, json_body={"ok": False, "parameters": {"retry_after": 30}}
+  )
+  target = ChatTarget("-100111")
+
+  await notifier.delete_message(target, "7")
+  assert notifier.cooldown_remaining(target) > 0
+
+  assert await notifier.delete_message(target, "8") is DeleteOutcome.FAILED
+  assert len(calls) == 1
+
+
+async def test_nothing_is_deleted_while_telegram_is_disabled(monkeypatch, notifier):
+  calls = _http(monkeypatch)
+  notifier.enabled = False
+
+  outcome = await notifier.delete_message(ChatTarget("-100111"), "7")
+
+  assert outcome is DeleteOutcome.FAILED
+  assert calls == []
+
+
+async def test_send_reply_hands_back_the_notices_id(monkeypatch, notifier):
+  _http(monkeypatch, json_body={"ok": True, "result": {"message_id": 4242}})
+
+  result = await notifier.send_reply(ChatTarget("-100111"), "42", "TP2")
+
+  assert result == SendResult(SendOutcome.OK, "4242")
+
+
+async def test_send_reply_without_an_id_is_still_ok(monkeypatch, notifier):
+  _http(monkeypatch, json_body={"ok": True})
+
+  result = await notifier.send_reply(ChatTarget("-100111"), "42", "TP2")
+
+  assert result == SendResult(SendOutcome.OK, None)
+
+
+# ── The nightly job ─────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+  ("now", "offset", "expected"),
+  [
+    # 10:00 UTC is 17:00 in UTC+7: the next local midnight is 17:00 UTC.
+    ("2026-03-10T10:00", 7, "2026-03-10T17:00"),
+    # 18:00 UTC is already 01:00 the next day in UTC+7.
+    ("2026-03-10T18:00", 7, "2026-03-11T17:00"),
+    # Exactly midnight schedules the following one.
+    ("2026-03-10T17:00", 7, "2026-03-11T17:00"),
+    ("2026-03-10T10:00", 0, "2026-03-11T00:00"),
+    ("2026-03-10T03:00", -5, "2026-03-10T05:00"),
+    ("2026-03-10T18:00", 5.5, "2026-03-10T18:30"),
+    ("2026-12-31T20:00", 7, "2027-01-01T17:00"),
+  ],
+)
+def test_next_midnight_is_in_the_notification_timezone(now, offset, expected):
+  def utc(value: str) -> datetime:
+    return datetime.fromisoformat(value).replace(tzinfo=timezone.utc)
+
+  assert next_midnight(utc(now), offset) == utc(expected)
+
+
+class _ExpiredCycles:
+  def __init__(self, ids):
+    self.ids = list(ids)
+    self.queries: list[tuple[datetime, datetime]] = []
+    self.clears = 0
+
+  async def list_expired_cycle_ids(self, *, now, give_up_before):
+    self.queries.append((now, give_up_before))
+    return list(self.ids)
+
+  async def clear_delete_refusals(self):
+    self.clears += 1
+    return True
+
+
+class _Deleter:
+  def __init__(self, outcomes: dict | None = None, fail: set | None = None):
+    self.calls: list[uuid.UUID] = []
+    self.outcomes = outcomes or {}
+    self.fail = fail or set()
+
+  async def delete_expired_cycle(self, cycle_id, *, pause_seconds=0.0, refusals=None):
+    self.calls.append(cycle_id)
+    if cycle_id in self.fail:
+      raise RuntimeError("boom")
+    outcome = self.outcomes.get(cycle_id, DeleteOutcome.OK)
+    if outcome is DeleteOutcome.REFUSED and refusals is not None:
+      refusals.add(cycle_id)
+    return outcome
+
+
+@pytest.fixture
+def telegram_on(monkeypatch):
+  monkeypatch.setattr(job_module.settings.telegram, "ENABLED", True)
+
+
+def _job(cycles, deleter, settings_repo=None, **kwargs) -> BroadcastExpiryJob:
+  return BroadcastExpiryJob(
+    repository=cycles,
+    setting_repository=settings_repo or _Settings(),
+    dispatcher=deleter,
+    pause_seconds=0,
+    pass_gap_seconds=0.001,
+    **kwargs,
+  )
+
+
+async def test_a_run_deletes_every_due_cycle(telegram_on):
+  ids = [uuid.uuid4(), uuid.uuid4()]
+  cycles, deleter = _ExpiredCycles(ids), _Deleter()
+  now = _now()
+
+  left = await _job(cycles, deleter, clock=lambda: now).run_once()
+
+  assert left == 0
+  assert deleter.calls == ids
+  assert cycles.queries == [(now, now - timedelta(days=14))]
+  assert cycles.clears == 0
+
+
+async def test_a_run_counts_what_is_worth_another_pass(telegram_on):
+  stuck, broken, denied, fine = (uuid.uuid4() for _ in range(4))
+  deleter = _Deleter(
+    outcomes={stuck: DeleteOutcome.FAILED, denied: DeleteOutcome.REFUSED},
+    fail={broken},
+  )
+  refused: set[uuid.UUID] = set()
+
+  cycles = _ExpiredCycles([stuck, broken, denied, fine])
+  left = await _job(cycles, deleter).run_once(refused)
+
+  assert left == 2
+  assert refused == {denied}
+  assert deleter.calls == [stuck, broken, denied, fine]
+
+
+async def test_a_refused_cycle_sits_out_the_rest_of_the_night(telegram_on):
+  stuck, denied = uuid.uuid4(), uuid.uuid4()
+  deleter = _Deleter(
+    outcomes={stuck: DeleteOutcome.FAILED, denied: DeleteOutcome.REFUSED}
+  )
+
+  await _job(_ExpiredCycles([stuck, denied]), deleter).run_night()
+
+  assert deleter.calls.count(denied) == 1
+  assert deleter.calls.count(stuck) == job_module.PASSES_PER_NIGHT
+
+
+async def test_a_night_with_refusals_is_reported_to_the_operator(
+  telegram_on, monkeypatch
+):
+  """ERROR is the only level forwarded to the Telegram log chat."""
+  errors: list[tuple] = []
+  monkeypatch.setattr(job_module.log, "error", lambda *args, **_: errors.append(args))
+  denied, stuck = uuid.uuid4(), uuid.uuid4()
+  deleter = _Deleter(
+    outcomes={denied: DeleteOutcome.REFUSED, stuck: DeleteOutcome.FAILED}
+  )
+
+  await _job(_ExpiredCycles([denied, stuck]), deleter).run_night()
+
+  # Once for the night, not once per pass.
+  assert len(errors) == 1
+  assert errors[0][1:] == (1, 14)
+
+
+async def test_a_refusal_is_reported_when_another_chat_of_the_trade_times_out(
+  repo, telegram_on, monkeypatch
+):
+  errors: list[tuple] = []
+  monkeypatch.setattr(job_module.log, "error", lambda *args, **_: errors.append(args))
+  # 101 is the private chat's message, 102 the public one's.
+  telegram = _Telegram(
+    delete_outcomes={"101": DeleteOutcome.FAILED, "102": DeleteOutcome.REFUSED}
+  )
+  dispatcher, _ = _dispatcher(repo, telegram=telegram, public="-200")
+  cycle = await _expired_cycle(repo, dispatcher)
+
+  await _job(_ExpiredCycles([cycle.id]), dispatcher).run_night()
+
+  assert ("-200", "102") in telegram.deleted
+  assert len(errors) == 1
+  assert errors[0][1:] == (1, 14)
+
+
+async def test_a_night_without_refusals_reports_nothing(telegram_on, monkeypatch):
+  errors: list[tuple] = []
+  monkeypatch.setattr(job_module.log, "error", lambda *args, **_: errors.append(args))
+  deleter = _Deleter()
+
+  await _job(_ExpiredCycles([uuid.uuid4()]), deleter).run_night()
+
+  assert errors == []
+
+
+async def test_a_disabled_feature_deletes_nothing(telegram_on):
+  cycles, deleter = _ExpiredCycles([uuid.uuid4()]), _Deleter()
+  settings_repo = _Settings(**{CLOSED_MESSAGE_EXPIRY_KEY: "0"})
+
+  assert await _job(cycles, deleter, settings_repo).run_once() == 0
+
+  assert cycles.queries == []
+  assert deleter.calls == []
+  # Days spent switched off do not count towards giving up on a refused message.
+  assert cycles.clears == 1
+
+
+async def test_nothing_runs_while_telegram_is_disabled(monkeypatch):
+  monkeypatch.setattr(job_module.settings.telegram, "ENABLED", False)
+  cycles, deleter = _ExpiredCycles([uuid.uuid4()]), _Deleter()
+
+  assert await _job(cycles, deleter).run_once() == 0
+
+  assert cycles.queries == []
+  assert cycles.clears == 1
+
+
+async def test_an_unreadable_switch_deletes_nothing(telegram_on):
+  cycles, deleter = _ExpiredCycles([uuid.uuid4()]), _Deleter()
+  settings_repo = _Settings()
+  settings_repo.fail = True
+
+  with pytest.raises(RuntimeError, match="db down"):
+    await _job(cycles, deleter, settings_repo).run_once()
+
+  assert deleter.calls == []
+
+
+async def test_switching_the_feature_off_stops_a_run_in_progress(telegram_on):
+  settings_repo = _Settings()
+
+  class SwitchingOff(_Deleter):
+    async def delete_expired_cycle(self, cycle_id, **options):
+      settings_repo.values[CLOSED_MESSAGE_EXPIRY_KEY] = "0"
+      return await super().delete_expired_cycle(cycle_id, **options)
+
+  deleter = SwitchingOff()
+  ids = [uuid.uuid4(), uuid.uuid4()]
+
+  await _job(_ExpiredCycles(ids), deleter, settings_repo).run_once()
+
+  assert deleter.calls == ids[:1]
+
+
+async def test_a_night_stops_after_the_pass_that_finishes(telegram_on, monkeypatch):
+  job = _job(_ExpiredCycles([]), _Deleter())
+  left = iter([2, 0, 5])
+  passes: list[int] = []
+
+  async def run_once(refused, reported):
+    passes.append(next(left))
+    return passes[-1]
+
+  monkeypatch.setattr(job, "run_once", run_once)
+
+  await job.run_night()
+
+  assert passes == [2, 0]
+
+
+async def test_a_night_gives_up_after_its_passes(telegram_on, monkeypatch):
+  job = _job(_ExpiredCycles([]), _Deleter())
+  passes: list[int] = []
+
+  async def run_once(refused, reported):
+    passes.append(1)
+    return 1
+
+  monkeypatch.setattr(job, "run_once", run_once)
+
+  await job.run_night()
+
+  assert len(passes) == job_module.PASSES_PER_NIGHT
+
+
+class _Clock:
+  def __init__(self, now: datetime):
+    self.now = now
+
+  def __call__(self) -> datetime:
+    return self.now
+
+
+async def test_the_loop_runs_at_midnight_and_not_before(monkeypatch):
+  clock = _Clock(datetime(2026, 3, 10, 16, 0, tzinfo=timezone.utc))
+  settings_repo = _Settings(**{NOTIFICATION_TIMEZONE_KEY: "7"})
+  job = _job(_ExpiredCycles([]), _Deleter(), settings_repo, clock=clock)
+  runs: list[datetime] = []
+  sleeps: list[float] = []
+
+  async def run_night():
+    runs.append(clock.now)
+
+  async def sleep(seconds):
+    sleeps.append(seconds)
+    clock.now += timedelta(seconds=seconds)
+    # Stop once a full day has been walked past the first midnight.
+    if clock.now > datetime(2026, 3, 11, 16, 0, tzinfo=timezone.utc):
+      job._stop.set()
+      return True
+    return False
+
+  monkeypatch.setattr(job, "run_night", run_night)
+  monkeypatch.setattr(job, "_sleep", sleep)
+
+  await job._run()
+
+  assert runs == [datetime(2026, 3, 10, 17, 0, tzinfo=timezone.utc)]
+  assert max(sleeps) <= job_module.RECHECK_SECONDS
+
+
+async def test_the_loop_follows_a_changed_timezone(monkeypatch):
+  clock = _Clock(datetime(2026, 3, 10, 10, 0, tzinfo=timezone.utc))
+  settings_repo = _Settings(**{NOTIFICATION_TIMEZONE_KEY: "7"})
+  job = _job(_ExpiredCycles([]), _Deleter(), settings_repo, clock=clock)
+  runs: list[datetime] = []
+
+  async def run_night():
+    runs.append(clock.now)
+    job._stop.set()
+
+  async def sleep(seconds):
+    clock.now += timedelta(seconds=seconds)
+    settings_repo.values[NOTIFICATION_TIMEZONE_KEY] = "0"
+    return False
+
+  monkeypatch.setattr(job, "run_night", run_night)
+  monkeypatch.setattr(job, "_sleep", sleep)
+
+  await job._run()
+
+  # 00:00 UTC, not the 17:00 UTC the timezone at startup pointed at.
+  assert len(runs) == 1
+  assert (runs[0].hour, runs[0].day) == (0, 11)
+
+
+async def test_a_timezone_change_past_the_new_midnight_still_runs_tonight(
+  monkeypatch,
+):
+  clock = _Clock(datetime(2026, 3, 10, 10, 0, tzinfo=timezone.utc))
+  settings_repo = _Settings(**{NOTIFICATION_TIMEZONE_KEY: "7"})
+  job = _job(_ExpiredCycles([]), _Deleter(), settings_repo, clock=clock)
+  runs: list[datetime] = []
+  change_at = datetime(2026, 3, 10, 16, 30, tzinfo=timezone.utc)
+
+  async def run_night():
+    runs.append(clock.now)
+    job._stop.set()
+
+  async def sleep(seconds):
+    clock.now += timedelta(seconds=seconds)
+    if clock.now >= change_at:
+      # 23:30 in UTC+7, and already 00:30 in UTC+8.
+      settings_repo.values[NOTIFICATION_TIMEZONE_KEY] = "8"
+    return False
+
+  monkeypatch.setattr(job, "run_night", run_night)
+  monkeypatch.setattr(job, "_sleep", sleep)
+
+  await job._run()
+
+  assert runs == [change_at]
+
+
+async def test_a_night_that_failed_is_tried_again(monkeypatch):
+  clock = _Clock(datetime(2026, 3, 10, 16, 59, tzinfo=timezone.utc))
+  settings_repo = _Settings(**{NOTIFICATION_TIMEZONE_KEY: "7"})
+  job = _job(_ExpiredCycles([]), _Deleter(), settings_repo, clock=clock)
+  runs: list[datetime] = []
+
+  async def run_night():
+    runs.append(clock.now)
+    if len(runs) == 1:
+      raise RuntimeError("db down")
+    job._stop.set()
+
+  async def sleep(seconds):
+    clock.now += timedelta(seconds=seconds)
+    return False
+
+  monkeypatch.setattr(job, "run_night", run_night)
+  monkeypatch.setattr(job, "_sleep", sleep)
+
+  await job._run()
+
+  assert runs == [
+    datetime(2026, 3, 10, 17, 0, tzinfo=timezone.utc),
+    datetime(2026, 3, 10, 17, 10, tzinfo=timezone.utc),
+  ]
+
+
+async def test_stop_cancels_a_deletion_that_does_not_finish(telegram_on):
+  started = asyncio.Event()
+
+  class Stuck(_Deleter):
+    async def delete_expired_cycle(self, cycle_id, **options):
+      started.set()
+      await asyncio.Event().wait()
+
+  times = iter([datetime(2026, 3, 10, 16, 59, tzinfo=timezone.utc)])
+
+  def clock() -> datetime:
+    return next(times, datetime(2026, 3, 10, 17, 1, tzinfo=timezone.utc))
+
+  job = _job(
+    _ExpiredCycles([uuid.uuid4()]), Stuck(), clock=clock, stop_timeout_seconds=0.05
+  )
+  await job.start()
+  await asyncio.wait_for(started.wait(), timeout=5)
+
+  await asyncio.wait_for(job.stop(), timeout=2)
+
+  assert job._task is None
+
+
+async def test_stop_ends_a_job_that_is_waiting_for_midnight():
+  job = _job(_ExpiredCycles([]), _Deleter())
+
+  await job.start()
+  await asyncio.sleep(0)
+  await asyncio.wait_for(job.stop(), timeout=1)
+
+  assert job._task is None

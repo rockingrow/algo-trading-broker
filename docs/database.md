@@ -278,6 +278,8 @@ position on the same symbol.
 | `public_broadcast_chat_ids` | `""` | `POST` / `GET /admin/settings/public-broadcast-chat-ids` | Comma-separated chat ids (with the same topic suffix syntax as `TELEGRAM_PRIVATE_BROADCAST_CHAT_IDS`) that receive the **public** signal-cycle broadcast — the bare price/level/timeline copy, without strategy internals or the worker execution table. Editable at runtime from the admin API and the bot's `/admin_public_chats` command; empty turns the public broadcast off. |
 | `private_broadcast_reply_notify` | `"1"` (unset = enabled) | `POST` / `GET /admin/settings/private-reply-notify` | Whether the **private** broadcast posts a reply notice under the cycle's message on each new action (see "Broadcast update notices" above). `"0"` silences the reply only — the message itself keeps being edited in place. Bot: `/admin_private_reply_notify [enable\|disable]`. |
 | `public_broadcast_reply_notify` | `"1"` (unset = enabled) | `POST` / `GET /admin/settings/public-reply-notify` | Same as above, for the **public** broadcast. Bot: `/admin_public_reply_notify [enable\|disable]`. |
+| `broadcast_closed_message_expiry` | `"1"` (unset = enabled) | `POST` / `GET /admin/settings/closed-message-expiry` | Whether a closed trade's broadcast message is cut down to the compact closed body and deleted once its time to live has passed — see [Closed messages expire](telegram.md#closed-messages-expire). Bot: `/admin_closed_expiry [enable\|disable]`. |
+| `broadcast_closed_message_ttl_seconds` | unset (= `BROADCAST_CLOSED_MESSAGE_TTL_SECONDS`, `259200`) | `POST` / `GET /admin/settings/closed-message-ttl` | Seconds between a trade closing and its broadcast message becoming due for deletion. Read when a trade closes. Bot: `/admin_closed_ttl [seconds]`. |
 | `max_retry_timeout` | `"60"` | — (edit directly) | Seconds of history included in the `retry_signals` replay sent to a freshly-connected worker |
 | `max_open_orders` | `"5"` (unset = `5`) | `POST` / `GET /admin/settings/max-open-orders` | Broker-wide cap on concurrently open positions, inherited by every account whose `accounts.settings` carries no `max_open_orders` of its own. `"0"` disables the cap. Resolved per account and sent in the `settings` block of each `WORKER_CONNECTED_ACK`, and pushed live as `SYSTEM.WORKER_SETTINGS_UPDATE`. Bot: `/admin_max_orders`. |
 
@@ -301,6 +303,8 @@ one message per action.
 | `events` | JSONB | Ordered list of stored action events — action, price/qty/levels, timestamp, attempt number, indicator/input dumps. An operator FLAT appends `{"action": "FLAT", "source": "ADMIN", "signal_id": null, ...}` with no levels (see [What closes a cycle](telegram.md#what-closes-a-cycle)) |
 | `last_seq` | Integer | Sequence number of the most recent write-log entry against this cycle (see below) |
 | `last_broadcast_at` | DateTime (Nullable) | Timestamp of the last successful dispatcher run for this cycle |
+| `expires_at` | DateTime (Nullable) | When the closed cycle's Telegram messages are due for deletion. Stamped in the transaction that closes the cycle, cleared if the cycle is reopened. `NULL` means never: still open, closed while the feature was off, or closed before the column existed. Indexed where set — see [Closed messages expire](telegram.md#closed-messages-expire) |
+| `delete_first_refused_at` | DateTime (Nullable) | When Telegram first refused to delete one of the cycle's messages. The deletion job stops trying 14 days after it. `NULL` until a refusal, and again after a reopen, after the trade's next close, and after a nightly run that finds the feature switched off |
 | `createdAt` / `updatedAt` | DateTime | Record insertion / last-update times |
 
 **Unique constraint:** `(symbol, strategy, signal_uxid)` — the cycle key. The
@@ -329,6 +333,8 @@ public copy is the bare price/level/timeline body only).
 | `message` | Text (Nullable) | Last body actually delivered to this chat — kept so the dispatcher can skip a no-op edit |
 | `delivered_seq` | Integer | Highest `last_seq` this chat has been shown; a delivery whose seq is not greater is dropped so a slow edit cannot overwrite a newer body |
 | `notified_event_count` | Integer (Nullable) | How many of the cycle's actions this chat has been told about with a reply notice under its message; `NULL` on rows written before notices existed (caught up silently on the next delivery) |
+| `notice_message_ids` | JSONB | Telegram `message_id`s of the reply notices posted under this chat's message, so they can be deleted with it. `[]` by default |
+| `deleted_at` | DateTime (Nullable) | When the chat's message was deleted after the cycle expired (a notice Telegram refused to delete stays in `notice_message_ids` for a later night). Such a chat is not posted to again unless the cycle is reopened |
 | `last_error` | String(500) (Nullable) | Last transient error seen when editing/sending, or `NULL` on success. After a body landed: `notice rate limited` (a 429 held its reply notice back; the next pass retries it) or `notice refused` (any other refusal; retried with the cycle's next event) |
 | `createdAt` / `updatedAt` | DateTime | Record insertion / last-update times |
 

@@ -17,6 +17,11 @@ from urllib.parse import quote
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from broker.constants import (
+  MAX_CLOSED_MESSAGE_TTL_SECONDS,
+  MIN_CLOSED_MESSAGE_TTL_SECONDS,
+)
+
 
 def _config(prefix: str) -> SettingsConfigDict:
   """Shared sub-model config: read the same .env, ignore unrelated vars, and
@@ -189,6 +194,24 @@ class NotificationSettings(BaseSettings):
   )
 
 
+class BroadcastSettings(BaseSettings):
+  """Telegram signal-cycle broadcast (env prefix ``BROADCAST_``)."""
+
+  model_config = _config("BROADCAST_")
+
+  # How long (seconds) the message of a closed cycle stays in Telegram before
+  # the nightly job deletes it. This is the default only: a value set from the
+  # admin API or the bot's /admin_closed_ttl is stored in ``broker_settings``
+  # and wins over it. Bounded like that value: it is added to the current time
+  # inside the transaction that closes a trade, so a typo has to fail at startup
+  # rather than overflow there and take the close with it.
+  CLOSED_MESSAGE_TTL_SECONDS: int = Field(
+    default=3 * 86400,
+    ge=MIN_CLOSED_MESSAGE_TTL_SECONDS,
+    le=MAX_CLOSED_MESSAGE_TTL_SECONDS,
+  )
+
+
 class SignalSettings(BaseSettings):
   """Signal handler retry policy (env prefix ``SIGNAL_``)."""
 
@@ -263,6 +286,7 @@ class Settings(BaseSettings):
   docs: DocsSettings = Field(default_factory=DocsSettings)
   telegram: TelegramSettings = Field(default_factory=TelegramSettings)
   notification: NotificationSettings = Field(default_factory=NotificationSettings)
+  broadcast: BroadcastSettings = Field(default_factory=BroadcastSettings)
   signal: SignalSettings = Field(default_factory=SignalSettings)
   jetstream: JetStreamSettings = Field(default_factory=JetStreamSettings)
   chart: ChartSettings = Field(default_factory=ChartSettings)

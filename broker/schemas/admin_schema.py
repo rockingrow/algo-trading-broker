@@ -2,6 +2,10 @@ import uuid
 from typing import Optional
 from pydantic import BaseModel, Field, model_validator
 
+from broker.constants import (
+  MAX_CLOSED_MESSAGE_TTL_SECONDS,
+  MIN_CLOSED_MESSAGE_TTL_SECONDS,
+)
 from broker.schemas.account_schema import MarketTypeEnum
 
 
@@ -119,6 +123,33 @@ class ReplyNotifyRequest(BaseModel):
     description=(
       "Whether a reply notice is posted under the broadcast message for each "
       "new event (entry, TP1, SL, FLAT, ...) in this audience."
+    ),
+  )
+
+
+class ClosedMessageExpiryRequest(BaseModel):
+  """Request body for POST /settings/closed-message-expiry."""
+
+  enabled: bool = Field(
+    ...,
+    description=(
+      "Whether the broadcast message of a closed trade is cut down to the "
+      "compact closed body and deleted once its time to live has passed."
+    ),
+  )
+
+
+class ClosedMessageTtlRequest(BaseModel):
+  """Request body for POST /settings/closed-message-ttl."""
+
+  seconds: int = Field(
+    ...,
+    ge=MIN_CLOSED_MESSAGE_TTL_SECONDS,
+    le=MAX_CLOSED_MESSAGE_TTL_SECONDS,
+    description=(
+      "Seconds between a trade closing and its broadcast message becoming due "
+      "for deletion, e.g. 259200 for 3 days. Applies to trades that close from "
+      "now on."
     ),
   )
 

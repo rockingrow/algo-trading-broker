@@ -533,6 +533,57 @@ Returns the default `"7"` when the setting is unset or holds an unparseable valu
 
 ---
 
+## GET / POST `/admin/settings/closed-message-expiry`
+
+Reads or sets whether the broadcast message of a closed trade expires: cut down to four lines when the trade closes, then deleted with its reply notices by a nightly job (see [Closed messages expire](telegram.md#closed-messages-expire)). Requires the `X-API-KEY` header.
+
+**Request Body** (`POST`):
+
+```json
+{
+  "enabled": true
+}
+```
+
+**Response** (both methods):
+
+```json
+{
+  "setting": "broadcast_closed_message_expiry",
+  "value": "1",
+  "state": "ENABLED"
+}
+```
+
+Enabled when unset. While disabled, trades that close are left as they are and nothing is deleted; messages that were already given a deadline are deleted once it is enabled again.
+
+---
+
+## GET / POST `/admin/settings/closed-message-ttl`
+
+Reads or sets how long, in seconds, the message of a closed trade is kept before it is due for deletion. Requires the `X-API-KEY` header.
+
+**Request Body** (`POST`):
+
+```json
+{
+  "seconds": 259200
+}
+```
+
+**Response** (both methods):
+
+```json
+{
+  "setting": "broadcast_closed_message_ttl_seconds",
+  "value": "259200"
+}
+```
+
+`seconds` must be between `60` and `315360000` (10 years), `422` otherwise. While the setting is unset, `GET` returns `BROADCAST_CLOSED_MESSAGE_TTL_SECONDS` (default `259200`, 3 days). The deadline is stamped when a trade closes, so a new value applies to trades that close from then on.
+
+---
+
 ## POST `/admin/flat`
 
 Publishes a `FLAT` directive to workers over NATS. Scope can be narrowed by passing optional fields in the JSON body. An account-scoped FLAT (see below) goes to a private per-account subject; an unscoped FLAT is broadcast on the shared `ADMIN` subject.
