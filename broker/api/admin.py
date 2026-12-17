@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from broker.constants import (
+  CLOSED_MESSAGE_EXPIRY_KEY,
+  CLOSED_MESSAGE_TTL_KEY,
   CRYPTO_ALLOWED_SYMBOL_KEY,
   CRYPTO_MAX_LEVERAGE_KEY,
   MAX_OPEN_ORDERS_KEY,
@@ -17,6 +19,7 @@ from broker.constants import (
   SILENT_SIGNAL,
   STRATEGY_MAGIC_MAP_KEY,
 )
+from broker.domain.broadcast_expiry import resolve_ttl_seconds
 from broker.helpers import emoji_constants as em
 from broker.helpers.timezone_helper import (
   format_offset_value,
@@ -48,6 +51,8 @@ from broker.schemas.account_schema import (
 from broker.schemas.admin_schema import (
   AdminLinkTelegramRequest,
   AdminResponse,
+  ClosedMessageExpiryRequest,
+  ClosedMessageTtlRequest,
   CreateAccountRequest,
   CryptoAllowedSymbolRequest,
   CryptoMaxLeverageRequest,
@@ -93,13 +98,13 @@ def _normalise_chat_ids(raw: str | None) -> list[str]:
   return list(dict.fromkeys(i for i in ids if i and i != "-"))
 
 
-async def _reply_notify_state(
+async def _default_on_state(
   setting_repo: SettingRepository, key: str
 ) -> SettingToggleResponse:
-  """Current enabled/disabled state of a reply-notify setting.
+  """Current enabled/disabled state of a switch that is on until turned off.
 
-  Unlike the toggles above (unset = disabled), these default to *enabled* —
-  the reply notice is on unless an admin has explicitly turned it off.
+  The reply-notify settings and the closed-message expiry. Unlike the
+  ``/settings`` toggles (unset = disabled), these default to *enabled*.
   """
   enabled = await setting_repo.get(key) != "0"
   state_label = "ENABLED" if enabled else "DISABLED"
@@ -108,11 +113,13 @@ async def _reply_notify_state(
   )
 
 
-async def _set_reply_notify(
+async def _set_default_on(
   setting_repo: SettingRepository,
   notifier: Notifier,
   key: str,
   enabled: bool,
+  *,
+  label: str,
 ) -> SettingToggleResponse:
   value = "1" if enabled else "0"
   ok = await setting_repo.set(key, value)
@@ -127,7 +134,7 @@ async def _set_reply_notify(
   await notifier.send_message(
     f"{em.GEAR} <b>Broker setting changed</b>\n"
     f"Setting: <code>{key}</code>\n"
-    f"Reply notify: <b>{state_label}</b>\n"
+    f"{label}: <b>{state_label}</b>\n"
   )
   return SettingToggleResponse(setting=key, value=value, state=state_label)
 
@@ -514,7 +521,7 @@ def get_admin_router() -> APIRouter:
     setting_repo: SettingRepository = Depends(get_setting_repository),
   ) -> SettingToggleResponse:
     """Current PRIVATE_REPLY_NOTIFY_KEY state (unset = ENABLED)."""
-    return await _reply_notify_state(setting_repo, PRIVATE_REPLY_NOTIFY_KEY)
+    return await _default_on_state(setting_repo, PRIVATE_REPLY_NOTIFY_KEY)
 
   @router.post(
     "/settings/private-reply-notify",
@@ -533,8 +540,12 @@ def get_admin_router() -> APIRouter:
     """Set PRIVATE_REPLY_NOTIFY_KEY. When disabled, the private broadcast
     message keeps being edited in place — only the reply notice under it, the
     thing that actually notifies a reader, is silenced."""
-    return await _set_reply_notify(
-      setting_repo, notifier, PRIVATE_REPLY_NOTIFY_KEY, body.enabled
+    return await _set_default_on(
+      setting_repo,
+      notifier,
+      PRIVATE_REPLY_NOTIFY_KEY,
+      body.enabled,
+      label="Reply notify",
     )
 
   @router.get(
@@ -548,7 +559,7 @@ def get_admin_router() -> APIRouter:
     setting_repo: SettingRepository = Depends(get_setting_repository),
   ) -> SettingToggleResponse:
     """Current PUBLIC_REPLY_NOTIFY_KEY state (unset = ENABLED)."""
-    return await _reply_notify_state(setting_repo, PUBLIC_REPLY_NOTIFY_KEY)
+    return await _default_on_state(setting_repo, PUBLIC_REPLY_NOTIFY_KEY)
 
   @router.post(
     "/settings/public-reply-notify",
@@ -567,9 +578,107 @@ def get_admin_router() -> APIRouter:
     """Set PUBLIC_REPLY_NOTIFY_KEY. When disabled, the public broadcast
     message keeps being edited in place — only the reply notice under it, the
     thing that actually notifies a reader, is silenced."""
-    return await _set_reply_notify(
-      setting_repo, notifier, PUBLIC_REPLY_NOTIFY_KEY, body.enabled
+    return await _set_default_on(
+      setting_repo,
+      notifier,
+      PUBLIC_REPLY_NOTIFY_KEY,
+      body.enabled,
+      label="Reply notify",
     )
+
+  @router.get(
+    "/settings/closed-message-expiry",
+    tags=["settings"],
+    summary="Get whether closed broadcast messages expire",
+    response_model=SettingToggleResponse,
+    responses=AUTH_RESPONSES,
+  )
+  async def get_closed_message_expiry(
+    setting_repo: SettingRepository = Depends(get_setting_repository),
+  ) -> SettingToggleResponse:
+    """Current CLOSED_MESSAGE_EXPIRY_KEY state (unset = ENABLED)."""
+    return await _default_on_state(setting_repo, CLOSED_MESSAGE_EXPIRY_KEY)
+
+  @router.post(
+    "/settings/closed-message-expiry",
+    tags=["settings"],
+    summary="Set whether closed broadcast messages expire",
+    responses={
+      **AUTH_RESPONSES,
+      500: {"description": "Failed to persist the setting."},
+    },
+  )
+  async def set_closed_message_expiry(
+    body: ClosedMessageExpiryRequest,
+    setting_repo: SettingRepository = Depends(get_setting_repository),
+    notifier: Notifier = Depends(get_admin_notifier),
+  ) -> SettingToggleResponse:
+    """Set CLOSED_MESSAGE_EXPIRY_KEY.
+
+    While enabled, a trade that closes has its broadcast message cut down to
+    the compact closed body and stamped with a deadline, and a job deletes the
+    message and its reply notices at the first midnight after that deadline
+    (notification timezone). Disabling it stops both: later closes are left
+    as they are, and messages already stamped are not deleted until it is
+    enabled again."""
+    return await _set_default_on(
+      setting_repo,
+      notifier,
+      CLOSED_MESSAGE_EXPIRY_KEY,
+      body.enabled,
+      label="Closed message expiry",
+    )
+
+  @router.get(
+    "/settings/closed-message-ttl",
+    tags=["settings"],
+    summary="Get how long a closed broadcast message is kept",
+    response_model=SettingValueResponse,
+    responses=AUTH_RESPONSES,
+  )
+  async def get_closed_message_ttl(
+    setting_repo: SettingRepository = Depends(get_setting_repository),
+  ) -> SettingValueResponse:
+    """Seconds a closed message is kept: CLOSED_MESSAGE_TTL_KEY, or
+    ``BROADCAST_CLOSED_MESSAGE_TTL_SECONDS`` while it is unset."""
+    seconds = resolve_ttl_seconds(await setting_repo.get(CLOSED_MESSAGE_TTL_KEY))
+    return SettingValueResponse(setting=CLOSED_MESSAGE_TTL_KEY, value=str(seconds))
+
+  @router.post(
+    "/settings/closed-message-ttl",
+    tags=["settings"],
+    summary="Set how long a closed broadcast message is kept",
+    responses={
+      **AUTH_RESPONSES,
+      500: {"description": "Failed to persist the setting."},
+    },
+  )
+  async def set_closed_message_ttl(
+    body: ClosedMessageTtlRequest,
+    setting_repo: SettingRepository = Depends(get_setting_repository),
+    notifier: Notifier = Depends(get_admin_notifier),
+  ) -> SettingValueResponse:
+    """Set CLOSED_MESSAGE_TTL_KEY, in seconds.
+
+    The deadline is stamped when a trade closes, so a new value applies to
+    trades that close from now on; messages already waiting keep theirs."""
+    value = str(body.seconds)
+
+    ok = await setting_repo.set(CLOSED_MESSAGE_TTL_KEY, value)
+    if not ok:
+      raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Failed to update broker setting",
+      )
+
+    log.info("%s updated -> %s", CLOSED_MESSAGE_TTL_KEY, value)
+    await notifier.send_message(
+      f"{em.GEAR} <b>Broker setting changed</b>\n"
+      f"Setting: <code>{CLOSED_MESSAGE_TTL_KEY}</code>\n"
+      f"Closed message TTL: <b>{value}s</b>\n"
+    )
+
+    return SettingValueResponse(setting=CLOSED_MESSAGE_TTL_KEY, value=value)
 
   @router.get(
     "/settings/crypto-max-leverage",

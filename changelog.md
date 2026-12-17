@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The broadcast message of a closed trade expires.** A cycle that closes has
+  its message edited down to four lines (`[CLOSED] TP2`, symbol · timeframe ·
+  side, entry and levels, signal id) and is stamped with
+  `broadcast_messages.expires_at`. A new job deletes the message and its reply
+  notices at the first midnight (notification timezone) after that moment. On
+  by default with a 3-day time to live (`BROADCAST_CLOSED_MESSAGE_TTL_SECONDS`);
+  switched and tuned at runtime with `/admin_closed_expiry` and
+  `/admin_closed_ttl`, or `GET`/`POST /admin/settings/closed-message-expiry` and
+  `/admin/settings/closed-message-ttl`. Trades that closed before the upgrade
+  are untouched. Migration `c4b8e2f6a190` adds the columns behind it: run
+  `make db-upgrade` before the broker restarts on this code. The broadcast bot
+  needs the "Delete messages" admin right in the broadcast chats.
+
 - **A new `LONG` / `SHORT` is only taken on while its `timestamp` is fresh, and
   a refusal is now a row.** An entry whose payload `timestamp` is more than
   `SIGNAL_MAX_AGE_SECONDS` (default `60`, `0` disables) from the broker's clock

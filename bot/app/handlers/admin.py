@@ -1402,3 +1402,109 @@ async def cmd_public_reply_notify(
     get=broker_admin.get_public_reply_notify,
     setter=broker_admin.set_public_reply_notify,
   )
+
+
+# ── /admin_closed_expiry, /admin_closed_ttl ─────────────────────────
+# A trade that closes has its broadcast message cut down to four lines and, once
+# its time to live has passed, deleted with its reply notices by a nightly job
+# (see broker/services/broadcast_expiry_job.py). One command switches that on or
+# off (default on), the other sets the time to live in seconds. Both take their
+# value as the command argument and show the current one without it.
+
+#: The broker's own bounds (``broker/constants.py``), repeated here so a typo is
+#: answered with the range instead of a generic "failed to update".
+MIN_CLOSED_TTL_SECONDS = 60
+MAX_CLOSED_TTL_SECONDS = 10 * 365 * 86400
+
+
+def _format_duration(seconds: int) -> str:
+  """``259200`` → ``3d``; ``90061`` → ``1d 1h 1m 1s``."""
+  parts: list[str] = []
+  remaining = seconds
+  for unit, size in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
+    count, remaining = divmod(remaining, size)
+    if count:
+      parts.append(f"{count}{unit}")
+  return " ".join(parts) or "0s"
+
+
+@router.message(Command("admin_closed_expiry", "closed_expiry"))
+async def cmd_closed_expiry(
+  message: Message, command: CommandObject, broker_admin: BrokerClientAdmin
+) -> None:
+  arg = (command.args or "").strip()
+  if not arg:
+    current = await broker_admin.get_closed_message_expiry()
+    state = str(current.get("state")) if current else "UNKNOWN"
+    await message.answer(
+      f"{emojis.GEAR} <b>Delete closed broadcast messages</b>\n\n"
+      f"Current: <b>{state}</b>\n\n"
+      "While enabled, a closed trade's message is shortened and then deleted "
+      "after the time set with /admin_closed_ttl.\n\n"
+      "Usage: <code>/admin_closed_expiry enable</code> or "
+      "<code>/admin_closed_expiry disable</code>"
+    )
+    return
+
+  parsed = _parse_enable_disable(arg)
+  if parsed is None:
+    await message.answer(
+      f"{emojis.WARNING} Send <code>enable</code> or <code>disable</code>."
+    )
+    return
+
+  result = await broker_admin.set_closed_message_expiry(parsed)
+  if result is None:
+    await message.answer(
+      f"{emojis.CROSS} Failed to update the setting. Run /admin_closed_expiry to retry."
+    )
+    return
+  state = str(result.get("state"))
+  await message.answer(
+    f"{emojis.CHECK} <b>Delete closed broadcast messages</b>: <b>{state}</b>"
+  )
+
+
+@router.message(Command("admin_closed_ttl", "closed_ttl"))
+async def cmd_closed_ttl(
+  message: Message, command: CommandObject, broker_admin: BrokerClientAdmin
+) -> None:
+  arg = (command.args or "").strip()
+  if not arg:
+    current = await broker_admin.get_closed_message_ttl()
+    value = str(current.get("value", "")) if current else ""
+    shown = (
+      f"{value}s ({_format_duration(int(value))})" if value.isdecimal() else "UNKNOWN"
+    )
+    await message.answer(
+      f"{emojis.GEAR} <b>Closed broadcast message lifetime</b>\n\n"
+      f"Current: <b>{shown}</b>\n\n"
+      "The message is deleted at the first midnight after this time has passed "
+      "since the trade closed.\n\n"
+      "Usage: <code>/admin_closed_ttl &lt;seconds&gt;</code>, "
+      "e.g. <code>/admin_closed_ttl 259200</code> for 3 days."
+    )
+    return
+
+  seconds = int(arg) if arg.isascii() and arg.isdecimal() else None
+  if seconds is None or not (
+    MIN_CLOSED_TTL_SECONDS <= seconds <= MAX_CLOSED_TTL_SECONDS
+  ):
+    await message.answer(
+      f"{emojis.WARNING} Send a whole number of seconds between "
+      f"<code>{MIN_CLOSED_TTL_SECONDS}</code> and "
+      f"<code>{MAX_CLOSED_TTL_SECONDS}</code>."
+    )
+    return
+
+  result = await broker_admin.set_closed_message_ttl(seconds)
+  if result is None:
+    await message.answer(
+      f"{emojis.CROSS} Failed to update the lifetime. Run /admin_closed_ttl to retry."
+    )
+    return
+  await message.answer(
+    f"{emojis.CHECK} <b>Closed broadcast message lifetime</b>: "
+    f"<b>{seconds}s ({_format_duration(seconds)})</b>\n"
+    "Applies to trades that close from now on."
+  )

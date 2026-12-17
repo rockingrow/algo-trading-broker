@@ -331,6 +331,7 @@ class FakeBroadcastRepository:
     delivered_seq=None,
     notified_event_count=None,
     last_error=None,
+    notice_message_ids=None,
   ):
     rows = self.chats.setdefault(broadcast_message_id, {})
     row = rows.get(chat_id)
@@ -342,12 +343,18 @@ class FakeBroadcastRepository:
         message=message,
         delivered_seq=delivered_seq or 0,
         notified_event_count=notified_event_count,
+        notice_message_ids=list(notice_message_ids or []),
+        deleted_at=None,
         last_error=last_error,
       )
       return True
     row.audience = audience
     if message_id is not None:
       row.message_id = message_id
+    if message_id is not None or delivered_seq is not None:
+      row.deleted_at = None
+    if notice_message_ids:
+      row.notice_message_ids = [*row.notice_message_ids, *notice_message_ids]
     if message is not None:
       row.message = message
     if delivered_seq is not None and delivered_seq > row.delivered_seq:
@@ -361,6 +368,32 @@ class FakeBroadcastRepository:
 
   async def mark_broadcast(self, broadcast_message_id):
     self.marked.append(broadcast_message_id)
+    return True
+
+  # -- expiry --
+  async def mark_delete_refused(self, broadcast_message_id, *, refused_at):
+    cycle = self.by_id[broadcast_message_id]
+    if getattr(cycle, "delete_first_refused_at", None) is None:
+      cycle.delete_first_refused_at = refused_at
+    return True
+
+  async def mark_chat_deleted(
+    self,
+    broadcast_message_id,
+    *,
+    chat_id,
+    deleted_at,
+    event_count,
+    notice_message_ids=None,
+  ):
+    row = self.chats.get(broadcast_message_id, {}).get(chat_id)
+    if row is None:
+      return False
+    row.message_id = None
+    row.notice_message_ids = list(notice_message_ids or [])
+    row.notified_event_count = event_count
+    row.deleted_at = deleted_at
+    row.last_error = None
     return True
 
 

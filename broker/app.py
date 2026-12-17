@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from broker.db.engine import close_db, init_db
 from broker.db.repository import (
   SqlAlchemyAccountRepository,
+  SqlAlchemyBroadcastMessageRepository,
   SqlAlchemySettingRepository,
   SqlAlchemySignalRepository,
   SqlAlchemyTradeBroadcastRepository,
@@ -30,6 +31,7 @@ from broker.providers import (
 )
 from broker.router import get_core_router
 from broker.security.redaction import redact_secrets
+from broker.services.broadcast_expiry_job import BroadcastExpiryJob
 from broker.services.chart_service import ChartStore, PositionChartConsumer
 from broker.services.demo_signal_service import DemoSignalConsumer
 from broker.services.nats_service import (
@@ -142,6 +144,16 @@ async def lifespan(app: FastAPI):
     # Before the producers, so it stops after them: the sweeper's last pass
     # drains anything they wrote to the broadcast log on their way out.
     await _start(stack, broadcast_dispatcher)
+    # After the dispatcher, so it stops before it: the nightly deletion of
+    # closed messages goes through the dispatcher's per-cycle lock.
+    await _start(
+      stack,
+      BroadcastExpiryJob(
+        repository=SqlAlchemyBroadcastMessageRepository(),
+        setting_repository=setting_repo,
+        dispatcher=broadcast_dispatcher,
+      ),
+    )
 
     signal_service = SignalProcessingService(
       signal_repository=signal_repo,

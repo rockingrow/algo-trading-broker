@@ -315,9 +315,30 @@ class BroadcastMessageRepository(Protocol):
     delivered_seq: int | None = None,
     notified_event_count: int | None = None,
     last_error: str | None = None,
+    notice_message_ids: list[str] | None = None,
   ) -> bool: ...
 
   async def mark_broadcast(self, broadcast_message_id: uuid.UUID) -> bool: ...
+
+  async def list_expired_cycle_ids(
+    self, *, now: datetime, give_up_before: datetime
+  ) -> list[uuid.UUID]: ...
+
+  async def mark_delete_refused(
+    self, broadcast_message_id: uuid.UUID, *, refused_at: datetime
+  ) -> bool: ...
+
+  async def clear_delete_refusals(self) -> bool: ...
+
+  async def mark_chat_deleted(
+    self,
+    broadcast_message_id: uuid.UUID,
+    *,
+    chat_id: str,
+    deleted_at: datetime,
+    event_count: int,
+    notice_message_ids: list[str] | None = None,
+  ) -> bool: ...
 
 
 @runtime_checkable

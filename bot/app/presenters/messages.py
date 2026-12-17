@@ -497,6 +497,8 @@ class AdminMessages:
     "/admin_public_chats — Public broadcast chats\n"
     "/admin_private_reply_notify — Toggle private broadcast reply notify\n"
     "/admin_public_reply_notify — Toggle public broadcast reply notify\n"
+    "/admin_closed_expiry — Toggle deleting closed broadcast messages\n"
+    "/admin_closed_ttl — Set how long a closed broadcast message is kept\n"
     "/admin_linkaccount — Link a Telegram user to an account\n"
     "/admin_invite_url — One-tap invite link for an account"
   )

@@ -399,6 +399,8 @@ class BrokerClientAdmin(BrokerClient):
     PUBLIC_BROADCAST_CHAT_IDS = "settings/public-broadcast-chat-ids"
     PRIVATE_REPLY_NOTIFY = "settings/private-reply-notify"
     PUBLIC_REPLY_NOTIFY = "settings/public-reply-notify"
+    CLOSED_MESSAGE_EXPIRY = "settings/closed-message-expiry"
+    CLOSED_MESSAGE_TTL = "settings/closed-message-ttl"
 
   async def admin_list_accounts(self) -> Optional[list[dict[str, Any]]]:
     """All trading accounts (includes link_token + linked_user_ids)."""
@@ -628,6 +630,39 @@ class BrokerClientAdmin(BrokerClient):
         "POST",
         self._path(self.ENDPOINTS.PRIVATE_REPLY_NOTIFY),
         json={"enabled": enabled},
+      )
+    )
+
+  async def get_closed_message_expiry(self) -> Optional[dict[str, Any]]:
+    """GET /admin/settings/closed-message-expiry — whether the broadcast message
+    of a closed trade is cut down and deleted after its TTL."""
+    return self._json_or_none(
+      await self._request("GET", self._path(self.ENDPOINTS.CLOSED_MESSAGE_EXPIRY))
+    )
+
+  async def set_closed_message_expiry(self, enabled: bool) -> Optional[dict[str, Any]]:
+    """POST /admin/settings/closed-message-expiry."""
+    return self._json_or_none(
+      await self._request(
+        "POST",
+        self._path(self.ENDPOINTS.CLOSED_MESSAGE_EXPIRY),
+        json={"enabled": enabled},
+      )
+    )
+
+  async def get_closed_message_ttl(self) -> Optional[dict[str, Any]]:
+    """GET /admin/settings/closed-message-ttl — seconds a closed message is kept."""
+    return self._json_or_none(
+      await self._request("GET", self._path(self.ENDPOINTS.CLOSED_MESSAGE_TTL))
+    )
+
+  async def set_closed_message_ttl(self, seconds: int) -> Optional[dict[str, Any]]:
+    """POST /admin/settings/closed-message-ttl."""
+    return self._json_or_none(
+      await self._request(
+        "POST",
+        self._path(self.ENDPOINTS.CLOSED_MESSAGE_TTL),
+        json={"seconds": seconds},
       )
     )
 

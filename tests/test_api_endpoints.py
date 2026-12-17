@@ -16,6 +16,8 @@ from fastapi.testclient import TestClient
 
 from broker.app import install_webhook_connection_close
 from broker.constants import (
+  CLOSED_MESSAGE_EXPIRY_KEY,
+  CLOSED_MESSAGE_TTL_KEY,
   CRYPTO_ALLOWED_SYMBOL_KEY,
   CRYPTO_MAX_LEVERAGE_KEY,
   DEFAULT_MAX_OPEN_ORDERS,
@@ -644,6 +646,100 @@ def test_set_public_reply_notify_persist_failure_is_500(ctx):
     "/admin/settings/public-reply-notify",
     headers={"X-API-KEY": API_KEY},
     json={"enabled": True},
+  )
+  assert resp.status_code == 500
+
+
+# ── Admin settings — closed message expiry ───────────────────────────
+
+
+def test_get_closed_message_expiry_defaults_to_enabled(ctx):
+  resp = ctx["client"].get(
+    "/admin/settings/closed-message-expiry", headers={"X-API-KEY": API_KEY}
+  )
+  assert resp.status_code == 200
+  assert resp.json() == {
+    "setting": CLOSED_MESSAGE_EXPIRY_KEY,
+    "value": "1",
+    "state": "ENABLED",
+  }
+
+
+@pytest.mark.parametrize(
+  ("enabled", "value", "state"),
+  [(False, "0", "DISABLED"), (True, "1", "ENABLED")],
+)
+def test_set_closed_message_expiry(ctx, enabled, value, state):
+  resp = ctx["client"].post(
+    "/admin/settings/closed-message-expiry",
+    headers={"X-API-KEY": API_KEY},
+    json={"enabled": enabled},
+  )
+  assert resp.status_code == 200
+  assert resp.json() == {
+    "setting": CLOSED_MESSAGE_EXPIRY_KEY,
+    "value": value,
+    "state": state,
+  }
+  assert ctx["setting_repo"].values[CLOSED_MESSAGE_EXPIRY_KEY] == value
+  assert len(ctx["notifier"].messages) == 1
+
+
+def test_set_closed_message_expiry_persist_failure_is_500(ctx):
+  ctx["setting_repo"].fail_set = True
+  resp = ctx["client"].post(
+    "/admin/settings/closed-message-expiry",
+    headers={"X-API-KEY": API_KEY},
+    json={"enabled": False},
+  )
+  assert resp.status_code == 500
+
+
+def test_get_closed_message_ttl_defaults_to_three_days(ctx):
+  resp = ctx["client"].get(
+    "/admin/settings/closed-message-ttl", headers={"X-API-KEY": API_KEY}
+  )
+  assert resp.status_code == 200
+  assert resp.json() == {"setting": CLOSED_MESSAGE_TTL_KEY, "value": "259200"}
+
+
+def test_get_closed_message_ttl_reports_the_stored_value(ctx):
+  ctx["setting_repo"].values[CLOSED_MESSAGE_TTL_KEY] = "3600"
+  resp = ctx["client"].get(
+    "/admin/settings/closed-message-ttl", headers={"X-API-KEY": API_KEY}
+  )
+  assert resp.json()["value"] == "3600"
+
+
+def test_set_closed_message_ttl(ctx):
+  resp = ctx["client"].post(
+    "/admin/settings/closed-message-ttl",
+    headers={"X-API-KEY": API_KEY},
+    json={"seconds": 86400},
+  )
+  assert resp.status_code == 200
+  assert resp.json() == {"setting": CLOSED_MESSAGE_TTL_KEY, "value": "86400"}
+  assert ctx["setting_repo"].values[CLOSED_MESSAGE_TTL_KEY] == "86400"
+  assert len(ctx["notifier"].messages) == 1
+
+
+@pytest.mark.parametrize("seconds", [0, -1, 59, 999999999999, "soon", None])
+def test_set_closed_message_ttl_rejects_values_out_of_bounds(ctx, seconds):
+  resp = ctx["client"].post(
+    "/admin/settings/closed-message-ttl",
+    headers={"X-API-KEY": API_KEY},
+    json={"seconds": seconds},
+  )
+  assert resp.status_code == 422
+  assert CLOSED_MESSAGE_TTL_KEY not in ctx["setting_repo"].values
+
+
+def test_set_closed_message_ttl_persist_failure_is_500(ctx):
+  ctx["setting_repo"].fail_set = True
+  resp = ctx["client"].post(
+    "/admin/settings/closed-message-ttl",
+    headers={"X-API-KEY": API_KEY},
+    json={"seconds": 3600},
   )
   assert resp.status_code == 500
 
