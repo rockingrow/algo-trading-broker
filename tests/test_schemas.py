@@ -52,6 +52,22 @@ def test_webhook_payload_minimal_valid():
   assert p.inputs is None
 
 
+def test_webhook_payload_requires_a_timestamp():
+  """The freshness gate measures every entry against this field, so a payload
+  without one must be refused at the boundary, not defaulted to "now"."""
+  body = _payload_dict()
+  del body["timestamp"]
+  with pytest.raises(ValidationError) as exc:
+    WebhookPayload(**body)
+  assert exc.value.errors()[0]["loc"] == ("timestamp",)
+
+
+@pytest.mark.parametrize("blank", [None, ""])
+def test_webhook_payload_rejects_a_blank_timestamp(blank):
+  with pytest.raises(ValidationError):
+    WebhookPayload(**_payload_dict(timestamp=blank))
+
+
 def test_webhook_payload_generates_a_signal_uxid_when_absent():
   """Alerts that don't send one still work — each simply becomes its own
   broadcast cycle, which is the pre-cycle behaviour."""

@@ -15,7 +15,7 @@ from broker.db.models import Signal
 from broker.db.repository import _session
 from broker.helpers.signal_helper import payload_idempotency_key
 from broker.logger import get_logger
-from broker.schemas.core import SignalStatusEnum
+from broker.schemas.core import SignalActionEnum, SignalStatusEnum
 from broker.schemas.webhook_schema import WebhookPayload
 from broker.settings import settings
 
@@ -31,6 +31,7 @@ class SqlAlchemySignalRepository:
     *,
     delivery_key: str | None = None,
     attempts: int | None = None,
+    status: SignalStatusEnum = SignalStatusEnum.QUEUED,
   ) -> str | None:
     """
     Persist a received TradingView webhook signal.
@@ -46,6 +47,14 @@ class SqlAlchemySignalRepository:
     (``payload_idempotency_key``), under its own unique constraint: that is
     what stops two *different* JetStream messages carrying one alert from
     minting two ``signal_id`` values and opening two positions.
+
+    *status* is ``QUEUED`` for a signal about to be fanned out, and
+    ``REJECTED`` for one the broker refused — the caller passes ``attempts=0``
+    with it, so the retry job's ``attempts > 0`` filter and the reconnect
+    replay's status filter both leave the row alone. A rejection is written
+    through this same method on purpose: it is the same alert, audited the
+    same way, and its ``idempotency_key`` is what makes a JetStream redelivery
+    of a refused signal recognise the decision instead of re-running the gate.
 
     Returns
     -------
@@ -81,7 +90,7 @@ class SqlAlchemySignalRepository:
       ),
       is_scale_position=bool(pos.is_scale_position),
       scale_strategy=pos.scale_strategy,
-      status=SignalStatusEnum.QUEUED,
+      status=status,
       attempts=attempts if attempts is not None else settings.signal.MAX_ATTEMPTS,
       last_attempt=None,
       delivery_key=delivery_key,
@@ -106,6 +115,51 @@ class SqlAlchemySignalRepository:
     except Exception as exc:
       log.exception("Failed to write signals: %s", exc)
       return None
+
+  async def cycle_entry_was_rejected(
+    self, *, strategy: str, signal_uxid: str | None
+  ) -> bool:
+    """Whether this cycle's entry exists in the table and was refused.
+
+    A close is only worth forwarding when something was opened for it to
+    close. ``True`` says every entry (LONG/SHORT) persisted for the cycle is
+    ``REJECTED``, so no worker was ever told to open it and the close has to be
+    refused as well — otherwise a worker that tracks positions per
+    ``(strategy, symbol)`` rather than per cycle would read the orphan ``FLAT``
+    as a close-everything directive and flatten an unrelated live position.
+
+    ``False`` whenever the answer is not certain: a cycle with no persisted
+    entry at all — a producer that only ever sends closes, a cycle opened
+    before these rows existed, an entry that arrived over a path the gate does
+    not cover — is left alone, because dropping a close that does have a
+    position behind it is the worse failure of the two. A cycle whose entry was
+    rejected and then re-sent fresh (the second entry ``QUEUED`` or
+    ``PUBLISHED``) is live again, so its closes pass.
+
+    Matched on ``strategy`` + ``signal_uxid``, deliberately not on ``symbol``:
+    the column stores the symbol exactly as the producer spelled it
+    (``OANDA:XAUUSD`` from a TradingView alert, ``XAUUSD`` from QTE), while a
+    ``signal_uxid`` already names one cycle on its own.
+
+    Raises on a database error rather than answering ``False``, like
+    :meth:`get_by_idempotency_key`: "could not look" must not be read as "the
+    entry is fine", which is how an orphan close reaches a worker.
+    """
+    if not signal_uxid:
+      return False
+
+    async with _session.get_session() as session:
+      result = await session.execute(
+        select(Signal.status)
+        .where(Signal.strategy == strategy)
+        .where(Signal.signal_uxid == signal_uxid)
+        .where(Signal.action.in_([SignalActionEnum.LONG, SignalActionEnum.SHORT]))
+      )
+      statuses = list(result.scalars().all())
+
+    return bool(statuses) and all(
+      status == SignalStatusEnum.REJECTED for status in statuses
+    )
 
   async def mark_published(self, signal_id: str) -> bool:
     """Flip a row from QUEUED to PUBLISHED once the JetStream handler is done.

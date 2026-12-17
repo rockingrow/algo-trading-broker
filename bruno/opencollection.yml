@@ -38,7 +38,7 @@ docs:
       "token": "{{webhook_token}}",
       "symbol": "OANDA:{{process.env.symbol}}",
       "timeframe": "5",
-      "timestamp": "YYYY-MM-DD HH:MM:SS",
+      "timestamp": "{{$isoTimestamp}}",
       "position": { "action": "...", ... },
       "indicators": { ... },
       "inputs": { ... }

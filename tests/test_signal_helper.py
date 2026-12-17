@@ -1,11 +1,13 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from broker.helpers import emoji_constants as em
 from broker.helpers.signal_helper import (
   action_to_emoji,
+  is_entry_action,
   parse_signal,
   payload_from_stored,
   payload_idempotency_key,
+  signal_age_seconds,
 )
 from broker.schemas.core import SignalActionEnum
 from broker.schemas.webhook_schema import PositionSchema, ScalingSchema, WebhookPayload
@@ -182,6 +184,50 @@ def test_payload_from_stored_accepts_a_row_without_a_token():
   )
   assert "token" not in stored
   assert payload_from_stored(stored).signal_uxid == "9F2C4B7E18A3D605"
+
+
+# ── Freshness ──────────────────────────────────────────────────────
+
+_NOW = datetime(2026, 6, 2, 10, 0, 0, tzinfo=timezone.utc)
+
+
+def _stamped(seconds_ago: float, action=SignalActionEnum.LONG) -> WebhookPayload:
+  return _payload(
+    timestamp=_NOW - timedelta(seconds=seconds_ago),
+    position=PositionSchema(action=action, price=100.0, quantity=1.0),
+  )
+
+
+def test_age_is_positive_for_the_past_and_negative_for_the_future():
+  assert signal_age_seconds(_stamped(42), _NOW) == 42
+  assert signal_age_seconds(_stamped(-7), _NOW) == -7
+
+
+def test_a_naive_timestamp_is_aged_as_utc():
+  naive = _payload(timestamp=(_NOW - timedelta(seconds=15)).replace(tzinfo=None))
+  assert signal_age_seconds(naive, _NOW) == 15
+
+
+def test_an_offset_timestamp_is_normalised_before_aging():
+  plus_seven = timezone(timedelta(hours=7))
+  stamped = _payload(timestamp=(_NOW - timedelta(seconds=20)).astimezone(plus_seven))
+  assert signal_age_seconds(stamped, _NOW) == 20
+
+
+def test_only_long_and_short_count_as_entries():
+  """What the freshness limit is allowed to refuse. A close is never refused
+  for its age — it still has a position to close."""
+  assert is_entry_action(SignalActionEnum.LONG)
+  assert is_entry_action(SignalActionEnum.SHORT)
+  for action in (
+    SignalActionEnum.TP1,
+    SignalActionEnum.TP2,
+    SignalActionEnum.TP,
+    SignalActionEnum.SL,
+    SignalActionEnum.R_SL,
+    SignalActionEnum.FLAT,
+  ):
+    assert not is_entry_action(action)
 
 
 def test_parse_signal_carries_a_single_target_tp():

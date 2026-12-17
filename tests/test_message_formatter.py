@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from broker.helpers import emoji_constants as em
 from broker.helpers.message_formatter import (
   format_blocked_message,
+  format_rejected_signal_message,
   format_broadcast_message,
   format_broadcast_update_notice,
   worker_label,
@@ -560,6 +561,23 @@ def test_the_reopen_notice_names_the_reopen():
 def test_a_plain_entry_is_not_labelled_reopened():
   notice = format_broadcast_update_notice(_reopened_record(), 0)
   assert "reopened" not in notice
+
+
+def test_rejected_signal_message_carries_the_gate_s_own_reason():
+  msg = format_rejected_signal_message(
+    _payload(), reason="its timestamp is 125.4s old, past the 60s limit"
+  )
+  assert "Broker signal rejected" in msg
+  assert "its timestamp is 125.4s old, past the 60s limit" in msg
+  # The operator needs to know the signal is durable, not merely logged.
+  assert "REJECTED" in msg
+
+
+def test_rejected_signal_message_names_the_cycle_and_the_action():
+  payload = _payload()
+  msg = format_rejected_signal_message(payload, reason="whatever the gate said")
+  assert "LONG" in msg
+  assert payload.signal_uxid in msg
 
 
 def test_single_target_entry_renders_its_one_take_profit():

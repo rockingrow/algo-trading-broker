@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import datetime, timezone
 
 from broker.schemas.webhook_schema import WebhookPayload
 from broker.schemas.publisher_schema import ScalingSchema, TradingSignal
 from broker.logger import get_logger
 from broker.schemas.core import SignalActionEnum
 from broker.helpers import emoji_constants as em
+from broker.helpers.timezone_helper import to_utc
 
 log = get_logger(__name__)
 
@@ -45,6 +47,28 @@ def payload_idempotency_key(payload: WebhookPayload) -> str:
     separators=(",", ":"),
   )
   return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+# Entries open exposure; every other action closes or reduces it. Only an entry
+# is held to the freshness limit — see
+# ``SignalProcessingService._rejection_reason``.
+_ENTRY_ACTIONS = frozenset({SignalActionEnum.LONG, SignalActionEnum.SHORT})
+
+
+def is_entry_action(action: SignalActionEnum) -> bool:
+  """Whether *action* opens or adds to a position rather than closing one."""
+  return action in _ENTRY_ACTIONS
+
+
+def signal_age_seconds(payload: WebhookPayload, now: datetime | None = None) -> float:
+  """Seconds between the payload's ``timestamp`` and *now* (UTC), signed.
+
+  Positive: the producer stamped it in the past. Negative: it is stamped ahead
+  of the broker's clock. A naive timestamp is read as UTC, like everywhere else
+  on the signal path (``to_utc``).
+  """
+  reference = now if now is not None else datetime.now(timezone.utc)
+  return (to_utc(reference) - to_utc(payload.timestamp)).total_seconds()
 
 
 def payload_from_stored(raw: dict) -> WebhookPayload:

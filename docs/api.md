@@ -121,7 +121,7 @@ The wait for that ack is capped at `WEBHOOK_ENQUEUE_TIMEOUT`: past it the respon
   "signal_uxid": "9f2c4b7e18a3d605",
   "symbol": "XAUUSD",
   "timeframe": "M5",
-  "timestamp": "2024-03-20T10:00:00Z",
+  "timestamp": "2026-06-02T10:00:00Z",
   "position": {
     "action": "LONG",
     "price": 1900.5,
@@ -155,6 +155,34 @@ The wait for that ack is capped at `WEBHOOK_ENQUEUE_TIMEOUT`: past it the respon
 `TP` is the one exit of a **single-target** trade: a full close, handled by the
 worker exactly as `TP2`. Its entry carries the target as `position.tp` instead
 of `tp1`/`tp2` — see [Position fields](#position-fields--tp1tp2sl-vs-scaling).
+
+**`timestamp` (required, and it has to be fresh for an entry):** the moment the
+producer made the decision. A payload without one (or with `null` / `""`) is
+rejected with `422` on this endpoint, and an envelope published straight onto
+`SIGNALS.<strategy>` is terminated. Send ISO-8601 with an offset (`2026-06-02T10:00:00Z`);
+a value with no offset is read as UTC.
+
+A **`LONG` / `SHORT`** whose `timestamp` is more than `SIGNAL_MAX_AGE_SECONDS`
+(default `60`) from the broker's clock — in the past, or ahead of it — is refused
+when the `SignalWorker` first handles it: it is stored as a `REJECTED` signal,
+nothing reaches a worker, and the operator channel gets a `Broker signal
+rejected` line. The request itself is still answered `202`, because the check
+lives in the worker (the same one a NATS publisher goes through), not in the
+request path; the `REJECTED` row is how the decision is read back afterwards.
+The age is measured when the signal is first handled, so an envelope that waited
+out a broker restart is refused as well. Closes (`TP1`, `TP2`, `TP`, `R_SL`, `SL`,
+`FLAT`) are never refused for their age, because a late exit still has a position
+to close — but a close whose cycle's **entry** was rejected is refused too, since
+nothing was opened for it to close.
+
+**Alerts posted here are not held to that limit by default.** The limit was
+written for producers that stamp the moment a decision was made and publish it
+immediately, so it covers signals published straight onto `SIGNALS.<strategy>`;
+a TradingView template that interpolates the bar's *open* time would otherwise
+have every entry on an M5 chart refused. Set
+`SIGNAL_MAX_AGE_GATES_WEBHOOK=true` once your templates are known to send the
+time the alert **fires** (`{{timenow}}`). `SIGNAL_MAX_AGE_SECONDS=0` turns the
+limit off for every path.
 
 **`signal_uxid` (optional, and worth sending):** a 16-character hex short uuid the
 TradingView strategy generates once per *trade cycle* and reuses across

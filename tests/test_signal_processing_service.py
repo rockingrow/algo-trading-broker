@@ -1,6 +1,6 @@
 import asyncio
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Optional
 
@@ -11,6 +11,8 @@ from broker.schemas.core import SignalActionEnum, SignalStatusEnum
 from broker.schemas.publisher_schema import TradingSignal
 from broker.schemas.webhook_schema import PositionSchema, WebhookPayload
 from broker.services.signal_processing_service import (
+  ENVELOPE_SOURCE_KEY,
+  SOURCE_WEBHOOK,
   DeferredEnqueuer,
   SignalError,
   SignalProcessingService,
@@ -33,20 +35,35 @@ class FakeSignalRepository:
     self.stamp_fails = False
     self.idempotency_lookups: list[str] = []
     self.delivery_lookups: list[str] = []
+    # The status each log_signal call was asked to write, so a test can tell a
+    # persisted rejection from a persisted queue entry.
+    self.logged_statuses: list[SignalStatusEnum] = []
+    # What cycle_entry_was_rejected answers, and what it was asked about.
+    self.cycle_rejected = False
+    self.cycle_lookup_raises = False
+    self.cycle_lookups: list[tuple[str, str | None]] = []
     # Rows keyed by str(uuid). Each row is a SimpleNamespace with attributes
     # matching the ORM Signal model fields the service touches.
     self._rows: dict[str, SimpleNamespace] = {}
     if existing is not None:
       self._rows[existing["id"]] = SimpleNamespace(**existing)
 
-  async def log_signal(self, payload, *, delivery_key=None, attempts=None):
+  async def log_signal(
+    self,
+    payload,
+    *,
+    delivery_key=None,
+    attempts=None,
+    status=SignalStatusEnum.QUEUED,
+  ):
     self.logged.append(payload)
+    self.logged_statuses.append(status)
     if self.return_id == "__persist_fail__":
       return None
     row_id = self.return_id
     self._rows[row_id] = SimpleNamespace(
       id=uuid.UUID(row_id),
-      status=SignalStatusEnum.QUEUED,
+      status=status,
       attempts=attempts if attempts is not None else settings.signal.MAX_ATTEMPTS,
       last_attempt=None,
       broadcast_at=None,
@@ -59,6 +76,12 @@ class FakeSignalRepository:
       raw=payload.model_dump(mode="json", exclude={"token"}),
     )
     return row_id
+
+  async def cycle_entry_was_rejected(self, *, strategy, signal_uxid):
+    self.cycle_lookups.append((strategy, signal_uxid))
+    if self.cycle_lookup_raises:
+      raise RuntimeError("database unavailable")
+    return self.cycle_rejected
 
   async def get_by_delivery_key(self, delivery_key):
     self.delivery_lookups.append(delivery_key)
@@ -254,6 +277,13 @@ def _make_service(
   publish_fails=False,
   deferred_enqueuer=None,
   broadcaster=None,
+  # The shared fixtures carry a fixed 2026-01-01 timestamp, so the freshness
+  # gate is off unless a test turns it on.
+  max_age_seconds=0,
+  # Most tests drive handle_enqueued with no source, which is the direct-NATS
+  # path the limit was written for; the webhook knob only matters where a test
+  # passes source=SOURCE_WEBHOOK.
+  max_age_gates_webhook=False,
 ):
   publisher = FakePublisher(publish_fails=publish_fails)
   notifier = FakeNotifier()
@@ -267,6 +297,8 @@ def _make_service(
     broadcaster=broadcaster,
     webhook_secret=secret,
     deferred_enqueuer=deferred_enqueuer,
+    max_age_seconds=max_age_seconds,
+    max_age_gates_webhook=max_age_gates_webhook,
   )
   return service, publisher, notifier, broadcaster, signal_repo
 
@@ -846,6 +878,7 @@ async def test_broadcaster_is_optional():
     publisher=publisher,
     notifier=FakeNotifier(),
     webhook_secret="secret",
+    max_age_seconds=0,
   )
   result = await service.handle_enqueued(payload=_payload())
   # The signal still gets fanned out and marked published; the broadcast just
@@ -957,6 +990,7 @@ async def test_max_attempts_and_enqueue_timeout_can_be_injected():
     webhook_secret="secret",
     enqueue_timeout=0.25,
     max_attempts=7,
+    max_age_seconds=0,
   )
   await service.enqueue(_payload())
   assert publisher.enqueued[0]["timeout"] == 0.25
@@ -1113,3 +1147,332 @@ async def test_an_unrecorded_parse_failure_is_handed_back_to_jetstream(monkeypat
   signal_repo.mark_failed = cannot_mark
   with pytest.raises(RuntimeError, match="FAILED"):
     await service.handle_enqueued(payload=_payload())
+
+
+# ── Rejection gates: freshness, and the closes of a rejected cycle ───
+
+
+def _seconds_ago(seconds: float) -> datetime:
+  return datetime.now(timezone.utc) - timedelta(seconds=seconds)
+
+
+@pytest.mark.parametrize("action", [SignalActionEnum.LONG, SignalActionEnum.SHORT])
+async def test_a_stale_entry_is_rejected_and_persisted(action):
+  """A refusal is a row, not a dropped message: the operator channel is a
+  notice, the table is the record a NATS producer can be shown."""
+  service, publisher, notifier, broadcaster, signal_repo = _make_service(
+    max_age_seconds=60
+  )
+  result = await service.handle_enqueued(
+    payload=_payload(action=action, timestamp=_seconds_ago(66))
+  )
+
+  assert result["status"] == "rejected"
+  assert signal_repo.logged_statuses == [SignalStatusEnum.REJECTED]
+  # Nothing reaches a worker and nothing joins a broadcast cycle.
+  assert publisher.published == []
+  assert publisher.flats == []
+  assert broadcaster.calls == []
+  assert signal_repo.published_ids == []
+  # The operator is told, because over NATS the producer never hears back.
+  assert len(notifier.messages) == 1
+  assert "Broker signal rejected" in notifier.messages[0]
+
+
+async def test_a_rejected_row_keeps_no_attempts_so_nothing_retries_it():
+  """attempts=0 is what keeps the retry job's ``attempts > 0`` filter and the
+  reconnect replay away from a signal the broker decided not to send."""
+  service, _, _, _, signal_repo = _make_service(max_age_seconds=60)
+  result = await service.handle_enqueued(payload=_payload(timestamp=_seconds_ago(90)))
+
+  row = signal_repo._rows[result["signal_id"]]
+  assert row.status == SignalStatusEnum.REJECTED
+  assert row.attempts == 0
+
+
+async def test_an_entry_inside_the_limit_is_accepted():
+  service, publisher, notifier, _, signal_repo = _make_service(max_age_seconds=60)
+  result = await service.handle_enqueued(payload=_payload(timestamp=_seconds_ago(30)))
+
+  assert result["status"] == "accepted"
+  assert signal_repo.logged_statuses == [SignalStatusEnum.QUEUED]
+  assert len(publisher.published) == 1
+  assert notifier.messages == []
+
+
+async def test_an_entry_stamped_in_the_future_is_rejected_too():
+  """A timestamp ahead of the broker clock is a producer whose clock is wrong,
+  not a signal worth acting on."""
+  service, publisher, _, _, signal_repo = _make_service(max_age_seconds=60)
+  result = await service.handle_enqueued(payload=_payload(timestamp=_seconds_ago(-300)))
+
+  assert result["status"] == "rejected"
+  assert signal_repo.logged_statuses == [SignalStatusEnum.REJECTED]
+  assert publisher.published == []
+
+
+async def test_a_naive_timestamp_is_read_as_utc():
+  service, _, _, _, signal_repo = _make_service(max_age_seconds=60)
+  fresh_naive = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=5)
+
+  result = await service.handle_enqueued(payload=_payload(timestamp=fresh_naive))
+
+  assert result["status"] == "accepted"
+  assert signal_repo.logged_statuses == [SignalStatusEnum.QUEUED]
+
+
+@pytest.mark.parametrize(
+  "action",
+  [
+    SignalActionEnum.TP1,
+    SignalActionEnum.TP2,
+    SignalActionEnum.TP,
+    SignalActionEnum.SL,
+    SignalActionEnum.R_SL,
+    SignalActionEnum.FLAT,
+  ],
+)
+async def test_a_stale_close_still_reaches_the_workers(action):
+  """Refusing a late exit would leave a worker holding a trade the producer
+  believes is over, and NATS never tells the producer."""
+  service, publisher, _, _, signal_repo = _make_service(max_age_seconds=60)
+  result = await service.handle_enqueued(
+    payload=_payload(action=action, timestamp=_seconds_ago(3600))
+  )
+
+  assert result["status"] == "accepted"
+  assert signal_repo.logged_statuses == [SignalStatusEnum.QUEUED]
+  assert len(publisher.published) + len(publisher.flats) == 1
+
+
+async def test_a_zero_limit_turns_the_freshness_gate_off():
+  service, _, _, _, signal_repo = _make_service(max_age_seconds=0)
+  result = await service.handle_enqueued(payload=_payload(timestamp=_seconds_ago(9999)))
+
+  assert result["status"] == "accepted"
+  assert signal_repo.logged_statuses == [SignalStatusEnum.QUEUED]
+
+
+async def test_the_limit_defaults_to_the_signal_setting(monkeypatch):
+  monkeypatch.setattr(settings.signal, "MAX_AGE_SECONDS", 60.0)
+  signal_repo = FakeSignalRepository()
+  service = SignalProcessingService(
+    signal_repository=signal_repo,
+    setting_repository=FakeSettingRepository(),
+    publisher=FakePublisher(),
+    notifier=FakeNotifier(),
+    webhook_secret="secret",
+  )
+
+  result = await service.handle_enqueued(payload=_payload(timestamp=_seconds_ago(120)))
+
+  assert result["status"] == "rejected"
+  assert signal_repo.logged_statuses == [SignalStatusEnum.REJECTED]
+
+
+async def test_a_redelivery_of_an_accepted_entry_is_not_rejected_for_age():
+  """The gates decide whether to take a signal on. An entry whose row exists
+  was taken on while fresh; its redelivery must still be finished."""
+  service, publisher, _, _, signal_repo = _make_service(max_age_seconds=60)
+  payload = _payload(timestamp=_seconds_ago(10))
+  first = await service.handle_enqueued(payload=payload)
+  assert first["status"] == "accepted"
+
+  # The same alert comes back once the entry would no longer pass the gate.
+  service._max_age_seconds = 1
+  again = await service.handle_enqueued(payload=payload, redelivered=True)
+
+  assert again["status"] == "duplicate"
+  assert len(signal_repo.logged) == 1
+  assert len(publisher.published) == 1
+
+
+async def test_a_redelivery_of_a_rejected_entry_finds_the_decision():
+  """The row's idempotency key is what stops a redelivery from re-running the
+  gate and re-notifying on every delivery for an hour."""
+  service, publisher, notifier, _, signal_repo = _make_service(max_age_seconds=60)
+  payload = _payload(timestamp=_seconds_ago(300))
+  first = await service.handle_enqueued(payload=payload)
+  assert first["status"] == "rejected"
+
+  again = await service.handle_enqueued(payload=payload, redelivered=True)
+
+  assert again["status"] == "duplicate"
+  assert again["signal_id"] == first["signal_id"]
+  # One row, one notice, and still nothing published.
+  assert len(signal_repo.logged) == 1
+  assert len(notifier.messages) == 1
+  assert publisher.published == []
+
+
+async def test_a_failed_rejection_notification_still_persists_the_row():
+  service, _, notifier, _, signal_repo = _make_service(max_age_seconds=60)
+
+  async def broken_send(message):
+    raise RuntimeError("telegram down")
+
+  notifier.send_message = broken_send
+  result = await service.handle_enqueued(payload=_payload(timestamp=_seconds_ago(500)))
+
+  assert result["status"] == "rejected"
+  assert signal_repo.logged_statuses == [SignalStatusEnum.REJECTED]
+
+
+async def test_a_rejection_that_cannot_be_persisted_goes_back_to_jetstream():
+  """Nothing is published either way, so a redelivery costs only the delay —
+  and the refusal is still owed to the table."""
+  service, _, _, _, _ = _make_service(max_age_seconds=60, signal_id="__persist_fail__")
+
+  with pytest.raises(RuntimeError, match="rejected signal"):
+    await service.handle_enqueued(payload=_payload(timestamp=_seconds_ago(500)))
+
+
+# ── Which path the limit covers ─────────────────────────────────────
+
+
+async def test_enqueue_stamps_the_envelope_with_its_source():
+  service, publisher, _, _, _ = _make_service()
+  await service.enqueue(_payload())
+
+  envelope = publisher.enqueued[0]["envelope"]
+  assert envelope[ENVELOPE_SOURCE_KEY] == SOURCE_WEBHOOK
+  # Beside the payload, never inside it: the payload schema is one per
+  # producer, and the idempotency digest is taken from the payload alone.
+  assert ENVELOPE_SOURCE_KEY not in envelope["payload"]
+
+
+async def test_a_webhook_alert_is_not_gated_by_default():
+  """A TradingView template may interpolate the bar's open time, which would
+  put every entry on an M5 chart past the limit."""
+  service, publisher, notifier, _, signal_repo = _make_service(max_age_seconds=60)
+
+  result = await service.handle_enqueued(
+    payload=_payload(timestamp=_seconds_ago(900)), source=SOURCE_WEBHOOK
+  )
+
+  assert result["status"] == "accepted"
+  assert signal_repo.logged_statuses == [SignalStatusEnum.QUEUED]
+  assert len(publisher.published) == 1
+  assert notifier.messages == []
+
+
+async def test_a_webhook_alert_is_gated_once_the_switch_is_on():
+  service, publisher, _, _, signal_repo = _make_service(
+    max_age_seconds=60, max_age_gates_webhook=True
+  )
+
+  result = await service.handle_enqueued(
+    payload=_payload(timestamp=_seconds_ago(900)), source=SOURCE_WEBHOOK
+  )
+
+  assert result["status"] == "rejected"
+  assert signal_repo.logged_statuses == [SignalStatusEnum.REJECTED]
+  assert publisher.published == []
+
+
+async def test_an_envelope_with_no_source_is_read_as_a_direct_publish():
+  """The stricter treatment is the default, which is the right way round for a
+  key a producer may not know to send."""
+  service, publisher, _, _, _ = _make_service(max_age_seconds=60)
+
+  result = await service.handle_enqueued(
+    payload=_payload(timestamp=_seconds_ago(900)), source=None
+  )
+
+  assert result["status"] == "rejected"
+  assert publisher.published == []
+
+
+# ── The closes of a rejected cycle ──────────────────────────────────
+
+
+@pytest.mark.parametrize(
+  "action",
+  [
+    SignalActionEnum.TP1,
+    SignalActionEnum.TP2,
+    SignalActionEnum.TP,
+    SignalActionEnum.SL,
+    SignalActionEnum.R_SL,
+    SignalActionEnum.FLAT,
+  ],
+)
+async def test_a_close_of_a_rejected_cycle_is_rejected_too(action):
+  """An orphan FLAT reads as "close everything on this strategy" to a worker
+  that tracks positions per symbol, and would flatten an unrelated trade."""
+  service, publisher, notifier, broadcaster, signal_repo = _make_service(
+    max_age_seconds=60
+  )
+  signal_repo.cycle_rejected = True
+
+  result = await service.handle_enqueued(
+    payload=_payload(action=action, timestamp=_seconds_ago(5))
+  )
+
+  assert result["status"] == "rejected"
+  assert signal_repo.logged_statuses == [SignalStatusEnum.REJECTED]
+  assert publisher.published == []
+  assert publisher.flats == []
+  assert broadcaster.calls == []
+  assert "cycle was rejected" in notifier.messages[0]
+
+
+async def test_a_close_of_a_live_cycle_is_forwarded():
+  service, publisher, _, _, signal_repo = _make_service(max_age_seconds=60)
+  signal_repo.cycle_rejected = False
+
+  result = await service.handle_enqueued(
+    payload=_payload(action=SignalActionEnum.TP1, timestamp=_seconds_ago(5))
+  )
+
+  assert result["status"] == "accepted"
+  assert len(publisher.published) == 1
+
+
+async def test_the_cycle_is_checked_whatever_path_the_close_arrived_on():
+  """The question is what the broker's own records say, not who is asking, so
+  this gate is not scoped by source the way the freshness limit is."""
+  service, publisher, _, _, signal_repo = _make_service(
+    max_age_seconds=60, max_age_gates_webhook=False
+  )
+  signal_repo.cycle_rejected = True
+
+  result = await service.handle_enqueued(
+    payload=_payload(action=SignalActionEnum.FLAT), source=SOURCE_WEBHOOK
+  )
+
+  assert result["status"] == "rejected"
+  assert publisher.flats == []
+
+
+async def test_the_cycle_lookup_is_keyed_on_strategy_and_cycle_id():
+  service, _, _, _, signal_repo = _make_service(max_age_seconds=60)
+  payload = _payload(action=SignalActionEnum.SL)
+
+  await service.handle_enqueued(payload=payload)
+
+  # Not on symbol: the column holds it exactly as the producer spelled it.
+  assert signal_repo.cycle_lookups == [("strat", payload.signal_uxid)]
+
+
+async def test_an_entry_never_asks_about_the_cycle():
+  """An entry opens the cycle; there is nothing to ask about yet, and the
+  lookup is a database round trip per signal."""
+  service, _, _, _, signal_repo = _make_service(max_age_seconds=60)
+
+  await service.handle_enqueued(payload=_payload(timestamp=_seconds_ago(5)))
+
+  assert signal_repo.cycle_lookups == []
+
+
+async def test_a_failed_cycle_lookup_goes_back_to_jetstream():
+  """Reading "could not look" as "the entry is fine" is how an orphan close
+  reaches a worker, so the close waits for a redelivery instead."""
+  service, publisher, _, _, signal_repo = _make_service(max_age_seconds=60)
+  signal_repo.cycle_lookup_raises = True
+
+  with pytest.raises(RuntimeError, match="database unavailable"):
+    await service.handle_enqueued(payload=_payload(action=SignalActionEnum.FLAT))
+
+  assert publisher.flats == []
+  assert signal_repo.logged == []
