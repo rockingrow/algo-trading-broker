@@ -1,19 +1,25 @@
 """
-broker/services/broadcast_clean_service.py — Deleting signal messages on request.
+broker/services/broadcast_clean_service.py — Cutting signal messages down to one
+line on request.
 
-An operator can take the Telegram messages of past or running trades out of the
-broadcast chats in one go (``POST /admin/broadcast-messages/clean``). A channel
-can hold thousands of them and Telegram is called once per message, paced, so a
-run takes minutes: the request only starts it, and the run carries on in the
-background while the API reports how far it has come. Each trade is deleted by
-the dispatcher, because it is the only writer of a broadcast message and holds
-the per-cycle lock (:meth:`BroadcastDispatcher.clean_cycle`).
+An operator can cut the Telegram messages of past or running trades down to the
+single line that identifies the trade, in one go
+(``POST /admin/broadcast-messages/clean``). A channel can hold thousands of them
+and Telegram is called once per message, paced, so a run takes minutes: the
+request only starts it, and the run carries on in the background while the API
+reports how far it has come. Each trade is collapsed by the dispatcher, because
+it is the only writer of a broadcast message and holds the per-cycle lock
+(:meth:`BroadcastDispatcher.clean_cycle`).
+
+The messages are edited, not deleted: Telegram only lets a bot delete a message
+for 48 hours after it was posted, and most of what an operator wants cleared is
+older than that. An edit works at any age.
 
 One run at a time, and at most ``TRADES_PER_RUN`` trades in it. The trades it
 covers are listed when it starts, so what is posted afterwards is not touched. A
 run cut short — by a restart, by the cap, or by Telegram not answering — is
-finished by starting another: what is already gone is recorded as gone and not
-listed again. Progress is kept in memory only.
+finished by starting another: what is already down to its line is recorded as
+such and not listed again. Progress is kept in memory only.
 """
 
 from __future__ import annotations
@@ -30,8 +36,7 @@ from broker.interfaces import BroadcastMessageRepository, Notifier
 from broker.interfaces.db_protocol import TelegramMessageCount
 from broker.logger import get_logger
 from broker.schemas.core import BroadcastCleanRunStateEnum, BroadcastCleanScopeEnum
-from broker.services.broadcast_service import BroadcastDispatcher
-from broker.services.notification_service import DeleteOutcome
+from broker.services.broadcast_service import BroadcastDispatcher, CollapseOutcome
 from broker.settings import settings
 
 log = get_logger(__name__)
@@ -49,12 +54,11 @@ MAX_FAILURES_IN_A_ROW = 5
 #: How long shutdown waits for the trade being cleaned before cancelling it.
 #: Well under the ten seconds Docker gives a container to stop.
 STOP_TIMEOUT_SECONDS = 5.0
-#: Trades one run takes, the oldest first. A trade averages three messages
-#: (private and public bodies, a reply notice or two) and every message is a
-#: paced Telegram call, so this is around half an hour of deleting: long enough
-#: to clear a channel in a few runs, short enough that an operator can watch one
-#: end, and bounded whatever the table holds. Raise it per request if you mean
-#: to wait longer.
+#: Trades one run takes, the oldest first. A trade carries two messages (the
+#: private and the public body) and each is a paced Telegram call, so this is
+#: around twenty minutes of editing: long enough to clear a channel in a few
+#: runs, short enough that an operator can watch one end, and bounded whatever
+#: the table holds. Raise it per request if you mean to wait longer.
 TRADES_PER_RUN = 500
 
 
@@ -77,14 +81,12 @@ class CleanRun:
   #: Trades listed when the run started, and how many it has been through.
   trades: int = 0
   processed: int = 0
-  #: True when the cap left trades out: there is more to delete, and the next
+  #: True when the cap left trades out: there is more to collapse, and the next
   #: run picks up where this one stopped.
   capped: bool = False
-  #: Messages and reply notices taken out of Telegram.
-  deleted: int = 0
-  #: Trades left with a message Telegram would not delete.
-  refused: int = 0
-  #: Trades left with a message because Telegram or the database did not answer.
+  #: Messages cut down to their one line.
+  collapsed: int = 0
+  #: Trades left showing in full because Telegram or the database did not answer.
   failed: int = 0
 
 
@@ -124,8 +126,8 @@ class BroadcastCleanService:
     return self._latest
 
   async def counts(self) -> dict[BroadcastCleanScopeEnum, TelegramMessageCount]:
-    """What each scope would find in Telegram right now."""
-    per_status = await self._repository.count_messages_on_telegram()
+    """What each scope would find still showing in full in Telegram right now."""
+    per_status = await self._repository.count_full_messages()
     counts: dict[BroadcastCleanScopeEnum, TelegramMessageCount] = {}
     for scope in BroadcastCleanScopeEnum:
       covered = [
@@ -159,7 +161,7 @@ class BroadcastCleanService:
     created_before: datetime | None = None,
     limit: int | None = None,
   ) -> CleanRun:
-    """List the trades *scope* covers and start deleting their messages.
+    """List the trades *scope* covers and start cutting their messages down.
 
     *created_before* bounds the run to the trades that existed at a given
     moment — the moment an operator was shown what the clean would take. It is
@@ -169,14 +171,14 @@ class BroadcastCleanService:
 
     *limit* is how many trades this run takes, the oldest first
     (:data:`TRADES_PER_RUN` by default), and must be at least one: a run of no
-    trades would report ``capped`` with nothing deleted, and a negative one is
+    trades would report ``capped`` with nothing collapsed, and a negative one is
     an error the database would raise. The run says in ``capped`` whether it
     left any out, so whoever started it knows to run it again rather than take
     "finished" for "nothing left".
 
     Returns as soon as the run is going. Raises :class:`ValueError` for a limit
     below one, :class:`CleanInProgressError` while another run is going, and
-    :class:`CleanUnavailableError` when nothing could be deleted anyway.
+    :class:`CleanUnavailableError` when nothing could be collapsed anyway.
     """
     if limit is not None and limit < 1:
       raise ValueError(f"A clean run takes at least one trade, not {limit}")
@@ -194,7 +196,7 @@ class BroadcastCleanService:
     # are being listed has to find a run going.
     self._latest = run
     try:
-      cycle_ids = await self._repository.list_cycle_ids_on_telegram(
+      cycle_ids = await self._repository.list_cycle_ids_to_collapse(
         statuses=statuses_in(scope),
         created_before=created_before,
         # One more than the cap, which is how the run knows there is a next one
@@ -232,13 +234,12 @@ class BroadcastCleanService:
       run.state = final
       run.finished_at = datetime.now(timezone.utc)
     log.info(
-      "Broadcast clean %s scope=%s trades=%d/%d deleted=%d refused=%d failed=%d",
+      "Broadcast clean %s scope=%s trades=%d/%d collapsed=%d failed=%d",
       final.value.lower(),
       run.scope.value,
       run.processed,
       run.trades,
-      run.deleted,
-      run.refused,
+      run.collapsed,
       run.failed,
     )
     if final is not BroadcastCleanRunStateEnum.STOPPED:
@@ -255,40 +256,38 @@ class BroadcastCleanService:
       if outcome is None:
         return BroadcastCleanRunStateEnum.STOPPED
       run.processed += 1
-      if outcome is DeleteOutcome.FAILED:
+      if outcome is CollapseOutcome.FAILED:
         run.failed += 1
         failures_in_a_row += 1
         if failures_in_a_row >= MAX_FAILURES_IN_A_ROW:
           return BroadcastCleanRunStateEnum.FAILED
         continue
       failures_in_a_row = 0
-      if outcome is DeleteOutcome.REFUSED:
-        run.refused += 1
     return BroadcastCleanRunStateEnum.FINISHED
 
   async def _clean_trade(
     self, cycle_id: uuid.UUID, run: CleanRun
-  ) -> DeleteOutcome | None:
+  ) -> CollapseOutcome | None:
     """Clean one trade, waiting and trying again while that may help.
 
     None when the run was stopped during a wait.
     """
     for attempt in range(1, ATTEMPTS_PER_TRADE + 1):
       try:
-        deletion = await self._dispatcher.clean_cycle(
+        collapse = await self._dispatcher.clean_cycle(
           cycle_id, scope=run.scope, pause_seconds=self._pause
         )
       except Exception as exc:
         log.exception("Failed to clean broadcast cycle id=%s: %s", cycle_id, exc)
-        return DeleteOutcome.FAILED
-      run.deleted += deletion.deleted
-      if deletion.outcome is not DeleteOutcome.FAILED:
-        return deletion.outcome
+        return CollapseOutcome.FAILED
+      run.collapsed += collapse.collapsed
+      if collapse.outcome is not CollapseOutcome.FAILED:
+        return collapse.outcome
       if attempt < ATTEMPTS_PER_TRADE and await self._sleep(
-        max(deletion.retry_after, self._retry_wait)
+        max(collapse.retry_after, self._retry_wait)
       ):
         return None
-    return DeleteOutcome.FAILED
+    return CollapseOutcome.FAILED
 
   async def _sleep(self, seconds: float) -> bool:
     """Wait *seconds*, or less if the service is stopped. True when it was."""
@@ -304,13 +303,8 @@ class BroadcastCleanService:
       f"{em.GEAR} <b>Signal messages clean: {run.state.value}</b>",
       f"Scope: <code>{run.scope.value}</code>",
       f"Trades: <b>{run.processed}/{run.trades}</b>",
-      f"Deleted: <b>{run.deleted}</b> message(s)",
+      f"Collapsed: <b>{run.collapsed}</b> message(s)",
     ]
-    if run.refused:
-      lines.append(
-        f"Refused by Telegram: <b>{run.refused}</b> trade(s). Check that the bot is "
-        "an admin with the 'Delete messages' right in every broadcast chat."
-      )
     if run.failed:
       lines.append(f"Failed: <b>{run.failed}</b> trade(s). Run the clean again.")
     if run.capped:

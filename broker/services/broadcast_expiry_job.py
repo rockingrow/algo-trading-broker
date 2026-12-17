@@ -1,20 +1,24 @@
 """
-broker/services/broadcast_expiry_job.py — Nightly deletion of expired broadcast
+broker/services/broadcast_expiry_job.py — Nightly collapse of expired broadcast
 messages.
 
 A broadcast cycle that closes is stamped with the moment its Telegram messages
-become due for deletion (``broadcast_messages.expires_at``). This job wakes at
-00:00 in the notification timezone, lists the cycles past their deadline and
-has the dispatcher delete each one's message and reply notices — the
-dispatcher, because it is the only writer of a broadcast message and holds the
-per-cycle lock.
+become due to be cut down to one line
+(``broadcast_messages.expires_at``). This job wakes at 00:00 in the notification
+timezone, lists the cycles past their deadline and has the dispatcher collapse
+each one's message — the dispatcher, because it is the only writer of a
+broadcast message and holds the per-cycle lock.
 
-Nothing runs at startup: a deploy at noon deletes nothing, the next midnight
-does. A delete that failed — a timeout, a rate limit — is tried again a few times
-the same night, and on later nights for as long as it takes. One Telegram
-refused, as it does for a bot missing its "Delete messages" right, waits for the
-next night, is reported to the operator, and is given up on ``GIVE_UP_AFTER``
-the first refusal.
+The message is *edited*, not deleted. Telegram only lets a bot delete a message
+for 48 hours after it was posted, and a closed trade is dealt with days later, so
+every delete worth making was refused; an edit has no such deadline. What stays
+behind is the picture of a message that carries a position chart (Telegram cannot
+turn a photo back into text) and the reply notices under it.
+
+Nothing runs at startup: a deploy at noon collapses nothing, the next midnight
+does. An edit that failed — a timeout, a rate limit — is tried again a few times
+the same night, and on later nights for as long as it takes; there is no refusal
+to give up on, because a bot may always edit a message it posted itself.
 """
 
 from __future__ import annotations
@@ -30,16 +34,12 @@ from broker.domain.broadcast_expiry import is_expiry_enabled
 from broker.helpers.timezone_helper import parse_offset_hours
 from broker.interfaces import BroadcastMessageRepository, SettingRepository
 from broker.logger import get_logger
-from broker.services.broadcast_service import BroadcastDispatcher
-from broker.services.notification_service import DeleteOutcome
+from broker.services.broadcast_service import BroadcastDispatcher, CollapseOutcome
 from broker.settings import settings
 
 log = get_logger(__name__)
 
-#: How long after Telegram first refused to delete a cycle's messages they are
-#: still tried for.
-GIVE_UP_AFTER = timedelta(days=14)
-#: How long shutdown waits for the cycle being deleted before cancelling it.
+#: How long shutdown waits for the cycle being collapsed before cancelling it.
 #: Well under the ten seconds Docker gives a container to stop.
 STOP_TIMEOUT_SECONDS = 5.0
 #: Passes of one night, and the gap between them, while something is left.
@@ -62,7 +62,7 @@ def next_midnight(now: datetime, offset_hours: float) -> datetime:
 
 
 class BroadcastExpiryJob:
-  """Background task that deletes expired broadcast messages every midnight."""
+  """Background task that collapses expired broadcast messages every midnight."""
 
   def __init__(
     self,
@@ -86,6 +86,8 @@ class BroadcastExpiryJob:
     self._stop_timeout = stop_timeout_seconds
     self._task: Optional[asyncio.Task] = None
     self._stop = asyncio.Event()
+    #: Cycles this night could not address a chat of; see :meth:`run_night`.
+    self._stuck: set[uuid.UUID] = set()
 
   async def start(self) -> None:
     """Launch the scheduling loop; safe to call once per app lifetime."""
@@ -98,9 +100,10 @@ class BroadcastExpiryJob:
   async def stop(self) -> None:
     """Signal the loop to exit, and cancel it if it does not within seconds.
 
-    A cycle being deleted can wait on Telegram for longer than a container is
-    given to shut down. Cutting it off is safe: whatever it had already deleted
-    is answered as missing the next time it is tried.
+    A cycle being collapsed can wait on Telegram for longer than a container is
+    given to shut down. Cutting it off is safe: a message already cut down is
+    answered "message is not modified" the next time it is tried, and one that
+    was not is listed again.
     """
     self._stop.set()
     if self._task is not None:
@@ -159,89 +162,76 @@ class BroadcastExpiryJob:
 
   async def run_night(self) -> None:
     """One night's work: a pass, and further passes while something is left."""
-    refused: set[uuid.UUID] = set()
-    # Wider than ``refused``: a trade refused in one chat and timed out in
-    # another is retried tonight, and still has to be reported.
-    reported: set[uuid.UUID] = set()
+    # Cycles holding a message in a chat this broker cannot address are
+    # collected across the night's passes: they are listed again night after
+    # night, and nothing but an operator fixing the setting will change that.
+    self._stuck = set()
     for attempt in range(1, PASSES_PER_NIGHT + 1):
-      left = await self.run_once(refused, reported)
+      left = await self.run_once()
       if not left or attempt == PASSES_PER_NIGHT:
         break
       if await self._sleep(self._pass_gap):
         break
-    if reported:
+    if self._stuck:
       # ERROR, and once a night: that is the level forwarded to the operator,
-      # who is the only one that can fix a refusal before the cycles are given
-      # up on. The refusal of each message stays at WARNING.
+      # who is the only one who can fix the chat id. Each unusable id itself
+      # stays at WARNING, logged by the dispatcher.
       log.error(
-        "Telegram refused to delete the expired broadcast messages of %d "
-        "trade(s). Check that the bot is an admin with the 'Delete messages' "
-        "right in every broadcast chat; they are tried again nightly for %d days.",
-        len(reported),
-        GIVE_UP_AFTER.days,
+        "%d trade(s) keep a broadcast message in a chat whose id cannot be "
+        "used. Check public_broadcast_chat_ids and "
+        "TELEGRAM_PRIVATE_BROADCAST_CHAT_IDS against the warnings above; until "
+        "then these trades are listed again every night and nothing is cut "
+        "down.",
+        len(self._stuck),
       )
 
   async def _enabled(self) -> bool:
-    # Strict: deleting cannot be undone, so a switch that cannot be read must
-    # not read as "on".
+    # Strict: a switch that cannot be read must not read as "on". An edited
+    # message cannot be put back, so this is as final as a delete was.
     return is_expiry_enabled(await self._settings.get_strict(CLOSED_MESSAGE_EXPIRY_KEY))
 
-  async def run_once(
-    self,
-    refused: set[uuid.UUID] | None = None,
-    reported: set[uuid.UUID] | None = None,
-  ) -> int:
+  async def run_once(self) -> int:
     """One pass over the expired cycles. Returns how many are worth another pass.
 
-    A cycle Telegram refused to let go of is added to *refused* and skipped by
-    the passes that share the set: asking again in a quarter of an hour gets
-    the same answer. *reported* collects every cycle with a refusal in any chat,
-    including those another chat keeps worth retrying.
+    Cycles whose message sits in a chat this broker cannot address go into
+    ``self._stuck`` (see
+    :meth:`BroadcastDispatcher.collapse_expired_cycle`), so a night reports
+    them once instead of counting them as collapsed.
     """
     if not settings.telegram.ENABLED or not await self._enabled():
-      # Nothing is tried tonight, so nothing may come closer to being given up
-      # on: a refused message is owed its full period once this is back on.
-      await self._repository.clear_delete_refusals()
       return 0
-    if refused is None:
-      refused = set()
-    if reported is None:
-      reported = set()
 
-    now = self._clock()
-    listed = await self._repository.list_expired_cycle_ids(
-      now=now, give_up_before=now - GIVE_UP_AFTER
-    )
-    cycle_ids = [cycle_id for cycle_id in listed if cycle_id not in refused]
-    cleared = denied = left = 0
+    cycle_ids = await self._repository.list_expired_cycle_ids(now=self._clock())
+    collapsed = left = unusable = 0
     for cycle_id in cycle_ids:
       # Asked per cycle: a pass can run for minutes, and an operator switching
       # the feature off in the middle of it means stop.
       if self._stop.is_set() or not await self._enabled():
         break
       try:
-        outcome = await self._dispatcher.delete_expired_cycle(
-          cycle_id, pause_seconds=self._pause, refusals=reported
+        outcome = await self._dispatcher.collapse_expired_cycle(
+          cycle_id, pause_seconds=self._pause, stuck=self._stuck
         )
       except Exception as exc:
         log.exception(
-          "Failed to delete expired broadcast cycle id=%s: %s", cycle_id, exc
+          "Failed to collapse expired broadcast cycle id=%s: %s", cycle_id, exc
         )
         left += 1
         continue
-      if outcome is DeleteOutcome.FAILED:
+      if outcome is CollapseOutcome.FAILED:
         left += 1
-      elif outcome is DeleteOutcome.REFUSED:
-        refused.add(cycle_id)
-        denied += 1
+      elif cycle_id in self._stuck:
+        # Not collapsed and not worth another pass: the chat id itself is the
+        # problem, and it will be the same one in a quarter of an hour.
+        unusable += 1
       else:
-        cleared += 1
+        collapsed += 1
     if cycle_ids:
       log.info(
-        "Expired broadcast messages: %d cycle(s) cleared, %d refused by Telegram, "
-        "%d left to retry",
-        cleared,
-        denied,
+        "Expired broadcast messages: %d cycle(s) collapsed, %d left to retry, "
+        "%d waiting on a chat id that cannot be used",
+        collapsed,
         left,
+        unusable,
       )
     return left

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -38,6 +39,7 @@ from broker.providers import (
   get_publisher,
   get_setting_repository,
   get_signal_broadcaster,
+  get_signal_lookup,
   get_signal_service,
   get_trade_repository,
 )
@@ -49,8 +51,11 @@ from broker.schemas.account_schema import (
   compose_worker_id,
 )
 from broker.schemas.core import (
+  BroadcastAudienceEnum,
   BroadcastCleanRunStateEnum,
   BroadcastCleanScopeEnum,
+  BroadcastStatusEnum,
+  BroadcastTelegramStateEnum,
   SignalActionEnum,
 )
 from broker.schemas.publisher_schema import SystemActionEnum
@@ -60,6 +65,7 @@ from broker.services.broadcast_clean_service import (
   CleanRun,
   CleanUnavailableError,
 )
+from broker.services.signal_lookup_service import SignalChatCopy, SignalLookup
 
 API_KEY = "test-api-key"
 
@@ -495,7 +501,7 @@ def test_broadcast_messages_are_counted_per_scope(ctx, cleaner):
   }
   assert body["run"] is None
   assert body["trades_per_run"] == 500
-  # Sent back as the clean's cutoff, so the run deletes what was counted here.
+  # Sent back as the clean's cutoff, so the run collapses what was counted here.
   assert datetime.fromisoformat(body["counted_at"]) <= datetime.now(timezone.utc)
 
 
@@ -507,8 +513,7 @@ def test_broadcast_messages_carries_the_latest_run(ctx, cleaner):
     finished_at=datetime(2026, 1, 1, 0, 5, tzinfo=timezone.utc),
     trades=13,
     processed=13,
-    deleted=47,
-    refused=1,
+    collapsed=47,
   )
 
   run = ctx["client"].get("/admin/broadcast-messages").json()["run"]
@@ -519,8 +524,7 @@ def test_broadcast_messages_carries_the_latest_run(ctx, cleaner):
     "capped": False,
     "trades": 13,
     "processed": 13,
-    "deleted": 47,
-    "refused": 1,
+    "collapsed": 47,
     "failed": 0,
     "started_at": "2026-01-01T00:00:00Z",
     "finished_at": "2026-01-01T00:05:00Z",
@@ -556,7 +560,7 @@ def test_a_clean_run_refuses_a_limit_outside_the_bounds(ctx, cleaner, limit):
   assert cleaner.requested == []
 
 
-def test_a_clean_run_deletes_only_what_was_counted(ctx, cleaner):
+def test_a_clean_run_collapses_only_what_was_counted(ctx, cleaner):
   """The count's own timestamp comes back as the run's cutoff."""
   counted_at = "2026-12-17T09:00:00Z"
 
@@ -623,6 +627,143 @@ def test_clean_endpoints_answer_503_before_startup_has_wired_the_service(ctx):
   resp = ctx["client"].get("/admin/broadcast-messages")
 
   assert resp.status_code == 503
+
+
+# ── One trade, by the signal id (admin) ─────────────────────────────
+
+
+class FakeLookup:
+  """Stands in for ``SignalLookupService``: one scripted trade."""
+
+  def __init__(self, found=None, error=None):
+    self.found = found
+    self.error = error
+    self.asked: list[str] = []
+
+  async def find(self, signal_uxid):
+    self.asked.append(signal_uxid)
+    if self.error is not None:
+      raise self.error
+    return self.found
+
+
+def _lookup(ctx, **kwargs) -> FakeLookup:
+  fake = FakeLookup(**kwargs)
+  ctx["client"].app.dependency_overrides[get_signal_lookup] = lambda: fake
+  return fake
+
+
+def _found() -> SignalLookup:
+  cycle = SimpleNamespace(
+    signal_uxid="9F2C4B7E18A3D605",
+    symbol="XAGUSD",
+    strategy="strat",
+    timeframe="15",
+    status=BroadcastStatusEnum.CLOSED,
+    latest_action=SignalActionEnum.TP2,
+    createdAt=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    expires_at=datetime(2026, 1, 4, tzinfo=timezone.utc),
+    cleaned_at=None,
+  )
+  return SignalLookup(
+    cycle=cycle,
+    bodies={
+      BroadcastAudienceEnum.PRIVATE: "the private body",
+      BroadcastAudienceEnum.PUBLIC: "the public body",
+    },
+    chats=[
+      SignalChatCopy(
+        audience=BroadcastAudienceEnum.PRIVATE,
+        chat_id="-1002173777783",
+        message_id="101",
+        telegram_state=BroadcastTelegramStateEnum.ON_TELEGRAM,
+        link="https://t.me/c/2173777783/101",
+      ),
+      SignalChatCopy(
+        audience=BroadcastAudienceEnum.PUBLIC,
+        chat_id="@signals",
+        message_id="102",
+        telegram_state=BroadcastTelegramStateEnum.EXPIRED,
+        link="https://t.me/signals/102",
+      ),
+    ],
+  )
+
+
+def test_a_trade_is_looked_up_by_its_signal_id(ctx):
+  lookup = _lookup(ctx, found=_found())
+
+  resp = ctx["client"].get("/admin/broadcast-messages/9F2C4B7E18A3D605")
+
+  assert resp.status_code == 200
+  body = resp.json()
+  assert lookup.asked == ["9F2C4B7E18A3D605"]
+  assert body["symbol"] == "XAGUSD"
+  assert body["strategy"] == "strat"
+  assert body["status"] == "CLOSED"
+  assert body["created_at"] == "2026-01-01T00:00:00Z"
+  # The operator's copy, not the channel's: this is what the collapsed line
+  # sends them looking for.
+  assert body["body"] == "the private body"
+  assert body["chats"] == [
+    {
+      "audience": "PRIVATE",
+      "chat_id": "-1002173777783",
+      "message_id": "101",
+      "telegram_state": "ON_TELEGRAM",
+      "link": "https://t.me/c/2173777783/101",
+    },
+    {
+      "audience": "PUBLIC",
+      "chat_id": "@signals",
+      "message_id": "102",
+      "telegram_state": "EXPIRED",
+      "link": "https://t.me/signals/102",
+    },
+  ]
+
+
+def test_an_operator_sees_a_trade_that_was_never_broadcast_publicly(ctx):
+  """The gate on ``/v1/telegram/.../signals`` is not this endpoint's.
+
+  A broker with no public chat configured broadcasts to the operator alone, and
+  those trades are exactly the ones they ask about here.
+  """
+  found = _found()
+  _lookup(
+    ctx,
+    found=SignalLookup(
+      cycle=found.cycle,
+      bodies=found.bodies,
+      chats=[
+        chat for chat in found.chats if chat.audience is BroadcastAudienceEnum.PRIVATE
+      ],
+    ),
+  )
+
+  resp = ctx["client"].get("/admin/broadcast-messages/9F2C4B7E18A3D605")
+
+  assert resp.status_code == 200
+  assert resp.json()["body"] == "the private body"
+
+
+def test_an_unknown_signal_id_is_a_404(ctx):
+  _lookup(ctx, found=None)
+
+  resp = ctx["client"].get("/admin/broadcast-messages/NOPE")
+
+  assert resp.status_code == 404
+  assert "NOPE" in resp.json()["detail"]
+
+
+def test_a_lookup_that_cannot_run_is_a_503(ctx):
+  """A database outage must not read as "no such signal"."""
+  _lookup(ctx, error=RuntimeError("db down"))
+
+  resp = ctx["client"].get("/admin/broadcast-messages/9F2C4B7E18A3D605")
+
+  assert resp.status_code == 503
+  assert resp.json()["detail"] == "Failed to look up the signal"
 
 
 # ── Trades ──────────────────────────────────────────────────────────

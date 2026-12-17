@@ -9,7 +9,14 @@ from broker.constants import (
   MIN_CLOSED_MESSAGE_TTL_SECONDS,
 )
 from broker.schemas.account_schema import MarketTypeEnum
-from broker.schemas.core import BroadcastCleanRunStateEnum, BroadcastCleanScopeEnum
+from broker.schemas.core import (
+  BroadcastAudienceEnum,
+  BroadcastCleanRunStateEnum,
+  BroadcastCleanScopeEnum,
+  BroadcastStatusEnum,
+  BroadcastTelegramStateEnum,
+  SignalActionEnum,
+)
 
 
 class SettingToggleResponse(BaseModel):
@@ -32,8 +39,8 @@ class BroadcastCleanRequest(BaseModel):
   scope: BroadcastCleanScopeEnum = Field(
     ...,
     description=(
-      "Which trades' messages to delete: CLOSED, or ALL — which reaches the "
-      "running trades as well"
+      "Which trades' public messages to cut down to one line: CLOSED, or ALL — "
+      "which reaches the running trades as well"
     ),
   )
   created_before: Optional[datetime] = Field(
@@ -41,7 +48,7 @@ class BroadcastCleanRequest(BaseModel):
     description=(
       "Only trades broadcast before this moment, normally the `counted_at` of "
       "the `GET /admin/broadcast-messages` the operator was shown. Leave it out "
-      "to delete whatever is there when the run starts"
+      "to cover whatever is there when the run starts"
     ),
   )
   limit: Optional[int] = Field(
@@ -51,25 +58,31 @@ class BroadcastCleanRequest(BaseModel):
     description=(
       "How many trades this run takes, the oldest first. Left out, the broker's "
       "own `trades_per_run` applies. The run answers `capped` when it left any "
-      "out, so there is more to delete"
+      "out, so there is more to collapse"
     ),
   )
 
 
 class TelegramMessageCountResponse(BaseModel):
-  """What one scope of trades still has in the broadcast chats."""
+  """What one scope of trades still shows in full in the public chats."""
 
   model_config = ConfigDict(from_attributes=True)
 
-  trades: int = Field(..., description="Trades with a message that can be deleted")
+  trades: int = Field(
+    ..., description="Trades with a message that still shows the whole trade"
+  )
   messages: int = Field(
-    ..., description="Messages and reply notices that can be deleted, over every chat"
+    ...,
+    description=(
+      "Such messages, over every public chat. What a clean leaves alone is not "
+      "counted: the private chats and the reply notices"
+    ),
   )
   unconfirmed: int = Field(
     ...,
     description=(
       "Messages probably posted but never confirmed by Telegram: there is no id to "
-      "delete them by"
+      "edit them by"
     ),
   )
 
@@ -86,16 +99,14 @@ class BroadcastCleanRunResponse(BaseModel):
   capped: bool = Field(
     False,
     description=(
-      "Whether the limit left trades out. True means there is more to delete: "
+      "Whether the limit left trades out. True means there is more to collapse: "
       "run the clean again, and it carries on from the oldest trade left"
     ),
   )
-  deleted: int = Field(..., description="Messages and reply notices deleted")
-  refused: int = Field(
-    ..., description="Trades left with a message Telegram would not delete"
-  )
+  collapsed: int = Field(..., description="Messages cut down to their one line")
   failed: int = Field(
-    ..., description="Trades left with a message because a call did not get through"
+    ...,
+    description="Trades left showing in full because a call did not get through",
   )
   started_at: datetime
   finished_at: Optional[datetime] = None
@@ -108,7 +119,7 @@ class BroadcastMessagesResponse(BaseModel):
     ...,
     description=(
       "When these counts were taken. Send it back as the clean request's "
-      "`created_before` so the run deletes what was counted here and nothing "
+      "`created_before` so the run covers what was counted here and nothing "
       "broadcast since"
     ),
   )
@@ -123,6 +134,68 @@ class BroadcastMessagesResponse(BaseModel):
   run: Optional[BroadcastCleanRunResponse] = Field(
     None,
     description="The clean run in progress, else the last one since the broker started",
+  )
+
+
+class BroadcastSignalChatResponse(BaseModel):
+  """One chat's copy of a trade, and the link that opens it."""
+
+  model_config = ConfigDict(from_attributes=True)
+
+  audience: BroadcastAudienceEnum
+  chat_id: str
+  message_id: Optional[str] = Field(
+    None, description="Telegram's id for the message, when one was confirmed"
+  )
+  telegram_state: BroadcastTelegramStateEnum = Field(
+    ...,
+    description=(
+      "What this chat's message is, as of the last time the broker touched it. "
+      "`EXPIRED` and `CLEANED` are the two collapsed states: the message is "
+      "there, cut down to its one line"
+    ),
+  )
+  link: Optional[str] = Field(
+    None,
+    description=(
+      "`t.me` link that opens the message itself. Absent when Telegram "
+      "publishes no link to the chat (a conversation with the bot) or when "
+      "nothing was posted there"
+    ),
+  )
+
+
+class BroadcastSignalResponse(BaseModel):
+  """Response of GET /admin/broadcast-messages/{signal_uxid}."""
+
+  signal_uxid: str
+  symbol: str
+  strategy: str
+  timeframe: Optional[str] = None
+  status: BroadcastStatusEnum
+  latest_action: SignalActionEnum
+  created_at: Optional[datetime] = None
+  expires_at: Optional[datetime] = Field(
+    None,
+    description=(
+      "When the public messages of this closed trade become due to be cut down "
+      "to one line. Absent while the trade is open, or if it closed with the "
+      "feature off"
+    ),
+  )
+  cleaned_at: Optional[datetime] = Field(
+    None, description="When an operator asked for this trade's messages to go"
+  )
+  body: str = Field(
+    ...,
+    description=(
+      "The private body, re-rendered whole from the stored events — the "
+      "position block, the action timeline, the strategy and the worker table "
+      "— however the trade ended and whatever its messages were cut down to"
+    ),
+  )
+  chats: list[BroadcastSignalChatResponse] = Field(
+    ..., description="Every chat the trade was broadcast to, in delivery order"
   )
 
 
@@ -237,7 +310,8 @@ class ClosedMessageExpiryRequest(BaseModel):
     ...,
     description=(
       "Whether the broadcast message of a closed trade is cut down to the "
-      "compact closed body and deleted once its time to live has passed."
+      "compact closed body, and then — in the public chats — to a single line "
+      "once its time to live has passed."
     ),
   )
 
@@ -250,8 +324,8 @@ class ClosedMessageTtlRequest(BaseModel):
     ge=MIN_CLOSED_MESSAGE_TTL_SECONDS,
     le=MAX_CLOSED_MESSAGE_TTL_SECONDS,
     description=(
-      "Seconds between a trade closing and its broadcast message becoming due "
-      "for deletion, e.g. 259200 for 3 days. Applies to trades that close from "
+      "Seconds between a trade closing and its broadcast message being cut down "
+      "to one line, e.g. 259200 for 3 days. Applies to trades that close from "
       "now on."
     ),
   )

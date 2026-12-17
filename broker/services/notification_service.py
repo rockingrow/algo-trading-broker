@@ -67,6 +67,25 @@ def _box(text: str) -> str:
   return f"<pre>{text.strip()}</pre>"
 
 
+#: How a closed trade's short bodies open: the compact body and the collapsed
+#: line write the bare word, the reply notice puts the cycle's icon in front.
+_CLOSED_HEADERS = ("[CLOSED]", f"[{em.CYCLE_CLOSED}CLOSED]")
+
+
+def _box_broadcast(text: str) -> str:
+  """Box a broadcast body, unless it is one of a closed trade's short bodies.
+
+  Telegram draws ``<pre>`` as a quote with a copy button, which a finished
+  trade has no use for. A closed body that still carries its full history is
+  several boxes joined by ``</pre>\\n<pre>`` and stays boxed: it needs the outer
+  pair to be valid HTML, and its worker table needs the monospace.
+  """
+  body = text.strip()
+  if body.startswith(_CLOSED_HEADERS) and "<pre>" not in body:
+    return body
+  return _box(body)
+
+
 def _telegram_timeout() -> httpx.Timeout:
   """Short connect budget, longer read budget, for one Bot API call.
 
@@ -335,23 +354,6 @@ class SendResult(NamedTuple):
   message_id: str | None
 
 
-class DeleteOutcome(Enum):
-  """Result of trying to delete a broadcast message.
-
-  MISSING is a success for the caller — the message is not in the chat, which is
-  what it asked for. REFUSED and FAILED both leave it there; they differ in what
-  would help. A refusal is Telegram saying this bot may not delete this message
-  (no "Delete messages" right, too old, kicked from the chat) and needs an
-  operator, while a failure is a timeout or a rate limit and needs only another
-  try.
-  """
-
-  OK = "OK"
-  MISSING = "MISSING"
-  REFUSED = "REFUSED"
-  FAILED = "FAILED"
-
-
 #: Exceptions that leave the outcome of a send genuinely unknown: the request
 #: was on the wire when it broke, so Telegram may have accepted it.
 _UNKNOWN_SEND_ERRORS = (
@@ -368,9 +370,6 @@ _MESSAGE_GONE_MARKERS = (
   "message_id_invalid",
 )
 
-#: What ``deleteMessage`` answers for a message that is already gone.
-_DELETE_GONE_MARKERS = ("message to delete not found", "message_id_invalid")
-
 #: What ``editMessageText`` answers when the message carries media instead.
 _NOT_TEXT_MARKER = "there is no text in the message to edit"
 #: What ``editMessageCaption`` answers when the message is text.
@@ -385,8 +384,9 @@ class BroadcastNotifier:
   message per chat, so the send has to hand back the ``message_id`` for later
   edits, and every subsequent update rewrites that same message in place.
   Like :class:`TelegramNotification`, the body is wrapped in the same
-  ``<pre>`` box (see :func:`_box`) so a cycle reads the same way in the chat
-  as every other broker notification.
+  ``<pre>`` box so a cycle reads the same way in the chat as every other
+  broker notification — except a closed trade's short bodies, which go out as
+  plain text (see :func:`_box_broadcast`).
 
   :class:`TradeCardNotifier` reuses this whole path for the per-owner trade
   card — same HTTP calls, same error classification — and only overrides what
@@ -396,7 +396,7 @@ class BroadcastNotifier:
 
   #: Body formatting applied to every send/edit. Overridable: a trade card
   #: carries its own ``<b>`` markup and must not be boxed.
-  format_text = staticmethod(_box)
+  format_text = staticmethod(_box_broadcast)
 
   #: Errors that make a message unrecoverable for *this* channel.
   gone_markers: tuple[str, ...] = _MESSAGE_GONE_MARKERS
@@ -628,47 +628,6 @@ class BroadcastNotifier:
       response.text,
     )
     return SendResult(SendOutcome.FAILED, None)
-
-  async def delete_message(self, target: ChatTarget, message_id: str) -> DeleteOutcome:
-    """Remove a message this bot posted. See :class:`DeleteOutcome`.
-
-    A request that times out is FAILED even though Telegram may have acted on
-    it: asking again is harmless, and answers MISSING.
-    """
-    if not self._ready(target) or self._cooling_down("deleteMessage", target):
-      return DeleteOutcome.FAILED
-    try:
-      async with httpx.AsyncClient(timeout=_telegram_timeout()) as client:
-        response = await client.post(
-          self._api_url("deleteMessage"),
-          json={"chat_id": target.chat_id, "message_id": message_id},
-        )
-    except Exception as exc:
-      logger.error(
-        "Telegram deleteMessage chat_id=%s message_id=%s raised: %s: %s",
-        target.label,
-        message_id,
-        type(exc).__name__,
-        exc,
-      )
-      return DeleteOutcome.FAILED
-    if response.status_code == 200:
-      return DeleteOutcome.OK
-    self._note_rate_limit(response, target)
-    body = (response.text or "").lower()
-    if any(marker in body for marker in _DELETE_GONE_MARKERS):
-      return DeleteOutcome.MISSING
-    refused = response.status_code in (400, 401, 403)
-    # A refusal repeats for every message of every expired cycle until an
-    # operator acts, so it stays below the level that is forwarded to Telegram.
-    logger.log(
-      logging.WARNING if refused else logging.ERROR,
-      "Telegram deleteMessage failed chat_id=%s message_id=%s: %s",
-      target.label,
-      message_id,
-      response.text,
-    )
-    return DeleteOutcome.REFUSED if refused else DeleteOutcome.FAILED
 
   async def edit_message(
     self,

@@ -45,7 +45,7 @@ class CleanStart(NamedTuple):
   #: could not be reached.
   reason: Optional[str] = None
   #: True when a run may have started all the same — the request reached the
-  #: broker and only the answer went missing. Deleting cannot be undone, so
+  #: broker and only the answer went missing. A collapse cannot be undone, so
   #: that is never reported as nothing having happened.
   unsure: bool = False
 
@@ -140,6 +140,7 @@ class BrokerClientUser(BrokerClient):
     BROADCAST_UNSUBSCRIBE = "{telegram_id}/broadcast/unsubscribe"
     BROADCAST_SUBSCRIBE_ALL = "{telegram_id}/broadcast/subscribe-all"
     BROADCAST_UNSUBSCRIBE_ALL = "{telegram_id}/broadcast/unsubscribe-all"
+    SIGNAL = "{telegram_id}/signals/{signal_uxid}"
 
   async def link(self, token: str, telegram_user_id: int) -> Optional[dict[str, Any]]:
     """Bind a Telegram user to an account via its link token (None if invalid)."""
@@ -175,6 +176,30 @@ class BrokerClientUser(BrokerClient):
     """Return the Telegram user's currently active account, or None if unbound."""
     _, account = await self.resolve_account(telegram_user_id)
     return account
+
+  async def find_signal(
+    self, telegram_user_id: int, signal_uxid: str
+  ) -> tuple[bool, Optional[dict[str, Any]]]:
+    """``(answered, trade)`` for one trade, looked up by its signal id.
+
+    Kept apart like :meth:`resolve_account`'s pair, because the two are told to
+    the user differently: an id nobody recognises is a typo to fix, a broker
+    that did not answer is a command to run again. A 404 also covers an
+    unlinked caller, which is what every other endpoint here answers too.
+    """
+    resp = await self._request(
+      "GET",
+      self._path(
+        self.ENDPOINTS.SIGNAL,
+        telegram_id=telegram_user_id,
+        signal_uxid=signal_uxid,
+      ),
+    )
+    if resp is None:
+      return False, None
+    if resp.status_code == 404:
+      return True, None
+    return True, resp.json()
 
   async def list_accounts(
     self, telegram_user_id: int
@@ -416,6 +441,7 @@ class BrokerClientAdmin(BrokerClient):
     CLOSED_MESSAGE_TTL = "settings/closed-message-ttl"
     BROADCAST_MESSAGES = "broadcast-messages"
     BROADCAST_MESSAGES_CLEAN = "broadcast-messages/clean"
+    BROADCAST_SIGNAL = "broadcast-messages/{signal_uxid}"
 
   async def admin_list_accounts(self) -> Optional[list[dict[str, Any]]]:
     """All trading accounts (includes link_token + linked_user_ids)."""
@@ -650,7 +676,7 @@ class BrokerClientAdmin(BrokerClient):
 
   async def get_closed_message_expiry(self) -> Optional[dict[str, Any]]:
     """GET /admin/settings/closed-message-expiry — whether the broadcast message
-    of a closed trade is cut down and deleted after its TTL."""
+    of a closed trade is cut down to one line after its TTL."""
     return self._json_or_none(
       await self._request("GET", self._path(self.ENDPOINTS.CLOSED_MESSAGE_EXPIRY))
     )
@@ -666,7 +692,8 @@ class BrokerClientAdmin(BrokerClient):
     )
 
   async def get_closed_message_ttl(self) -> Optional[dict[str, Any]]:
-    """GET /admin/settings/closed-message-ttl — seconds a closed message is kept."""
+    """GET /admin/settings/closed-message-ttl — seconds a closed message keeps
+    its body."""
     return self._json_or_none(
       await self._request("GET", self._path(self.ENDPOINTS.CLOSED_MESSAGE_TTL))
     )
@@ -682,11 +709,29 @@ class BrokerClientAdmin(BrokerClient):
     )
 
   async def get_broadcast_messages(self) -> Optional[dict[str, Any]]:
-    """GET /admin/broadcast-messages — how many signal messages are still on
-    Telegram per scope, and how the latest clean run is doing."""
+    """GET /admin/broadcast-messages — how many signal messages still show a
+    whole trade per scope, and how the latest clean run is doing."""
     return self._json_or_none(
       await self._request("GET", self._path(self.ENDPOINTS.BROADCAST_MESSAGES))
     )
+
+  async def find_broadcast_signal(
+    self, signal_uxid: str
+  ) -> tuple[bool, Optional[dict[str, Any]]]:
+    """``(answered, trade)`` for GET /admin/broadcast-messages/{signal_uxid}.
+
+    The two are kept apart because the operator is told different things: an id
+    nobody recognises is a typo to fix, while a broker that did not answer is a
+    command to run again in a moment.
+    """
+    resp = await self._request(
+      "GET", self._path(self.ENDPOINTS.BROADCAST_SIGNAL, signal_uxid=signal_uxid)
+    )
+    if resp is None:
+      return False, None
+    if resp.status_code == 404:
+      return True, None
+    return True, resp.json()
 
   async def start_broadcast_clean(
     self, scope: str, created_before: Optional[str] = None
@@ -694,14 +739,14 @@ class BrokerClientAdmin(BrokerClient):
     """POST /admin/broadcast-messages/clean — the run, or why there is none.
 
     *created_before* is the ``counted_at`` of the overview the operator was
-    shown, so the run deletes what was counted there and nothing broadcast
+    shown, so the run covers what was counted there and nothing broadcast
     since.
 
     Not through ``_request``, which folds every refusal into ``None``, for two
     reasons. A 409 says whether a run is already going or Telegram is off, and
     the admin needs to know which. And a request that reached the broker but
     whose answer did not must not be reported as a run that never started: the
-    deleting may be under way, and it cannot be undone.
+    editing may be under way, and it cannot be undone.
     """
     path = self._url(self._path(self.ENDPOINTS.BROADCAST_MESSAGES_CLEAN))
     payload: dict[str, Any] = {"scope": scope}
@@ -714,7 +759,7 @@ class BrokerClientAdmin(BrokerClient):
       return CleanStart(None, "the broker could not be reached")
     except httpx.HTTPError as exc:
       # It went out; only the answer is missing — a read timeout, a connection
-      # dropped mid-reply. The broker may well be deleting right now.
+      # dropped mid-reply. The broker may well be editing right now.
       log.error("Broker request POST %s got no answer: %s", path, exc)
       return CleanStart(None, "the broker did not answer in time", unsure=True)
     if resp.status_code < 400:

@@ -155,11 +155,11 @@ Notes:
   way still counts as delivered (`notified_event_count` advances), so
   re-enabling later does not replay the trade's backlog into the chat.
 
-## Closed messages expire
+## Closed messages collapse to one line
 
-A trade that is over does not keep its message in the channel. When a cycle
-moves to `CLOSED` — by any of the three [sources below](#what-closes-a-cycle) —
-two things happen:
+A trade that is over does not keep its body in the channel. When a cycle moves
+to `CLOSED` — by any of the three [sources below](#what-closes-a-cycle) — two
+things happen:
 
 1. **The message is cut down to four lines**, in PRIVATE and PUBLIC chats alike
    (and in the caption, when the message carries a chart):
@@ -175,9 +175,22 @@ two things happen:
    own; a level the producer did not send shows as `—`.
 2. **It is given a deadline**: `broadcast_messages.expires_at`, the close plus
    the time to live. A job wakes every day at **00:00 in the
-   `notification_timezone`** and deletes the message of every cycle past its
-   deadline, with the reply notices under it. A message is therefore deleted
-   at the first midnight *after* its time to live has passed.
+   `notification_timezone`** and edits the **public** message of every cycle
+   past its deadline down to a single line:
+
+   ```
+   [CLOSED]Signal: 4330216F2E02A8B9
+   ```
+
+   A message is therefore collapsed at the first midnight *after* its time to
+   live has passed.
+
+**Only the public chats are collapsed.** A private broadcast chat keeps the
+whole trade for ever — it is the operator's own record, the one
+[`/admin_signal`](#getting-a-collapsed-trade-back-signal-and-admin_signal) links back into. Neither this job nor
+[a clean run](#collapsing-signal-messages-on-request) ever edits a private
+message, and neither counts one. Any reader can also have a trade re-rendered in
+full with [`/signal`](#getting-a-collapsed-trade-back-signal-and-admin_signal), collapsed in the channel or not.
 
 | Setting | Default | Admin API | Bot |
 | --- | --- | --- | --- |
@@ -186,41 +199,44 @@ two things happen:
 
 Notes:
 
-- **The bot must be an admin with the "Delete messages" right** in every
-  broadcast chat. The Bot API documents a 48-hour limit on deleting messages
-  alongside that right, and with the default time to live every message is
-  older than 48 hours when its turn comes — try it on a test chat first. A
-  refusal is reported once a night to the error log chat, and the delete is
-  tried again on later nights, for 14 days from the first refusal. A timeout or
-  a rate limit does not start those 14 days, and they start over if a midnight
-  passes with the feature switched off.
+- **The message is edited, not deleted.** The Bot API only lets a bot delete a
+  message for 48 hours after it was posted, and with the default time to live
+  every message is older than that when its turn comes — so deleting them never
+  worked. Editing has no such limit and needs no extra admin right. A failed
+  edit — a timeout, a rate limit — is tried again a few times the same night and
+  on every later night, for as long as it takes; there is nothing to give up on,
+  because a bot may always edit a message it posted itself.
+- **What an edit cannot take away** is the picture of a message carrying a
+  [position chart](nats.md) — Telegram has no way to turn a photo back
+  into text — and the reply notices under the message, which are themselves too
+  old to delete. A collapsed photo keeps its chart and its caption becomes the
+  one line; the notices are two lines each and carry no levels.
 - The switch and the time to live are read when a trade closes. A trade that
   closed while the feature was off keeps its full message for good, and so does
-  every trade that closed before the feature was deployed. Switching the
-  feature off later pauses the deletion of messages already waiting.
+  every trade that closed before the feature was deployed. Switching the feature
+  off later pauses the collapsing of messages already waiting.
 - Once the deadline has passed, nothing new is posted for the cycle: no reply
-  notice, and no new message in place of a deleted one. A message that has not
-  been deleted yet is still edited, so a close that was held back (silence, a
-  rate limit) lands instead of leaving the trade shown as running.
+  notice, and no new message in place of one deleted by hand. A message not yet
+  collapsed is still edited — down to its one line, so a close that was held
+  back (silence, a rate limit) does not leave the trade showing as running. One
+  already down to its line is left alone entirely.
 - A trade whose entry was never recorded keeps its full message until it is
-  deleted: the four lines would have no price to show.
-- A cycle that is [reopened](#what-closes-a-cycle) loses its deadline and goes
-  back to the full body; a chat whose message was already deleted gets a new
-  one.
-- Only messages the broker knows the id of can be deleted. A message or notice
-  whose send Telegram never answered, and notices posted before this feature
-  was deployed, stay in the chat.
-- `SILENT_SIGNAL` does not stop the deletion: it silences what is posted.
+  collapsed: the four lines would have no price to show.
+- A cycle that is [reopened](#what-closes-a-cycle) loses its deadline and has its
+  full body edited back into the same message.
+- Only messages the broker knows the id of can be edited. A message whose send
+  Telegram never answered stays in the chat as it is.
+- `SILENT_SIGNAL` does not stop the collapsing: it silences what is posted.
 
-## Deleting signal messages
+## Collapsing signal messages on request
 
-An admin can delete the signal messages still in the broadcast chats, without
-waiting for any deadline: `/admin_clean_signals` in the bot, or
+An admin can cut the signal messages still in the broadcast chats down to that
+one line, without waiting for any deadline: `/admin_clean_signals` in the bot, or
 [`POST /admin/broadcast-messages/clean`](api.md#post-adminbroadcast-messagesclean).
 The bot shows how many messages each scope would take, asks for confirmation,
 and then shows the progress with a **Refresh** button.
 
-| Scope | Trades whose messages are deleted |
+| Scope | Trades whose messages are collapsed |
 | --- | --- |
 | Only CLOSED | Closed, whether or not they have a deadline |
 | All | Those, and the ones still running (`RUNNING` or `TP1`) |
@@ -229,37 +245,63 @@ There is deliberately no "Only OPENED": a cleaned trade never updates again, so
 the live ones are not offered as a group to tidy up on their own. **All** does
 reach them, and says so on its confirmation screen.
 
-Each trade loses its message and the reply notices under it, in private and
-public chats alike. Whether a chat still holds its message is recorded in
+Each trade's message keeps only `[CLOSED]Signal: <id>`, in the **public** chats
+only — the private chats keep the whole trade. What a chat's message is now is
+recorded in
 [`broadcast_message_chats.telegram_state`](database.md#broadcast_message_chats-table),
 and the request itself in
 [`broadcast_messages.cleaned_at`](database.md#broadcast_messages-table), stamped
-before the first message is deleted.
+before the first message is edited.
 
-- **It cannot be undone**, and it deletes messages only: no position is closed.
-- **A cleaned trade stays off Telegram.** Nothing more is posted about it, in any
+- **It cannot be undone**, and it changes messages only: no position is closed.
+- **A cleaned trade stays collapsed.** Nothing more is posted about it, in any
   chat: no new message, no reply notice, not on a TP, on the close or on a
   reopen. Trades that start afterwards are broadcast as usual.
-- **A message that could not be deleted is still edited**, so it cannot keep
-  showing the trade as running — but nothing is announced under it. Run the clean
-  again to retry the deletion.
-- **It deletes what was counted.** The number on the confirmation screen is a
+- **A message that could not be edited is cut down by the trade's next event**,
+  or by the next clean run, whichever comes first — and nothing is announced
+  under it either way.
+- **It covers what was counted.** The number on the confirmation screen is a
   snapshot, so the run is bounded to the trades that existed when it was taken;
   trades broadcast while the question sat on screen are left alone. A
   confirmation older than five minutes is not acted on at all — run the command
   again.
-- **One run takes 500 trades**, the oldest first — about half an hour of
-  deleting. A channel holding more needs several runs: the confirmation says so
+- **One run takes 500 trades**, the oldest first — about twenty minutes of
+  editing. A channel holding more needs several runs: the confirmation says so
   before you tap, and the progress message says the run took only the oldest
   ones. Each run carries on from the oldest trade left.
-- The broker deletes about one message a second and waits out Telegram's rate
+- The broker edits about one message a second and waits out Telegram's rate
   limits, so a full channel takes a while. Each message is recorded as it goes,
   so a run the limits cut short resumes where it stopped. One run goes at a time.
-  A restart ends it; running the clean again deletes the rest. The result is also
-  posted to the management chat (`TELEGRAM_BROKER_LOG_CHAT_IDS`).
-- The same limits as for [expiry](#closed-messages-expire) apply: the broadcast
-  bot needs the "Delete messages" admin right, and only messages the broker knows
-  the id of can be deleted. The rest has to go by hand.
+  A restart ends it; running the clean again collapses the rest. The result is
+  also posted to the management chat (`TELEGRAM_BROKER_LOG_CHAT_IDS`).
+- As for [expiry](#closed-messages-collapse-to-one-line), only messages the
+  broker knows the id of can be edited, the picture of a photo message stays, and
+  so do the reply notices under the message.
+
+## Getting a collapsed trade back: `/signal` and `/admin_signal`
+
+A collapsed message leaves one thing behind, and it is a handle: the
+`signal_uxid`. Two commands turn it back into the trade, and the
+[`Signal: <id>`](#the-three-header-states) line is read leniently — paste the
+whole `[CLOSED]Signal: 4330216F2E02A8B9` line, or just the id, in either case.
+
+| Command | Who | What comes back |
+| --- | --- | --- |
+| `/signal <id>` | any linked user | The trade re-rendered from its stored events: the position block and the whole action timeline. The **public** body — no strategy, no worker table, no chat ids |
+| `/admin_signal <id>` | admins | The **private** body, plus every chat the trade was broadcast to, what each chat's message is now, and a `t.me` link into each — one tap lands on the message |
+
+Both answer from the events in
+[`broadcast_messages.events`](database.md#broadcast_messages-table), not from
+the chat, so a trade whose message is down to one line comes back whole. Both
+are read-only: nothing is posted, edited or changed, and the chart of a trade
+that had one stays on its original message — these answers are text.
+
+Behind them:
+[`GET /v1/telegram/{telegram_user_id}/signals/{signal_uxid}`](api.md#get-v1telegramtelegram_user_idsignalssignal_uxid)
+and
+[`GET /admin/broadcast-messages/{signal_uxid}`](api.md#get-adminbroadcast-messagessignal_uxid).
+Sent without an id, either command asks for one and takes the next message
+(`/cancel` to stop).
 
 ## The three header states
 

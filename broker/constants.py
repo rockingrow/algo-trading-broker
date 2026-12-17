@@ -26,8 +26,9 @@ PUBLIC_REPLY_NOTIFY_KEY = "public_broadcast_reply_notify"
 
 # broker_settings keys for the expiry of closed broadcast messages. A cycle that
 # closes while the feature is on is stamped with ``expires_at``, its messages
-# are cut down to the compact closed body, and the nightly job deletes them once
-# that moment has passed (see broker/services/broadcast_expiry_job.py). The
+# are cut down to the compact closed body, and the nightly job edits them down
+# to one line once that moment has passed (see
+# broker/services/broadcast_expiry_job.py). The
 # switch follows the reply-notify convention: unset (or "1") means enabled, "0"
 # turns it off. The TTL key holds a number of seconds as decimal text; unset
 # means BROADCAST_CLOSED_MESSAGE_TTL_SECONDS. Both are editable from the admin
@@ -40,8 +41,8 @@ MIN_CLOSED_MESSAGE_TTL_SECONDS = 60
 MAX_CLOSED_MESSAGE_TTL_SECONDS = 10 * 365 * 86400
 
 # The most trades one clean run may be asked for (see
-# broker/services/broadcast_clean_service.py, which holds the default). Deleting
-# is one paced Telegram call per message, so a run is minutes per hundred
+# broker/services/broadcast_clean_service.py, which holds the default). Cutting a
+# message down is one paced Telegram call, so a run is minutes per hundred
 # trades: past this it outlives the attention of whoever started it, and a
 # restart would end it with nothing to show but what the next run has to redo.
 MAX_BROADCAST_CLEAN_TRADES = 5000

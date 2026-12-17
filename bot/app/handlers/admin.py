@@ -46,7 +46,12 @@ from typing import Awaitable, Callable, Optional
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.types import (
+  CallbackQuery,
+  InlineKeyboardMarkup,
+  LinkPreviewOptions,
+  Message,
+)
 from aiogram.utils.deep_linking import create_start_link
 
 from app import emojis, paged_lists
@@ -56,6 +61,7 @@ from app.presenters import messages
 from app.services.menu import CommandMenu
 from app.states import (
   AdminCryptoAllowedSymbol,
+  AdminFindSignal,
   AdminCryptoMaxLeverage,
   AdminMaxOpenOrders,
   AdminLinkAccount,
@@ -64,6 +70,7 @@ from app.states import (
   SetStrategyMagicMap,
 )
 from app.utils.invite import to_payload
+from app.utils.signal_id import parse_signal_id
 from app.utils.pagination import PagedList
 from app.utils.telegram import safe_edit_reply_markup, safe_edit_text
 from app.utils.timezone import offset_hours_from_payload
@@ -1410,10 +1417,11 @@ async def cmd_public_reply_notify(
 
 # ── /admin_closed_expiry, /admin_closed_ttl ─────────────────────────
 # A trade that closes has its broadcast message cut down to four lines and, once
-# its time to live has passed, deleted with its reply notices by a nightly job
+# its time to live has passed, edited down to a single line by a nightly job
 # (see broker/services/broadcast_expiry_job.py). One command switches that on or
-# off (default on), the other sets the time to live in seconds. Both take their
-# value as the command argument and show the current one without it.
+# off (default on), the other sets the time to live in seconds (3 days by
+# default). Both take their value as the command argument and show the current
+# one without it.
 
 #: The broker's own bounds (``broker/constants.py``), repeated here so a typo is
 #: answered with the range instead of a generic "failed to update".
@@ -1441,10 +1449,10 @@ async def cmd_closed_expiry(
     current = await broker_admin.get_closed_message_expiry()
     state = str(current.get("state")) if current else "UNKNOWN"
     await message.answer(
-      f"{emojis.GEAR} <b>Delete closed broadcast messages</b>\n\n"
+      f"{emojis.GEAR} <b>Collapse closed broadcast messages</b>\n\n"
       f"Current: <b>{state}</b>\n\n"
-      "While enabled, a closed trade's message is shortened and then deleted "
-      "after the time set with /admin_closed_ttl.\n\n"
+      "While enabled, a closed trade's message is shortened and then cut down "
+      "to a single line after the time set with /admin_closed_ttl.\n\n"
       "Usage: <code>/admin_closed_expiry enable</code> or "
       "<code>/admin_closed_expiry disable</code>"
     )
@@ -1465,7 +1473,7 @@ async def cmd_closed_expiry(
     return
   state = str(result.get("state"))
   await message.answer(
-    f"{emojis.CHECK} <b>Delete closed broadcast messages</b>: <b>{state}</b>"
+    f"{emojis.CHECK} <b>Collapse closed broadcast messages</b>: <b>{state}</b>"
   )
 
 
@@ -1483,8 +1491,8 @@ async def cmd_closed_ttl(
     await message.answer(
       f"{emojis.GEAR} <b>Closed broadcast message lifetime</b>\n\n"
       f"Current: <b>{shown}</b>\n\n"
-      "The message is deleted at the first midnight after this time has passed "
-      "since the trade closed.\n\n"
+      "The message is cut down to a single line at the first midnight after "
+      "this time has passed since the trade closed.\n\n"
       "Usage: <code>/admin_closed_ttl &lt;seconds&gt;</code>, "
       "e.g. <code>/admin_closed_ttl 259200</code> for 3 days."
     )
@@ -1515,19 +1523,20 @@ async def cmd_closed_ttl(
 
 
 # ── /admin_clean_signals ────────────────────────────────────────────
-# Deletes the signal messages still in the broadcast chats, for running trades,
-# closed trades or both. The broker does the deleting in the background (see
-# broker/services/broadcast_clean_service.py); the bot picks the scope, asks for
-# a confirmation that says how much will go, and shows how far the run has come.
+# Cuts the signal messages still in the broadcast chats down to one line, for
+# running trades, closed trades or both. The broker does the editing in the
+# background (see broker/services/broadcast_clean_service.py); the bot picks the
+# scope, asks for a confirmation that says how much goes, and shows how far the
+# run has come.
 #
 # The picked scope lives in FSM data together with the id of the message asking
 # for the confirmation, and is spent by the first answer: a Confirm button left
-# behind in an older message deletes nothing.
+# behind in an older message collapses nothing.
 #
 # Two more things ride along with it, because the confirmation names a number of
-# messages and deleting cannot be undone: when it was asked, so a stale screen
-# is asked again rather than acted on, and the broker's own ``counted_at``,
-# which bounds the run to the trades that were counted into that number.
+# messages and a collapsed body cannot be restored: when it was asked, so a stale
+# screen is asked again rather than acted on, and the broker's own
+# ``counted_at``, which bounds the run to the trades counted into that number.
 
 #: How long a confirmation screen stays answerable.
 CLEAN_CONFIRM_TTL_SECONDS = 300.0
@@ -1584,7 +1593,7 @@ async def cb_clean_pick(
     return
   counts = (overview.get("scopes") or {}).get(scope) or {}
   if not counts.get("messages"):
-    await call.answer(f"Nothing to delete for {scope}.", show_alert=True)
+    await call.answer(f"Nothing to collapse for {scope}.", show_alert=True)
     return
 
   await state.update_data(
@@ -1630,7 +1639,7 @@ async def cb_clean(
     await state.update_data(**_CLEAN_PENDING_CLEARED)
     await safe_edit_text(
       call.message,
-      f"{emojis.WARNING} These numbers are out of date — nothing was deleted. "
+      f"{emojis.WARNING} These numbers are out of date — nothing was collapsed. "
       "Run /admin_clean_signals again.",
     )
     await call.answer()
@@ -1648,7 +1657,7 @@ async def cb_clean(
       inline.clean_refresh_keyboard(),
     )
   elif started.unsure:
-    # It may be deleting right now: never say nothing happened.
+    # It may be editing right now: never say nothing happened.
     await safe_edit_text(
       call.message,
       f"{emojis.WARNING} Couldn't tell whether the clean started — "
@@ -1685,3 +1694,84 @@ async def cb_clean_status(call: CallbackQuery, broker_admin: BrokerClientAdmin) 
       inline.clean_refresh_keyboard() if run.get("state") == "RUNNING" else None,
     )
   await call.answer()
+
+
+# ── /admin_signal ───────────────────────────────────────────────────
+# Shows one trade back by the signal id its message carries, with every chat it
+# was broadcast to and a link straight into each. What it is for: the public
+# channel keeps nothing but ``[CLOSED]Signal: <id>`` once a trade has been
+# collapsed, and that id is the way back to the private copy, which still shows
+# the whole trade.
+#
+# The id is taken from the command argument or asked for; either way it is read
+# leniently (``app/utils/signal_id.py``), because the line it comes from is
+# copied whole more often than it is retyped.
+
+
+async def _show_admin_signal(
+  message: Message, broker_admin: BrokerClientAdmin, raw: str
+) -> bool:
+  """Answer with the trade, or say why there is none. True once it is shown."""
+  signal_uxid = parse_signal_id(raw)
+  if signal_uxid is None:
+    await message.answer(
+      f"{emojis.WARNING} That is not a signal id. Send the 16-character id, or "
+      "the whole <code>Signal: &lt;id&gt;</code> line it comes from."
+    )
+    return False
+
+  answered, trade = await broker_admin.find_broadcast_signal(signal_uxid)
+  if not answered:
+    await message.answer(
+      f"{emojis.CROSS} Couldn't reach the broker. Try again in a moment."
+    )
+    return False
+  if trade is None:
+    await message.answer(messages.UserMessages.format_signal_not_found(signal_uxid))
+    return False
+
+  await message.answer(
+    messages.AdminMessages.format_broadcast_signal(trade),
+    reply_markup=inline.signal_links_keyboard(trade.get("chats") or []),
+    # The links are listed to be copied, not previewed: a preview card under
+    # them would push the trade itself off the screen.
+    link_preview_options=LinkPreviewOptions(is_disabled=True),
+  )
+  return True
+
+
+@router.message(Command("admin_signal", "find_signal"))
+async def cmd_admin_signal(
+  message: Message,
+  command: CommandObject,
+  state: FSMContext,
+  broker_admin: BrokerClientAdmin,
+) -> None:
+  await state.clear()
+  arg = (command.args or "").strip()
+  if arg:
+    await _show_admin_signal(message, broker_admin, arg)
+    return
+  await state.set_state(AdminFindSignal.waiting_for_id)
+  await message.answer(messages.UserMessages.SIGNAL_USAGE)
+
+
+@router.message(AdminFindSignal.waiting_for_id, Command("cancel"))
+async def cancel_admin_signal(message: Message, state: FSMContext) -> None:
+  await state.clear()
+  await message.answer("Cancelled.")
+
+
+@router.message(AdminFindSignal.waiting_for_id, F.text & ~F.text.startswith("/"))
+async def receive_admin_signal(
+  message: Message, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  # Stay in the state while the id does not resolve, so a mistyped one can be
+  # corrected without running the command again.
+  if await _show_admin_signal(message, broker_admin, message.text or ""):
+    await state.clear()
+
+
+@router.message(AdminFindSignal.waiting_for_id, ~F.text)
+async def prompt_admin_signal_text(message: Message) -> None:
+  await message.answer(f"{emojis.WARNING} Please send the signal id as text.")

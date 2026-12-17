@@ -76,6 +76,29 @@ def clean_refresh_keyboard() -> InlineKeyboardMarkup:
   )
 
 
+def signal_links_keyboard(
+  chats: list[dict[str, Any]],
+) -> Optional[InlineKeyboardMarkup]:
+  """One URL button per chat copy of a trade that Telegram will open.
+
+  A tap lands on the message itself, which is what ``/admin_signal`` is for:
+  the public channel keeps one line, and the private copy still shows the
+  trade. Chats with no link (a conversation with the bot) get no button, and a
+  trade with none at all gets no keyboard.
+  """
+  rows = [
+    [
+      InlineKeyboardButton(
+        text=f"{emojis.LINK} {str(chat.get('audience', '')).title()} message",
+        url=str(chat["link"]),
+      )
+    ]
+    for chat in chats
+    if chat.get("link")
+  ]
+  return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
 def linked_accounts_picker(page: Page) -> Optional[InlineKeyboardMarkup]:
   """One button per account linked to the caller → callback ``swacc:{id}``
   (the account's row id — a UUID, well under the 64-byte callback-data limit,

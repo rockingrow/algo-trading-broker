@@ -34,5 +34,11 @@ def test_an_entry_is_not_drawn_as_a_flag_a_status_or_a_stop():
   assert em.SHORT not in circles
 
 
+def test_a_win_and_a_stop_out_are_told_apart_without_reading_the_label():
+  """A check and a cross: a red ring for SL was lost next to the SHORT square."""
+  assert em.TP == em.TP2 == "\u2705"
+  assert em.SL == "\u274c"
+
+
 def test_the_two_entry_icons_are_told_apart():
   assert em.LONG != em.SHORT

@@ -87,6 +87,45 @@ def _trades_table(data: list[dict[str, Any]], tz_offset_hours: float) -> str:
   )
 
 
+#: How the broker labels a chat whose message was cut down to its one line —
+#: by the nightly job and by an operator's clean, in that order.
+_COLLAPSED_STATES = ("EXPIRED", "CLEANED")
+
+#: What each ``telegram_state`` means to somebody reading ``/admin_signal``.
+_TELEGRAM_STATE_LABEL = {
+  "NOT_SENT": "never posted",
+  "ON_TELEGRAM": "shows the trade",
+  "UNCONFIRMED": "posted, unconfirmed",
+  "GONE": "deleted from the chat",
+  "EXPIRED": "collapsed (expired)",
+  "CLEANED": "collapsed (cleaned)",
+}
+
+
+def _signal_body(body: Any) -> str:
+  """Box a looked-up body the way the broker boxes the one it posts.
+
+  The broker renders a body as several ``<pre>`` blocks joined by
+  ``</pre>\n<pre>`` and leaves the outer pair to whoever sends it
+  (``broker/services/notification_service.py``), so the bot has to add it here
+  or Telegram rejects the HTML.
+  """
+  text = str(body or "").strip()
+  if not text:
+    return ""
+  return f"<pre>{text}</pre>"
+
+
+def _signal_headline(trade: dict[str, Any]) -> str:
+  """``XAGUSD · M15 · CLOSED`` — the trade in one line."""
+  parts = [_esc(trade.get("symbol"))]
+  timeframe = trade.get("timeframe")
+  if timeframe:
+    parts.append(f"M{_esc(timeframe)}")
+  parts.append(_esc(trade.get("status")))
+  return " · ".join(parts)
+
+
 def format_command_result(result: dict[str, Any]) -> str:
   # Unknown actions fall through escaped, so a new broker enum still displays.
   action = _ACTION_LABEL.get(str(result.get("action")), _esc(result.get("action")))
@@ -108,6 +147,7 @@ class UserMessages:
     "/prevent — Block new orders\n"
     "/allow — Allow new orders\n"
     "/maxorders — Max open positions\n"
+    "/signal — Show a signal by its id\n"
     "/status — Account info + open positions\n"
     "/myaccounts — List linked accounts\n"
     "/link — Add another account\n"
@@ -334,6 +374,36 @@ class UserMessages:
       )
     return "\n\n".join(blocks)
 
+  @staticmethod
+  def format_signal(trade: dict[str, Any]) -> str:
+    """One trade, shown back to the reader who asked for it by its id.
+
+    The body comes from the broker, re-rendered from the trade's stored events,
+    so it carries the position block and the whole action timeline however the
+    trade ended — including trades whose message in the channel has been cut
+    down to a single line, which is the reason to ask.
+    """
+    return (
+      f"{emojis.DETAIL} <b>Signal {_esc(trade.get('signal_uxid'))}</b>\n"
+      f"{_signal_headline(trade)}\n\n"
+      f"{_signal_body(trade.get('body'))}"
+    )
+
+  @staticmethod
+  def format_signal_not_found(signal_uxid: str) -> str:
+    return (
+      f"{emojis.EMPTY_MAILBOX} No signal <code>{_esc(signal_uxid)}</code>.\n"
+      "Check the id on the message you copied it from."
+    )
+
+  SIGNAL_USAGE = (
+    f"{emojis.DETAIL} <b>Show a signal</b>\n\n"
+    "Send the signal id — the <code>Signal: &lt;id&gt;</code> line of a "
+    "broadcast, or the whole line of a collapsed one.\n"
+    "Example: <code>/signal 4330216F2E02A8B9</code>\n\n"
+    "Send /cancel to abort."
+  )
+
 
 class AdminMessages:
   """Message presenters for admin-only handlers."""
@@ -497,21 +567,22 @@ class AdminMessages:
     "/admin_public_chats — Public broadcast chats\n"
     "/admin_private_reply_notify — Toggle private broadcast reply notify\n"
     "/admin_public_reply_notify — Toggle public broadcast reply notify\n"
-    "/admin_closed_expiry — Toggle deleting closed broadcast messages\n"
-    "/admin_closed_ttl — Set how long a closed broadcast message is kept\n"
-    "/admin_clean_signals — Delete signal messages from the broadcast chats\n"
+    "/admin_closed_expiry — Toggle collapsing closed broadcast messages\n"
+    "/admin_closed_ttl — Set how long a closed broadcast message keeps its body\n"
+    "/admin_clean_signals — Collapse signal messages in the public chats\n"
+    "/admin_signal — Find a signal's messages by its id, with a link to each\n"
     "/admin_linkaccount — Link a Telegram user to an account\n"
     "/admin_invite_url — One-tap invite link for an account"
   )
 
   @staticmethod
   def format_clean_overview(overview: dict[str, Any]) -> str:
-    """What is still on Telegram per scope, above the scope buttons."""
+    """What still shows in full on Telegram per scope, above the scope buttons."""
     scopes = overview.get("scopes") or {}
     lines = [
-      f"{emojis.BROOM} <b>Delete signal messages</b>",
+      f"{emojis.BROOM} <b>Collapse signal messages</b>",
       "",
-      "Still in the broadcast chats:",
+      "Still showing in full in the public broadcast chats:",
     ]
     for scope in ("CLOSED", "ALL"):
       counts = scopes.get(scope) or {}
@@ -524,9 +595,9 @@ class AdminMessages:
       lines += [
         "",
         f"{unconfirmed} more may be posted without Telegram ever confirming them. "
-        "Those can't be deleted from here; remove them by hand.",
+        "Those can't be edited from here; deal with them by hand.",
       ]
-    lines += ["", "Pick what to delete."]
+    lines += ["", "Pick what to collapse."]
     return "\n".join(lines)
 
   @staticmethod
@@ -540,24 +611,27 @@ class AdminMessages:
     }[scope]
     in_scope = counts.get("trades", 0)
     capped = bool(trades_per_run and in_scope > trades_per_run)
-    # The question names what this run deletes, not what is in Telegram: a
+    # The question names what this run collapses, not what is in Telegram: a
     # headline counting every message when only the oldest few hundred trades
     # go is a number nobody agreed to. The totals follow, under the cap.
     asked = (
-      f"{emojis.WARNING} Delete the messages of the oldest "
-      f"<b>{trades_per_run}</b> {trades}, from every broadcast chat, private "
-      "and public?"
+      f"{emojis.WARNING} Cut the messages of the oldest "
+      f"<b>{trades_per_run}</b> {trades} down to one line, in every public "
+      "broadcast chat?"
       if capped
-      else f"{emojis.WARNING} Delete <b>{counts.get('messages', 0)}</b> "
-      f"message(s) of <b>{in_scope}</b> {trades}, from every broadcast chat, "
-      "private and public?"
+      else f"{emojis.WARNING} Cut <b>{counts.get('messages', 0)}</b> "
+      f"message(s) of <b>{in_scope}</b> {trades} down to one line, in every "
+      "public broadcast chat?"
     )
     lines = [
       asked,
       "",
-      "This can't be undone, and nothing more will be posted about these trades. "
-      "Only messages are deleted: no position is closed, and new trades are "
-      "broadcast as usual.",
+      "Each one keeps only <code>[CLOSED]Signal: &lt;id&gt;</code>. This can't be "
+      "undone, and nothing more will be posted about these trades. Only the "
+      "bodies go: no position is closed, and new trades are broadcast as usual. "
+      "The private chats are left whole — /signal brings any of these trades "
+      "back in full. A message carrying a chart keeps the picture, and the reply "
+      "notices under it stay.",
     ]
     if capped:
       # Said before the tap, not after.
@@ -577,12 +651,49 @@ class AdminMessages:
     return "\n".join(lines)
 
   @staticmethod
+  def format_broadcast_signal(trade: dict[str, Any]) -> str:
+    """One trade and every chat it was broadcast to, for an operator.
+
+    The body is the private one — strategy, worker table and all — because the
+    point of the command is to get back what the public channel no longer
+    shows. Each chat is listed with what its message is now, and the ones
+    Telegram publishes a link to get a button as well (see
+    ``inline.signal_links_keyboard``); the link is in the text too, to copy.
+    """
+    lines = [
+      f"{emojis.DETAIL} <b>Signal {_esc(trade.get('signal_uxid'))}</b>",
+      f"{_signal_headline(trade)} · <code>{_esc(trade.get('strategy'))}</code>",
+    ]
+    if trade.get("cleaned_at"):
+      lines.append(f"{emojis.BROOM} Cleaned by an operator.")
+    lines += ["", _signal_body(trade.get("body")), ""]
+
+    chats = trade.get("chats") or []
+    if not chats:
+      lines.append("Not broadcast to any chat.")
+      return "\n".join(lines)
+
+    lines.append("<b>Messages</b>")
+    for chat in chats:
+      state = str(chat.get("telegram_state"))
+      label = _TELEGRAM_STATE_LABEL.get(state, state)
+      entry = (
+        f"• {_esc(chat.get('audience'))} <code>{_esc(chat.get('chat_id'))}</code>"
+        f" — {_esc(label)}"
+      )
+      link = chat.get("link")
+      if link:
+        entry += f'\n  <a href="{_esc(link)}">{_esc(link)}</a>'
+      lines.append(entry)
+    return "\n".join(lines)
+
+  @staticmethod
   def format_clean_run(run: dict[str, Any]) -> str:
     """How a clean run stands, or how it ended."""
     state = str(run.get("state"))
     header = {
-      "RUNNING": f"{emojis.PENDING} <b>Deleting signal messages…</b>",
-      "FINISHED": f"{emojis.CHECK} <b>Signal messages deleted</b>",
+      "RUNNING": f"{emojis.PENDING} <b>Collapsing signal messages…</b>",
+      "FINISHED": f"{emojis.CHECK} <b>Signal messages collapsed</b>",
       "FAILED": f"{emojis.CROSS} <b>The clean stopped early</b>",
       "STOPPED": f"{emojis.WARNING} <b>The clean was interrupted</b>",
     }.get(state, f"{emojis.BROOM} <b>Clean: {_esc(state)}</b>")
@@ -591,13 +702,8 @@ class AdminMessages:
       header,
       f"Scope: <code>{_esc(run.get('scope'))}</code>",
       f"Trades: <b>{run.get('processed', 0)}/{run.get('trades', 0)}</b>",
-      f"Deleted: <b>{run.get('deleted', 0)}</b> message(s)",
+      f"Collapsed: <b>{run.get('collapsed', 0)}</b> message(s)",
     ]
-    if run.get("refused"):
-      lines.append(
-        f"Refused by Telegram: <b>{run['refused']}</b> trade(s). Check that the "
-        "broadcast bot is an admin with the Delete messages right."
-      )
     if failed:
       lines.append(f"Failed: <b>{failed}</b> trade(s)")
     if run.get("capped"):
@@ -609,7 +715,7 @@ class AdminMessages:
       or run.get("capped")
       or (state == "FINISHED" and failed)
     ):
-      lines += ["", "Run /admin_clean_signals again to delete the rest."]
+      lines += ["", "Run /admin_clean_signals again for the rest."]
     return "\n".join(lines)
 
   @staticmethod
