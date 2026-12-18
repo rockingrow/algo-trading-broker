@@ -4,13 +4,83 @@ broker/helpers/signal_helper.py — Converts raw WebhookPayload into a validated
 
 from __future__ import annotations
 
+import hashlib
+import json
+from datetime import datetime, timezone
+
 from broker.schemas.webhook_schema import WebhookPayload
 from broker.schemas.publisher_schema import ScalingSchema, TradingSignal
 from broker.logger import get_logger
 from broker.schemas.core import SignalActionEnum
 from broker.helpers import emoji_constants as em
+from broker.helpers.timezone_helper import to_utc
 
 log = get_logger(__name__)
+
+
+def payload_idempotency_key(payload: WebhookPayload) -> str:
+  """Identity of one alert, derived from what the alert says.
+
+  Every other de-duplication guard on the signal path is about *transport*:
+  ``Nats-Msg-Id`` covers one publish inside the stream's duplicate window, and
+  ``delivery_key`` covers one stored JetStream message however often it is
+  redelivered. Neither recognises the same alert arriving as two different
+  stored messages — a producer that re-publishes straight to
+  ``SIGNALS.<strategy>``, a replayed request — and that produced two
+  ``signals`` rows, two ``signal_id`` values, and therefore two positions,
+  while the broadcast layer's own content check kept the Telegram message
+  showing a single line. This key is what makes "the same alert" a fact about
+  the payload instead.
+
+  The digest covers the whole payload bar ``token`` (the shared secret, which
+  says nothing about which alert this is), with object keys sorted so field
+  order cannot change the key. Covering *every* field is deliberate: it can
+  only ever merge two alerts that agree on price, quantity, levels,
+  indicators, timestamp and cycle id alike — and two alerts that agree on all
+  of those are indistinguishable to a worker too, so merging them cannot cost
+  a trade. A genuine second scale-in on the same bar differs in price or
+  quantity and therefore keys differently.
+  """
+  canonical = json.dumps(
+    payload.model_dump(mode="json", exclude={"token"}),
+    sort_keys=True,
+    separators=(",", ":"),
+  )
+  return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+# Entries open exposure; every other action closes or reduces it. Only an entry
+# is held to the freshness limit — see
+# ``SignalProcessingService._rejection_reason``.
+_ENTRY_ACTIONS = frozenset({SignalActionEnum.LONG, SignalActionEnum.SHORT})
+
+
+def is_entry_action(action: SignalActionEnum) -> bool:
+  """Whether *action* opens or adds to a position rather than closing one."""
+  return action in _ENTRY_ACTIONS
+
+
+def signal_age_seconds(payload: WebhookPayload, now: datetime | None = None) -> float:
+  """Seconds between the payload's ``timestamp`` and *now* (UTC), signed.
+
+  Positive: the producer stamped it in the past. Negative: it is stamped ahead
+  of the broker's clock. A naive timestamp is read as UTC, like everywhere else
+  on the signal path (``to_utc``).
+  """
+  reference = now if now is not None else datetime.now(timezone.utc)
+  return (to_utc(reference) - to_utc(payload.timestamp)).total_seconds()
+
+
+def payload_from_stored(raw: dict) -> WebhookPayload:
+  """Rebuild a ``WebhookPayload`` from a persisted ``signals.raw``.
+
+  ``raw`` is stored without ``token`` (it is WEBHOOK_SECRET, see
+  ``SqlAlchemySignalRepository.log_signal``), but the model requires one. The
+  token was verified before the signal was ever queued, so the rebuilt payload
+  carries an empty one; nothing past the webhook reads it. A row written
+  before the token was stripped keeps working, its value simply ignored.
+  """
+  return WebhookPayload(**{**raw, "token": ""})
 
 
 def parse_signal(payload: WebhookPayload, signal_id: str) -> TradingSignal:
@@ -54,6 +124,7 @@ def parse_signal(payload: WebhookPayload, signal_id: str) -> TradingSignal:
     sl=position.sl,
     tp1=position.tp1,
     tp2=position.tp2,
+    tp=position.tp,
     tp1_percent=position.tp1_percent,
     move_sl_to_be=position.move_sl_to_be,
     is_running=position.is_running if position.is_running is not None else False,
@@ -79,6 +150,7 @@ _ACTION_EMOJI: dict[SignalActionEnum, str] = {
   SignalActionEnum.SHORT: em.SHORT,
   SignalActionEnum.TP1: em.TP1,
   SignalActionEnum.TP2: em.TP2,
+  SignalActionEnum.TP: em.TP,
   SignalActionEnum.R_SL: em.R_SL,
   SignalActionEnum.SL: em.SL,
   SignalActionEnum.FLAT: em.FLAT,

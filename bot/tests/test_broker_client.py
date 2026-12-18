@@ -3,7 +3,10 @@ MockTransport (no network)."""
 
 from __future__ import annotations
 
+import json
+
 import httpx
+import pytest
 
 from app.services.broker_client import BrokerClientAdmin, BrokerClientUser
 
@@ -655,7 +658,11 @@ async def test_set_public_reply_notify_posts_enabled_flag():
     captured["body"] = request.content.decode()
     return httpx.Response(
       200,
-      json={"setting": "public_broadcast_reply_notify", "value": "1", "state": "ENABLED"},
+      json={
+        "setting": "public_broadcast_reply_notify",
+        "value": "1",
+        "state": "ENABLED",
+      },
     )
 
   client = _admin_client(handler)
@@ -677,4 +684,116 @@ async def test_admin_prefix_applied():
   client = _admin_client(handler, api_prefix="sec")
   await client.admin_list_accounts()
   assert captured["path"] == "/sec/v1/accounts"
+  await client.aclose()
+
+
+# ── Closed broadcast message expiry ─────────────────────────────────
+
+
+@pytest.mark.parametrize(
+  ("call", "method", "path", "body"),
+  [
+    (
+      lambda client: client.get_closed_message_expiry(),
+      "GET",
+      "/admin/settings/closed-message-expiry",
+      None,
+    ),
+    (
+      lambda client: client.set_closed_message_expiry(False),
+      "POST",
+      "/admin/settings/closed-message-expiry",
+      {"enabled": False},
+    ),
+    (
+      lambda client: client.get_closed_message_ttl(),
+      "GET",
+      "/admin/settings/closed-message-ttl",
+      None,
+    ),
+    (
+      lambda client: client.set_closed_message_ttl(86400),
+      "POST",
+      "/admin/settings/closed-message-ttl",
+      {"seconds": 86400},
+    ),
+  ],
+)
+async def test_closed_message_endpoints(call, method, path, body):
+  captured = {}
+
+  def handler(request: httpx.Request) -> httpx.Response:
+    captured["path"] = request.url.path
+    captured["method"] = request.method
+    captured["body"] = json.loads(request.content) if request.content else None
+    return httpx.Response(200, json={"value": "1"})
+
+  client = _admin_client(handler)
+  assert await call(client) == {"value": "1"}
+  assert captured == {"path": path, "method": method, "body": body}
+  await client.aclose()
+
+
+# ── Looking one signal up by its id ─────────────────────────────────
+
+
+async def test_find_signal_asks_the_users_own_path():
+  captured = {}
+
+  def handler(request: httpx.Request) -> httpx.Response:
+    captured["path"] = request.url.path
+    return httpx.Response(200, json={"signal_uxid": "4330216F2E02A8B9"})
+
+  client = _client(handler)
+  answered, trade = await client.find_signal(7, "4330216F2E02A8B9")
+  assert (answered, trade) == (True, {"signal_uxid": "4330216F2E02A8B9"})
+  assert captured["path"] == "/v1/telegram/7/signals/4330216F2E02A8B9"
+  await client.aclose()
+
+
+async def test_find_signal_tells_an_unknown_id_from_an_unreachable_broker():
+  """One is a typo to fix, the other a command to run again."""
+
+  def missing(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(404, json={"detail": "No broadcast found"})
+
+  def unreachable(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("broker down")
+
+  client = _client(missing)
+  assert await client.find_signal(7, "4330216F2E02A8B9") == (True, None)
+  await client.aclose()
+
+  client = _client(unreachable)
+  assert await client.find_signal(7, "4330216F2E02A8B9") == (False, None)
+  await client.aclose()
+
+
+async def test_find_broadcast_signal_asks_the_admin_path():
+  captured = {}
+
+  def handler(request: httpx.Request) -> httpx.Response:
+    captured["path"] = request.url.path
+    return httpx.Response(200, json={"signal_uxid": "4330216F2E02A8B9", "chats": []})
+
+  client = _admin_client(handler)
+  answered, trade = await client.find_broadcast_signal("4330216F2E02A8B9")
+  assert answered and trade == {"signal_uxid": "4330216F2E02A8B9", "chats": []}
+  assert captured["path"] == "/admin/broadcast-messages/4330216F2E02A8B9"
+  await client.aclose()
+
+
+async def test_find_broadcast_signal_tells_unknown_from_unreachable():
+  def missing(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(404, json={"detail": "No broadcast found"})
+
+  def unreachable(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("broker down")
+
+  client = _admin_client(missing)
+  assert await client.find_broadcast_signal("4330216F2E02A8B9") == (True, None)
+  await client.aclose()
+
+  client = _admin_client(unreachable)
+  assert await client.find_broadcast_signal("4330216F2E02A8B9") == (False, None)
   await client.aclose()

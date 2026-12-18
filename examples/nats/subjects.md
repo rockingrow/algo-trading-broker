@@ -33,7 +33,7 @@ only to the strategies it handles, so it never sees another strategy's traffic.
 - **Entry / target / stop payloads** are a full `TradingSignal`: `signal_id`,
   `signal_uxid`, `timestamp`, `strategy`, `action`, `symbol`, `price`,
   `quantity`, plus the
-  optional `sl` / `tp1` / `tp2` / `risk_percent` risk levels and the
+  optional `sl` / `tp1` / `tp2` / `tp` / `risk_percent` risk levels and the
   optional `use_equity_sizing` flag (size off account equity instead of
   balance). A **scale-in**
   additionally sets `is_scale_position: true`, `scale_strategy`, and a `scaling`
@@ -52,16 +52,19 @@ Two ids travel with every payload and they answer different questions:
   and every TP/SL/FLAT that follows it. Use it to **correlate** a close with the
   position it opened — never for de-duplication, since a whole trade shares one
   value.
-`action` is one of `SignalActionEnum`: `LONG`, `SHORT`, `TP1`, `TP2`, `R_SL`,
-`SL`, `FLAT`.
+`action` is one of `SignalActionEnum`: `LONG`, `SHORT`, `TP1`, `TP2`, `TP`,
+`R_SL`, `SL`, `FLAT`. A single-target entry carries `tp` instead of
+`tp1`/`tp2`, and its one exit is `TP`, a full close handled like `TP2`.
 
 | Action | Meaning | Example |
 | ------ | ------- | ------- |
 | `LONG` | Open a long entry | [`entry.long.json`](entry.long.json) |
 | `SHORT` | Open a short entry | [`entry.short.json`](entry.short.json) |
 | `LONG` (scale-in) | Add to an existing position (`is_scale_position` + `scaling` block) | [`entry.long.scale.json`](entry.long.scale.json) |
+| `LONG` (single target) | Open a long whose one take-profit is `tp` | [`entry.long.tp.json`](entry.long.tp.json) |
 | `TP1` | First partial-close target hit | [`close.tp1.json`](close.tp1.json) |
 | `TP2` | Second (final) close target hit | [`close.tp2.json`](close.tp2.json) |
+| `TP` | The one target of a single-target trade hit | [`close.tp.json`](close.tp.json) |
 | `R_SL` | Runner stop-loss (SL moved into profit) | [`close.r_sl.json`](close.r_sl.json) |
 | `SL` | Stop-loss hit | [`close.sl.json`](close.sl.json) |
 | `FLAT` | Close-all directive for the strategy (lightweight payload) | [`close.flat.json`](close.flat.json) |
@@ -159,7 +162,7 @@ when it comes back rather than lost; nothing changes on the worker side.
 Payload is a `PositionEvent`, published by a worker whenever a row in its local
 `positions` table is inserted (`event: CREATED`) or updated (`event: UPDATED`).
 Besides the trade fields (`symbol`, `action`, `volume`, `opened_price`,
-`closed_price`, `sl`/`tp1`/`tp2`, …) it carries an **account snapshot**
+`closed_price`, `sl`/`tp1`/`tp2`/`tp`, …) it carries an **account snapshot**
 (`account_id`, `account_name`, `gateway`, `account_leverage`,
 `account_balance`) the broker needs to create/upsert the trade and address the
 worker later. `ref_id` is the gateway's own order/ticket reference; `signal_id`
@@ -181,6 +184,7 @@ taken.
 | `CREATED` | `REJECTED` | `REJECTED` (open position exists, has `reject_reason`) | [`trade.created.rejected.open_position.json`](trade.created.rejected.open_position.json) |
 | `UPDATED` | `TP1` | `PARTIALLY_CLOSED` | [`trade.updated.tp1.json`](trade.updated.tp1.json) |
 | `UPDATED` | `TP2` | `CLOSED` | [`trade.updated.tp2.json`](trade.updated.tp2.json) |
+| `UPDATED` | `TP` | `CLOSED` | [`trade.updated.tp.json`](trade.updated.tp.json) |
 | `UPDATED` | `SL` | `CLOSED` | [`trade.updated.sl.json`](trade.updated.sl.json) |
 | `UPDATED` | `R_SL` | `CLOSED` | [`trade.updated.r_sl.json`](trade.updated.r_sl.json) |
 | `UPDATED` | `TERMINAL_CLOSED` | `CLOSED` | [`trade.updated.terminal_closed.json`](trade.updated.terminal_closed.json) |
@@ -212,6 +216,21 @@ enqueues the raw TradingView envelope onto the JetStream stream `SIGNALS`
 `{strategy}` subject in the Broker → Worker section. The envelope wraps a
 `WebhookPayload` (strategy, symbol, timeframe, the `position` block, and
 optional `indicators` / `inputs`) under a `payload` key.
+
+`timestamp` is required, and for a `LONG` / `SHORT` published here it must be
+within `SIGNAL_MAX_AGE_SECONDS` (default `60`) of the broker's clock when the
+`SignalWorker` first handles the envelope — otherwise the entry is stored as a
+`REJECTED` signal, the operator is told, and the closes that follow it on the
+same `signal_uxid` are refused as well. Closes are never refused for their own
+age. The dated samples below are shapes, not payloads to replay: stamp a fresh
+`timestamp` (ISO-8601, `Z` or an offset) before publishing one.
+
+The envelope the broker writes from `POST /secret/webhook` carries
+`"source": "WEBHOOK"` beside `payload`; an envelope published here without it
+is read as a direct publish and is always held to the limit, while a webhook
+delivery is held to it only when `SIGNAL_MAX_AGE_GATES_WEBHOOK=true`. A
+producer does not need to send the key — not sending it is the stricter
+treatment — and it is outside `payload`, so it changes no alert's identity.
 
 | Message | Example |
 | ------- | ------- |
@@ -255,3 +274,63 @@ the path that checks tokens.
 | Message | Example |
 | ------- | ------- |
 | Demo envelope | [`signals_demo.envelope.json`](signals_demo.envelope.json) |
+
+## `CHARTS.<strategy>` — position charts (core NATS)
+
+Not exchanged with workers either. QTE draws a candlestick picture of each
+cycle — the setup with its entry, stop and targets at the **entry**, the whole
+trade at the **close** — and publishes each as a JSON envelope carrying the
+PNG in base64 and the cycle key (`symbol` + `strategy` + `signal_uxid`).
+`PositionChartConsumer` (`broker/services/chart_service.py`):
+
+- validates the envelope (`broker/schemas/chart_schema.py`): `schema_version`
+  `1`, a 16-hex `signal_uxid`, a `symbol`/`timeframe` safe to put in a file
+  name, a real PNG under `CHART_MAX_IMAGE_BYTES`;
+- writes the PNG to `CHART_DIR` as
+  `<symbol>_<timeframe>_<signal_uxid>_<timestamp>.png` with an additional
+  `_exit_<digest>` suffix on exit images;
+- hands it to `BroadcastDispatcher.attach_chart`, which adds a photo block
+  to the cycle's message in each PRIVATE and PUBLIC chat. `editMessageText`
+  supplies the current chart and body together. At the close the exit
+  chart replaces the entry chart. The JSON index beside the PNGs records
+  the file name per chat with a `rich:` prefix for Rich Messages. Existing
+  bare file names identify legacy Telegram photos.
+
+QTE publishes the chart right behind the signal, so it normally arrives before
+the dispatcher has posted the broadcast message. Nothing waits for it: the
+cycle's first send includes the chart using `sendRichMessage` if available.
+The dispatcher is the only writer of a message, so a picture edit always
+carries the current body and never puts back an older one.
+
+Expiry and admin cleanup replace the public Rich Message with one line.
+Legacy photos keep their chart. Only those messages need the caption
+budget (`CHART_CAPTION_LIMIT`, at most 1024 characters). The raw dump goes
+first, then the worker table, the settings line and the oldest actions.
+
+A separate first token, so it is captured by no stream; the consumer holds no
+publisher and no signal repository. The envelope's `caption` is not shown by
+the broker. QTE uses it for its own chats.
+QTE publishes only cycles the broker accepted (`sent` or `sent_pending`), and
+`make demo-chart` publishes a drill with `"demo": true`.
+
+| Message | Example |
+| ------- | ------- |
+| Entry chart | [`chart_entry.json`](chart_entry.json) |
+| Exit chart | [`chart_exit.json`](chart_exit.json) |
+
+## `CHART_REDRAW` — replacement exit chart (core NATS request/reply)
+
+The exit envelope carries `exit_at` and `exit_price` for the depicted event.
+`created_at` records when QTE rendered it. The broker checks the action,
+time and price against the stored broadcast close. When a worker closes a
+charted cycle before the picture arrives or the picture conflicts, the
+broker requests a redraw using the recorded closing price and timestamp.
+For workers the timestamp is when the broker recorded the close. An
+aggregate `FLAT` stays `FLAT`, including when the workers disagree.
+
+The [redraw request](chart_redraw.json) is answered with an
+[exit envelope](chart_exit.json) in the NATS inbox. The consumer checks
+the cycle and close again before touching Telegram. If the close has no
+usable price or QTE cannot verify the entry, the broadcast keeps its
+caption and any entry picture. A refused media edit retries independently
+of the caption. Neither a redraw nor a retry sends another notice.

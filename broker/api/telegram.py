@@ -29,6 +29,7 @@ from broker.helpers.trade_card import is_terminal
 from broker.interfaces import (
   AccountRepository,
   SettingRepository,
+  SignalBroadcaster,
   SignalPublisher,
   TradeBroadcastRepository,
   TradeRepository,
@@ -39,10 +40,14 @@ from broker.providers import (
   get_account_repository,
   get_publisher,
   get_setting_repository,
+  get_signal_broadcaster,
+  get_signal_lookup,
   get_trade_broadcast_repository,
   get_trade_repository,
 )
+from broker.schemas.core import BroadcastAudienceEnum
 from broker.schemas.publisher_schema import AdminActionEnum
+from broker.services.signal_lookup_service import SignalLookupService
 from broker.services.account_settings_service import (
   parse_account_settings,
   parse_global_max_open_orders,
@@ -60,6 +65,7 @@ from broker.schemas.telegram_schema import (
   MaxOpenOrdersResponse,
   OpenPositionsResponse,
   PreventCommandRequest,
+  SignalResponse,
   SwitchAccountRequest,
 )
 from broker.schemas.trade_schema import PageMeta, TradeListResponse, TradeResponse
@@ -227,6 +233,64 @@ def get_telegram_router() -> APIRouter:
     return {"status": "unlinked"}
 
   @router.get(
+    "/{telegram_user_id}/signals/{signal_uxid}",
+    summary="Show one trade back, by the signal id its message carries",
+    description=(
+      "The trade behind a `signal_uxid` — the id every broadcast carries, and "
+      "all that is left of a message collapsed to `[CLOSED]Signal: <uxid>`.\n\n"
+      "Answers the **public** body, re-rendered from the trade's stored events "
+      "however it ended: the position block and the whole action timeline, the "
+      "same content the broadcast channel was given. Nothing is posted and "
+      "nothing is changed.\n\n"
+      "The caller must be a linked Telegram user; the trade itself is not "
+      "scoped to their account, because a broadcast is not either — it goes to "
+      "the channel, and the id was read off a message anyone there can see. A "
+      "trade that was never broadcast to a public chat answers 404 all the "
+      "same: with no public channel configured a trade is the operator's "
+      "alone, and knowing its id is not a reason to be given it.\n\n"
+      "The id is matched case-insensitively."
+    ),
+    response_model=SignalResponse,
+    responses={
+      **AUTH_RESPONSES,
+      **NOT_LINKED_RESPONSE,
+      404: {
+        "description": "No trade carries that signal id, or the user is not linked."
+      },
+      503: {"description": "The trade could not be looked up."},
+    },
+  )
+  async def get_signal(
+    signal_uxid: str,
+    account: Account = Depends(get_linked_account),
+    lookup: SignalLookupService = Depends(get_signal_lookup),
+  ) -> SignalResponse:
+    try:
+      found = await lookup.find(signal_uxid)
+    except Exception as exc:
+      log.exception("Failed to look up signal_uxid=%s: %s", signal_uxid, exc)
+      raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Failed to look up the signal",
+      ) from exc
+    if found is None or not found.reached_a_public_chat():
+      # The same answer either way, deliberately: which ids exist is not
+      # something this endpoint tells a caller it will not answer for.
+      raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail=f"No broadcast found for signal {signal_uxid}",
+      )
+    cycle = found.cycle
+    return SignalResponse(
+      signal_uxid=cycle.signal_uxid,
+      symbol=cycle.symbol,
+      timeframe=cycle.timeframe,
+      status=str(getattr(cycle.status, "value", cycle.status)),
+      latest_action=str(getattr(cycle.latest_action, "value", cycle.latest_action)),
+      body=found.body(BroadcastAudienceEnum.PUBLIC),
+    )
+
+  @router.get(
     "/{telegram_user_id}/trades",
     summary="List trades for the caller's linked account",
     response_model=TradeListResponse,
@@ -297,6 +361,7 @@ def get_telegram_router() -> APIRouter:
   async def exit_trade(
     trade: Trade = Depends(get_own_trade),
     publisher: SignalPublisher = Depends(get_publisher),
+    broadcaster: SignalBroadcaster = Depends(get_signal_broadcaster),
   ) -> CommandResultResponse:
     """Publish a FLAT scoped to this trade's strategy and symbol.
 
@@ -318,15 +383,26 @@ def get_telegram_router() -> APIRouter:
         detail="Trade is already closed",
       )
 
+    flatted_at = datetime.now(timezone.utc)
     await publisher.publish_admin_signal(
       action=AdminActionEnum.FLAT,
-      timestamp=datetime.now(timezone.utc),
+      timestamp=flatted_at,
       strategy=trade.strategy,
       symbol=trade.symbol,
       account_id=trade.account_id,
       market=trade.market,
       gateway=trade.gateway,
       ref_id=trade.ref_id,
+    )
+    await broadcaster.record_admin_flat(
+      timestamp=flatted_at,
+      strategy=trade.strategy,
+      symbol=trade.symbol,
+      account_id=trade.account_id,
+      market=trade.market,
+      gateway=trade.gateway,
+      # Exit closes one position: never a sibling cycle on the same scope.
+      single_cycle=True,
     )
     scope = _scope(trade.account_id, strategy=trade.strategy, symbol=trade.symbol)
     log.info(
@@ -347,10 +423,20 @@ def get_telegram_router() -> APIRouter:
     body: FlatCommandRequest,
     account: Account = Depends(get_linked_account),
     publisher: SignalPublisher = Depends(get_publisher),
+    broadcaster: SignalBroadcaster = Depends(get_signal_broadcaster),
   ) -> CommandResultResponse:
+    flatted_at = datetime.now(timezone.utc)
     await publisher.publish_admin_signal(
       action=AdminActionEnum.FLAT,
-      timestamp=datetime.now(timezone.utc),
+      timestamp=flatted_at,
+      strategy=body.strategy,
+      symbol=body.symbol,
+      account_id=account.account_id,
+      market=account.market,
+      gateway=account.gateway,
+    )
+    await broadcaster.record_admin_flat(
+      timestamp=flatted_at,
       strategy=body.strategy,
       symbol=body.symbol,
       account_id=account.account_id,

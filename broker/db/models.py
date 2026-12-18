@@ -17,6 +17,7 @@ from sqlalchemy import (
   DateTime,
   Enum,
   ForeignKey,
+  Index,
   Numeric,
   String,
   Text,
@@ -33,6 +34,7 @@ from broker.schemas.core import (
   BroadcastLogKindEnum,
   BroadcastLogStatusEnum,
   BroadcastStatusEnum,
+  BroadcastTelegramStateEnum,
   SignalActionEnum,
   SignalStatusEnum,
 )
@@ -66,7 +68,10 @@ class Signal(Base):
   """
 
   __tablename__ = "signals"
-  __table_args__ = (UniqueConstraint("delivery_key", name="uq_signals_delivery_key"),)
+  __table_args__ = (
+    UniqueConstraint("delivery_key", name="uq_signals_delivery_key"),
+    UniqueConstraint("idempotency_key", name="uq_signals_idempotency_key"),
+  )
 
   # WebhookPayload columns
   strategy: Mapped[str] = mapped_column(String(50), nullable=False)
@@ -86,6 +91,8 @@ class Signal(Base):
   sl: Mapped[float | None] = mapped_column(Numeric(20, 8), nullable=True)
   tp1: Mapped[float | None] = mapped_column(Numeric(20, 8), nullable=True)
   tp2: Mapped[float | None] = mapped_column(Numeric(20, 8), nullable=True)
+  # A single-target entry's one take-profit; tp1/tp2 are then null.
+  tp: Mapped[float | None] = mapped_column(Numeric(20, 8), nullable=True)
   is_running: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
   risk_percent: Mapped[float] = mapped_column(
     Numeric(10, 4), nullable=False, default=0.0
@@ -96,9 +103,14 @@ class Signal(Base):
   scale_strategy: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
   # Delivery state: QUEUED once persisted, PUBLISHED after the JetStream handler
-  # has fanned it out to workers and finished the notification pipeline, or
-  # FAILED once every retry attempt has been exhausted. Rows stay QUEUED
-  # between attempts so the 15s retry job can re-pick them.
+  # has fanned it out to workers and finished the notification pipeline,
+  # FAILED once every retry attempt has been exhausted, or REJECTED when the
+  # broker refused the signal before spending an attempt on it (a stale entry,
+  # or a close whose cycle's entry was itself rejected). Rows stay QUEUED
+  # between attempts so the 15s retry job can re-pick them; the two terminal
+  # states differ in intent — FAILED is "meant to deliver, could not",
+  # REJECTED is "decided not to deliver" — and a REJECTED row carries
+  # ``attempts=0``, so neither the retry job nor the reconnect replay sees it.
   status: Mapped[SignalStatusEnum] = mapped_column(
     Enum(SignalStatusEnum),
     nullable=False,
@@ -122,6 +134,18 @@ class Signal(Base):
   last_attempt: Mapped[datetime | None] = mapped_column(
     DateTime(timezone=True), nullable=True
   )
+  # When this signal's line was written onto its broadcast cycle. The two
+  # halves of a fan-out settle separately: the publish to the workers is
+  # irrevocable, the cycle write is a database write that can fail on its own.
+  # ``status=PUBLISHED`` with ``NULL`` here therefore means "the workers have
+  # it, the cycle record is still owed", and that is the one state a
+  # redelivery resumes *without* publishing again (see
+  # ``SignalProcessingService._handle_redelivery``). Backfilled for rows that
+  # were already PUBLISHED when the column appeared, so none of them reads as
+  # owed.
+  broadcast_at: Mapped[datetime | None] = mapped_column(
+    DateTime(timezone=True), nullable=True
+  )
   # Identity of the JetStream message this row was persisted from: its stream
   # sequence and the time the stream stored it, both unchanged by a
   # redelivery. JetStream redelivers a message whose ack never arrived (a
@@ -130,6 +154,16 @@ class Signal(Base):
   # not recognise as the same alert. Unique, so a redelivery finds the row it
   # already wrote; nullable for rows that predate the column.
   delivery_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+  # Identity of the *alert* rather than of its delivery: a SHA-256 over the
+  # payload with ``token`` excluded (see
+  # ``signal_helper.payload_idempotency_key``). ``delivery_key`` above only
+  # recognises the same stored JetStream message coming back; two separate
+  # messages carrying one alert — a producer re-publishing to
+  # ``SIGNALS.<strategy>``, a replayed request — each minted their own
+  # ``signal_id``, which workers de-duplicate on, so the alert was executed
+  # twice. Unique, so the second insert loses and the handler reuses the row
+  # already written; nullable for rows that predate the column.
+  idempotency_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
   # Complex objects stored as JSONB
   indicators: Mapped[dict] = mapped_column(JSONB, nullable=True)
@@ -189,6 +223,8 @@ class Trade(Base):
   sl: Mapped[float | None] = mapped_column(Numeric(20, 8), nullable=True)
   tp1: Mapped[float | None] = mapped_column(Numeric(20, 8), nullable=True)
   tp2: Mapped[float | None] = mapped_column(Numeric(20, 8), nullable=True)
+  # A single-target trade's one take-profit; tp1/tp2 are then null.
+  tp: Mapped[float | None] = mapped_column(Numeric(20, 8), nullable=True)
   is_running: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
   risk_percent: Mapped[float] = mapped_column(
     Numeric(10, 4), nullable=False, default=0.0
@@ -453,6 +489,12 @@ class BroadcastMessage(Base):
       "signal_uxid",
       name="uq_broadcast_messages_symbol_strategy_signal_uxid",
     ),
+    # Partial: the nightly collapse job only ever looks for rows that have one.
+    Index(
+      "ix_broadcast_messages_expires_at",
+      "expires_at",
+      postgresql_where=text("expires_at IS NOT NULL"),
+    ),
   )
 
   strategy: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
@@ -498,6 +540,33 @@ class BroadcastMessage(Base):
     DateTime(timezone=True), nullable=True
   )
 
+  # When the closed cycle's Telegram messages become due to be cut down to one
+  # line. Stamped in the transaction that closes the cycle, cleared if the cycle
+  # is reopened. NULL means never: the cycle is still open, it closed while the
+  # feature was off, or it closed before the feature existed. A closed cycle
+  # that has one also renders as the compact closed body.
+  expires_at: Mapped[datetime | None] = mapped_column(
+    DateTime(timezone=True), nullable=True
+  )
+  # Legacy: when Telegram first refused to *delete* one of the cycle's messages,
+  # back when the closed-message job deleted them. Nothing reads or writes it
+  # any more — collapsing a message is an edit, which Telegram allows whatever
+  # the message's age, so there is no refusal to give up on. Kept declared so
+  # the model still matches the table; a later migration drops the column.
+  delete_first_refused_at: Mapped[datetime | None] = mapped_column(
+    DateTime(timezone=True), nullable=True
+  )
+  # When an operator asked for this cycle's messages to be cut down to one line.
+  # Stamped *before* the first edit, which is the point: from then on the cycle
+  # is only ever corrected, never posted again, and its body renders as that one
+  # line, so an edit Telegram carried out without answering cannot be followed by
+  # the full body going back up. It stays set whatever becomes of the individual
+  # messages — including a reopen — because an operator asking for a trade to go
+  # is not something a later event undoes.
+  cleaned_at: Mapped[datetime | None] = mapped_column(
+    DateTime(timezone=True), nullable=True
+  )
+
   def __repr__(self) -> str:
     return (
       f"<BroadcastMessage id={self.id} symbol={self.symbol} "
@@ -514,9 +583,10 @@ class BroadcastMessageChat(Base):
   A cycle fans out to several chats — the private channel(s) and the public
   one(s) — and each chat gets its **own** ``message_id``, because editing a
   message is per-chat. ``message`` keeps the exact body last delivered to that
-  chat: today private and public render identically, and storing the text per
-  chat is what makes it cheap to diverge them later (a trimmed public body,
-  say) without a schema change.
+  chat, and the two audiences do diverge: the private copy carries the strategy
+  name, the signal id and the worker table, and once a closed trade's detail
+  expires the public copy is cut down to one line while the private one keeps
+  the trade.
 
   ``message_id`` is NULL when the first send failed; the next signal of the
   cycle retries it as a fresh send rather than an edit.
@@ -564,6 +634,33 @@ class BroadcastMessageChat(Base):
   # current event count on the next delivery so an in-flight cycle does not
   # suddenly announce its whole history at once.
   notified_event_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+  # Ids of the reply notices posted under this chat's message, so an operator
+  # can find them in the chat. The broker never edits or deletes them again:
+  # deleting is what Telegram stops allowing 48 hours after a message was
+  # posted, which is exactly the age at which a closed trade is dealt with.
+  notice_message_ids: Mapped[list] = mapped_column(
+    JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+  )
+  # What this chat's message is: posted in full, never posted, cut down to one
+  # line and by whom, or gone. See ``BroadcastTelegramStateEnum``.
+  telegram_state: Mapped[BroadcastTelegramStateEnum] = mapped_column(
+    Enum(BroadcastTelegramStateEnum),
+    nullable=False,
+    default=BroadcastTelegramStateEnum.NOT_SENT,
+    server_default=BroadcastTelegramStateEnum.NOT_SENT.value,
+  )
+  # When the broker last took this chat's message out of the running: today the
+  # moment its body was cut down to one line, and on rows written before that
+  # flow the moment the message was deleted. After an expiry the chat is
+  # finished (no new body, no notice) unless the cycle is reopened, which clears
+  # this and edits the full body back in; after an operator's clean run it is
+  # finished for good (``BroadcastMessage.cleaned_at``). NULL for a message
+  # deleted by hand, which the broker only ever learns about from a failed edit
+  # (``GONE``). The column is still named ``deleted_at`` in the table, from the
+  # flow that deleted; renaming it needs a migration nobody needs yet.
+  collapsed_at: Mapped[datetime | None] = mapped_column(
+    "deleted_at", DateTime(timezone=True), nullable=True
+  )
   # Last delivery error for this chat (e.g. "bot was kicked"), for debugging a
   # channel that silently stopped updating. Cleared on the next success.
   last_error: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -582,10 +679,10 @@ class BroadcastMessageWorker(Base):
 
   Fed from the NATS ``TRADE`` events a worker publishes: the event carries the
   ``signal_id`` the broker handed out, which resolves to the signal's
-  ``signal_uxid`` and therefore to its cycle. The public broadcast message
-  renders these rows as a worker/status table that keeps updating as the trade
-  runs, so a reader sees not just the signal but who actually executed it and
-  where each of them stands.
+  ``signal_uxid`` and therefore to its cycle. The private broadcast body
+  renders these rows as a worker / status / last-action table that keeps
+  updating as the trade runs, so a reader sees not just the signal but who
+  actually executed it, where each of them stands and how they got there.
 
   Rows are upserted, never appended: the table shows *current* state per
   worker, and the full history of a trade already lives in ``trades``.
@@ -617,8 +714,12 @@ class BroadcastMessageWorker(Base):
   gateway: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
   # Broker-side trade status (OPENED / PARTIALLY_CLOSED / CLOSED / REJECTED /
-  # FLAT) mapped from the worker's position status, plus the raw worker action
-  # for context. ``latest_status`` is what the public table shows.
+  # FLAT) mapped from the worker's position status, plus the worker's own
+  # position status as it reported it. Both are rendered, relabelled at read
+  # time (``worker_table_status`` / ``worker_table_action``): the table's
+  # ``Status`` column collapses this one to OPENED/CLOSED/REJECTED and its
+  # ``Last`` column names the action from ``latest_action``. Kept raw on the
+  # row so a relabelling is a render change, never a migration.
   latest_status: Mapped[TradeStatusEnum] = mapped_column(
     Enum(TradeStatusEnum), nullable=False
   )
@@ -740,7 +841,12 @@ class TradeNotification(Base):
     Enum(BotPlatformTypeEnum), nullable=False
   )
   chat_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
-  message_id: Mapped[int] = mapped_column(Integer, nullable=False)
+  # Nullable for the send Telegram never answered: the card is almost certainly
+  # in the chat, only its id never came back. The row is written anyway, because
+  # its existence is what stops the next TRADE event posting a second copy —
+  # the same reasoning ``SendOutcome.UNKNOWN`` encodes for broadcasts. Such a
+  # card cannot be edited; the next status change replaces it with a fresh one.
+  message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
   status: Mapped[TradeStatusEnum] = mapped_column(Enum(TradeStatusEnum), nullable=False)
 
   def __repr__(self) -> str:

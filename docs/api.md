@@ -63,6 +63,8 @@ Missing or invalid keys return `401 Unauthorized`. If `BROKER_API_KEY` is unset,
 | `GET /admin/settings/notification-timezone` | `X-API-KEY` |
 | `GET /admin/settings` | `X-API-KEY` |
 | `POST /admin/flat` | `X-API-KEY` |
+| `GET /admin/broadcast-messages` | `X-API-KEY` |
+| `POST /admin/broadcast-messages/clean` | `X-API-KEY` |
 | `POST /admin/accounts/{account_id}/link-token/rotate` | `X-API-KEY` |
 | `POST /admin/accounts/{account_uuid}/link-telegram` | `X-API-KEY` |
 | `POST /v1/telegram/link` | `X-API-KEY` |
@@ -121,7 +123,7 @@ The wait for that ack is capped at `WEBHOOK_ENQUEUE_TIMEOUT`: past it the respon
   "signal_uxid": "9f2c4b7e18a3d605",
   "symbol": "XAUUSD",
   "timeframe": "M5",
-  "timestamp": "2024-03-20T10:00:00Z",
+  "timestamp": "2026-06-02T10:00:00Z",
   "position": {
     "action": "LONG",
     "price": 1900.5,
@@ -150,20 +152,76 @@ The wait for that ack is capped at `WEBHOOK_ENQUEUE_TIMEOUT`: past it the respon
 }
 ```
 
-**Supported Actions:** `LONG`, `SHORT`, `TP1`, `TP2`, `R_SL`, `SL`, `FLAT`.
+**Supported Actions:** `LONG`, `SHORT`, `TP1`, `TP2`, `TP`, `R_SL`, `SL`, `FLAT`.
 
-**`signal_uxid` (required):** a 16-character lowercase-hex short uuid the
+`TP` is the one exit of a **single-target** trade: a full close, handled by the
+worker exactly as `TP2`. Its entry carries the target as `position.tp` instead
+of `tp1`/`tp2` — see [Position fields](#position-fields--tp1tp2sl-vs-scaling).
+
+**`timestamp` (required, and it has to be fresh for an entry):** the moment the
+producer made the decision. A payload without one (or with `null` / `""`) is
+rejected with `422` on this endpoint, and an envelope published straight onto
+`SIGNALS.<strategy>` is terminated. Send ISO-8601 with an offset (`2026-06-02T10:00:00Z`);
+a value with no offset is read as UTC.
+
+A **`LONG` / `SHORT`** whose `timestamp` is more than `SIGNAL_MAX_AGE_SECONDS`
+(default `60`) from the broker's clock — in the past, or ahead of it — is refused
+when the `SignalWorker` first handles it: it is stored as a `REJECTED` signal,
+nothing reaches a worker, and the operator channel gets a `Broker signal
+rejected` line. The request itself is still answered `202`, because the check
+lives in the worker (the same one a NATS publisher goes through), not in the
+request path; the `REJECTED` row is how the decision is read back afterwards.
+The age is measured when the signal is first handled, so an envelope that waited
+out a broker restart is refused as well. Closes (`TP1`, `TP2`, `TP`, `R_SL`, `SL`,
+`FLAT`) are never refused for their age, because a late exit still has a position
+to close — but a close whose cycle's **entry** was rejected is refused too, since
+nothing was opened for it to close.
+
+**Alerts posted here are not held to that limit by default.** The limit was
+written for producers that stamp the moment a decision was made and publish it
+immediately, so it covers signals published straight onto `SIGNALS.<strategy>`;
+a TradingView template that interpolates the bar's *open* time would otherwise
+have every entry on an M5 chart refused. Set
+`SIGNAL_MAX_AGE_GATES_WEBHOOK=true` once your templates are known to send the
+time the alert **fires** (`{{timenow}}`). `SIGNAL_MAX_AGE_SECONDS=0` turns the
+limit off for every path.
+
+**`signal_uxid` (optional, and worth sending):** a 16-character hex short uuid the
 TradingView strategy generates once per *trade cycle* and reuses across
 every action of that cycle — the `LONG` entry, its `TP1`, `TP2`, `SL`, and
 the closing `FLAT` all carry the same `signal_uxid`. That is what ties the
 whole trade to one edited-in-place Telegram broadcast message (each new
 action also replying a two-line notice under it — see
 [Broadcast update notices](telegram.md#broadcast-update-notices-the-reply-under-an-edited-message)).
-A payload
-that omits it or sends any other shape is rejected with `422`. The
+A payload that omits it — or sends `null`, `""` or whitespace, which a
+TradingView template interpolating an empty placeholder does — gets a fresh id
+per alert, which degrades to one Telegram message per signal rather than one per
+cycle. Anything present but malformed is rejected with `422` instead of being
+accepted, because an id that collides against a real cycle would merge two
+unrelated trades into one message.
+
+**Case:** `[0-9A-F]{16}` is the shape on the wire and in the database. Input is
+upper-cased before it is validated, so `9f2c4b7e18a3d605` and
+`9F2C4B7E18A3D605` are the same id and both are accepted — but the broker
+stores, publishes and prints the **uppercase** form, so that is what a worker
+sees and what a log line or a Telegram message quotes. A letter past `F` is not
+accepted in either case: a uxid is a slice of a UUID4's hex, so one never occurs
+in a real id, and a producer that mints its own outside that alphabet (NATS
+publishers do mint their own) has its signal rejected at ingress. On the HTTP
+path that rejection is a `422` the caller sees; a producer publishing straight
+onto `SIGNALS.<strategy>` only sees the envelope terminated, so it should mint
+ids in this shape rather than discover the constraint at delivery time. The
 per-signal `signal_id` the broker mints on persist is still unique per
 alert (workers keep deduping on it) — the two ids serve different jobs and
 both travel on every downstream NATS payload.
+
+**Re-sending an identical alert is safe.** The broker keys each alert by a
+digest of the payload (`token` excluded), so delivering a byte-identical body
+again — a retried POST, a replayed alert — resolves to the signal already
+persisted instead of minting a second `signal_id`: no further message reaches a
+worker and the cycle's Telegram message gains no second line. Change any field
+(price, quantity, a level, the timestamp) and it is a different alert. See
+[One alert, one `signal_id`](nats.md#one-alert-one-signal_id).
 
 **Several cycles on one symbol + strategy at the same time:** a producer may
 run more than one trade on the same `symbol` + `strategy` concurrently. Each
@@ -183,7 +241,8 @@ To support this, the `position` block carries two sets of exit levels:
 
 | Field | Purpose |
 | ----- | ------- |
-| `tp1`, `tp2`, `sl` | Base levels from the **primary** strategy logic — always present. |
+| `tp1`, `tp2`, `sl` | Base levels from the **primary** strategy logic. `tp1` is a partial close the worker runs only on a `TP1` signal; `tp2` is rested on the order. |
+| `tp` | A **single-target** entry's one take-profit, sent *instead of* `tp1`/`tp2` and rested on the order the same way. A position may carry both shapes: the broker routes signals and never judges a bracket, and the worker then rests `tp2` and keeps `tp` unused. The trade's exit is the `TP` action. A legacy entry with `tp2` and no `tp1` is still a single target and still closes with `TP2`. |
 | `use_equity_sizing` | `true` when the worker should size the position off account **equity** (balance + floating P/L) instead of the plain balance. Optional — omitted (or `null`) leaves the worker's own default in place. Forwarded as-is on the NATS `SIGNAL` payload. |
 | `is_scale_position` | `true` when a sub-strategy wants to **scale into** an existing open position rather than open a new one. |
 | `scale_strategy` | Name of the sub-strategy that triggered the scale-in (e.g. `LOW_RR_TIER`). Lets workers apply sub-strategy-specific position sizing or risk rules. |
@@ -501,6 +560,225 @@ Reads the current `notification_timezone` offset. Requires the `X-API-KEY` heade
 ```
 
 Returns the default `"7"` when the setting is unset or holds an unparseable value, so the caller always gets the offset actually in effect. This is what lets the [Telegram bot](telegram.md) render times in the same zone as broker-sent notifications — the bot talks only to the HTTP API and never reads `broker_settings` itself.
+
+---
+
+## GET / POST `/admin/settings/closed-message-expiry`
+
+Reads or sets whether the broadcast message of a closed trade expires: cut down to three lines when the trade closes, then edited down to the single line `[CLOSED]Signal: <id>` by a nightly job (see [Closed messages collapse to one line](telegram.md#closed-messages-collapse-to-one-line)). Requires the `X-API-KEY` header.
+
+**Request Body** (`POST`):
+
+```json
+{
+  "enabled": true
+}
+```
+
+**Response** (both methods):
+
+```json
+{
+  "setting": "broadcast_closed_message_expiry",
+  "value": "1",
+  "state": "ENABLED"
+}
+```
+
+Enabled when unset. While disabled, trades that close are left as they are and nothing is collapsed; messages that were already given a deadline are collapsed once it is enabled again.
+
+---
+
+## GET / POST `/admin/settings/closed-message-ttl`
+
+Reads or sets how long, in seconds, the message of a closed trade keeps its body before it is due to be cut down to one line. Requires the `X-API-KEY` header.
+
+**Request Body** (`POST`):
+
+```json
+{
+  "seconds": 259200
+}
+```
+
+**Response** (both methods):
+
+```json
+{
+  "setting": "broadcast_closed_message_ttl_seconds",
+  "value": "259200"
+}
+```
+
+`seconds` must be between `60` and `315360000` (10 years), `422` otherwise. While the setting is unset, `GET` returns `BROADCAST_CLOSED_MESSAGE_TTL_SECONDS` (default `259200`, 3 days). The deadline is stamped when a trade closes, so a new value applies to trades that close from then on.
+
+---
+
+## GET `/admin/broadcast-messages`
+
+How many signal messages still show a whole trade in the Telegram broadcast chats, per clean scope, and how the latest [clean run](telegram.md#collapsing-signal-messages-on-request) is doing. Requires the `X-API-KEY` header.
+
+**Response:**
+
+```json
+{
+  "counted_at": "2026-12-17T03:21:04Z",
+  "trades_per_run": 500,
+  "scopes": {
+    "ALL": { "trades": 13, "messages": 26, "unconfirmed": 2 },
+    "CLOSED": { "trades": 10, "messages": 20, "unconfirmed": 2 }
+  },
+  "run": {
+    "scope": "CLOSED",
+    "state": "RUNNING",
+    "trades": 10,
+    "capped": false,
+    "processed": 4,
+    "collapsed": 8,
+    "failed": 0,
+    "started_at": "2026-12-17T03:21:09Z",
+    "finished_at": null
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `counted_at` | When the counts were taken. Send it back as the clean's `created_before` so the run covers what was counted here and nothing broadcast since |
+| `trades_per_run` | How many trades one clean run takes unless the request asks for another number. A scope with more than this needs several runs |
+| `scopes.*.trades` | Trades with at least one **public** message that still shows the whole trade |
+| `scopes.*.messages` | Such messages, over every public chat. What a clean leaves alone is not counted: the private chats, which keep the whole trade, and the reply notices |
+| `scopes.*.unconfirmed` | Messages probably posted but never confirmed by Telegram. There is no id to edit them by |
+| `run` | The run in progress, else the last one since the broker started; `null` if there has been none |
+| `run.state` | `RUNNING`, `FINISHED`, `FAILED` (gave up before the end) or `STOPPED` (the broker shut down) |
+| `run.trades` / `run.processed` | Trades listed when the run started / trades it has been through |
+| `run.capped` | Whether the limit left trades out. `true` means there is more to collapse: run the clean again and it carries on from the oldest trade left |
+| `run.collapsed` | Confirmed one-line edits recorded in the database. Missing messages are excluded |
+| `run.failed` | Trades with an unresolved edit or database write after retries |
+
+`503` if the messages cannot be counted.
+
+---
+
+## POST `/admin/broadcast-messages/clean`
+
+Starts cutting the signal messages still in the **public** broadcast chats down to the single line `[CLOSED]Signal: <id>`. The private chats are never touched. The messages are edited, not deleted — Telegram refuses a bot's delete 48 hours after a message was posted. **The body cannot be restored** in the chat, though [`GET /v1/telegram/{telegram_user_id}/signals/{signal_uxid}`](#get-v1telegramtelegram_user_idsignalssignal_uxid) re-renders it from the stored events. Requires the `X-API-KEY` header.
+
+**Request Body:**
+
+```json
+{
+  "scope": "CLOSED",
+  "created_before": "2026-12-17T03:21:04Z",
+  "limit": 500
+}
+```
+
+| `scope` | Trades whose messages are collapsed |
+| --- | --- |
+| `CLOSED` | Closed, including those closed before messages could expire |
+| `ALL` | Those, and the ones still running (`RUNNING` or `TP1`) |
+
+There is no scope for the running trades alone. A cleaned trade is silent from then on — its message stops updating and its close is never posted — so the live ones are reached only as part of `ALL`, never as a group of their own.
+
+`created_before` is optional and bounds the run to the trades broadcast before that moment: normally the `counted_at` of the `GET /admin/broadcast-messages` whose numbers the operator agreed to, so what is collapsed is what was counted. Leave it out to cover whatever is there when the run starts.
+
+`limit` caps the run at 5000 trades and defaults to `trades_per_run` (500).
+The broker takes the oldest trades first. The duration depends on how many
+public copies each trade has. If the response includes `capped: true`, run
+the clean again for the remaining trades.
+
+**Response** `202`, the run that just started (the `run` object of `GET /admin/broadcast-messages`). The editing happens in the background, about one message a second.
+
+| Status | When |
+| --- | --- |
+| `409` | A run is already in progress, or Telegram is switched off on the broker (`detail` says which) |
+| `422` | `scope` is missing or neither of the two, `created_before` is not a timestamp, or `limit` is outside 1–5000 |
+| `503` | The messages to collapse could not be listed |
+
+Cleanup edits messages in place without touching positions or publishing to NATS. The single line replaces all Rich Message blocks, including the chart. Legacy photo messages keep their picture and receive the line as a caption. Existing reply notices remain.
+
+---
+
+## GET `/admin/broadcast-messages/{signal_uxid}`
+
+One trade, by the `signal_uxid` its broadcast carries — and all that is left of a message collapsed to `[CLOSED]Signal: <id>`. The operator's way back to the copy that still shows the trade. Requires the `X-API-KEY` header.
+
+The id is matched case-insensitively. Nothing is posted and nothing is changed.
+
+**Response:**
+
+```json
+{
+  "signal_uxid": "4330216F2E02A8B9",
+  "symbol": "XAGUSD",
+  "strategy": "momentum",
+  "timeframe": "15",
+  "status": "CLOSED",
+  "latest_action": "TP2",
+  "created_at": "2026-12-14T08:15:00Z",
+  "expires_at": "2026-12-17T08:15:00Z",
+  "cleaned_at": null,
+  "body": "🟩✅ LONG XAGUSD · M15 · TP2\n-----------\n…",
+  "chats": [
+    {
+      "audience": "PRIVATE",
+      "chat_id": "-1002173777783",
+      "message_id": "4821",
+      "telegram_state": "ON_TELEGRAM",
+      "link": "https://t.me/c/2173777783/4821"
+    },
+    {
+      "audience": "PUBLIC",
+      "chat_id": "@my_channel",
+      "message_id": "915",
+      "telegram_state": "EXPIRED",
+      "link": "https://t.me/my_channel/915"
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `body` | The **private** body, re-rendered whole from the trade's stored events: the position block, the action timeline, the strategy and the worker table. Rendered however the trade ended and whatever its messages were cut down to — this is the detail a collapsed message no longer carries |
+| `expires_at` | When this closed trade's public messages become due to be cut down. `null` while it is open, or if it closed with [the feature](#get--post-adminsettingsclosed-message-expiry) off |
+| `cleaned_at` | When an operator asked for this trade's messages to go, `null` if nobody did |
+| `chats[].telegram_state` | What that chat's message is: `NOT_SENT`, `ON_TELEGRAM`, `UNCONFIRMED`, `GONE`, or the two collapsed states `EXPIRED` (the nightly job) and `CLEANED` (a clean run) |
+| `chats[].link` | `t.me` link that opens the message itself. `null` when Telegram publishes no link to the chat (a conversation with the bot) or nothing was posted there |
+
+| Status | When |
+| --- | --- |
+| `404` | No trade carries that signal id |
+| `503` | The trade could not be looked up |
+
+---
+
+## GET `/v1/telegram/{telegram_user_id}/signals/{signal_uxid}`
+
+The same trade, for an end user: what `/signal` in the bot answers with. Requires the `X-API-KEY` header, and the Telegram user must be linked to an account.
+
+**Response:**
+
+```json
+{
+  "signal_uxid": "4330216F2E02A8B9",
+  "symbol": "XAGUSD",
+  "timeframe": "15",
+  "status": "CLOSED",
+  "latest_action": "TP2",
+  "body": "🟩✅ LONG XAGUSD · M15 · TP2\n-----------\n…"
+}
+```
+
+`body` is the **public** body — price, levels and the action timeline, the same content the broadcast channel was given, re-rendered however the trade ended. What only the operator's copy carries stays out of it: no strategy name, no worker table, no raw payload, no chat ids.
+
+The trade itself is not scoped to the caller's account, because a broadcast is not either: it goes to the channel, and the id was read off a message anyone there can see.
+
+| Status | When |
+| --- | --- |
+| `404` | No trade carries that signal id, or the Telegram user has no linked account |
+| `503` | The trade could not be looked up |
 
 ---
 

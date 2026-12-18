@@ -4,12 +4,21 @@ from __future__ import annotations
 
 from app import emojis
 from app.presenters import messages
+from app.utils.pagination import Page
 from app.utils.table import ACTIVE_MARK
 
 
 def _page(shown: int, total: int | None = None, offset: int = 0) -> dict[str, int]:
-  """Page metadata for a listing of *shown* rows, as utils.pagination emits."""
+  """Metadata of a page showing *shown* rows."""
   return {"total": total if total is not None else shown, "limit": 8, "offset": offset}
+
+
+def _accounts_list(rows, meta, **kwargs) -> str:
+  return messages.UserMessages.format_accounts_list(Page(rows, **meta), **kwargs)
+
+
+def _accounts_admin(rows, meta) -> str:
+  return messages.AdminMessages.format_accounts_admin(Page(rows, **meta))
 
 
 def test_format_account_shows_id_and_balance():
@@ -212,7 +221,7 @@ def test_format_trades_numeric_columns_are_right_aligned():
 
 
 def test_format_accounts_list_renders_table_marking_active():
-  out = messages.UserMessages.format_accounts_list(
+  out = _accounts_list(
     [
       {
         "id": "a1",
@@ -240,13 +249,11 @@ def test_format_accounts_list_renders_table_marking_active():
 
 
 def test_format_accounts_list_empty():
-  assert "No linked accounts" in messages.UserMessages.format_accounts_list(
-    [], _page(0)
-  )
+  assert "No linked accounts" in _accounts_list([], _page(0))
 
 
 def test_format_accounts_list_truncates_long_account_id():
-  out = messages.UserMessages.format_accounts_list(
+  out = _accounts_list(
     [
       {
         "account_id": "algotradingworker_virtual@ei0i6seknoemail.com",
@@ -263,7 +270,7 @@ def test_format_accounts_list_truncates_long_account_id():
 
 
 def test_format_accounts_list_without_switch_hint():
-  out = messages.UserMessages.format_accounts_list(
+  out = _accounts_list(
     [
       {
         "id": "a1",
@@ -282,7 +289,7 @@ def test_format_accounts_list_without_switch_hint():
 
 def test_format_accounts_list_header_states_the_page_range():
   # Page 2 of 23 accounts: without the range, the 8 rows shown read as the lot.
-  out = messages.UserMessages.format_accounts_list(
+  out = _accounts_list(
     [{"account_id": f"acc-{i}", "market": "FOREX", "gateway": "MT5"} for i in range(8)],
     _page(8, total=23, offset=8),
     with_switch_hint=False,
@@ -320,7 +327,7 @@ def test_format_command_result_unknown_action_falls_through():
 
 
 def test_format_accounts_admin():
-  out = messages.AdminMessages.format_accounts_admin(
+  out = _accounts_admin(
     [
       {
         "account_name": "Main",
@@ -351,11 +358,11 @@ def test_format_accounts_admin():
 
 
 def test_format_accounts_admin_empty():
-  assert "No accounts yet" in messages.AdminMessages.format_accounts_admin([], _page(0))
+  assert "No accounts yet" in _accounts_admin([], _page(0))
 
 
 def test_format_accounts_admin_header_states_the_page_range():
-  out = messages.AdminMessages.format_accounts_admin(
+  out = _accounts_admin(
     [{"account_id": f"acc-{i}", "market": "FOREX"} for i in range(5)],
     _page(5, total=12, offset=5),
   )
@@ -363,12 +370,11 @@ def test_format_accounts_admin_header_states_the_page_range():
 
 
 def test_format_settings():
-  out = messages.AdminMessages.format_settings(
-    [
-      {"setting": "signal_blocked", "value": "1", "state": "ENABLED"},
-      {"setting": "silent_signal", "value": "0", "state": "DISABLED"},
-    ]
-  )
+  rows = [
+    {"setting": "signal_blocked", "value": "1", "state": "ENABLED"},
+    {"setting": "silent_signal", "value": "0", "state": "DISABLED"},
+  ]
+  out = messages.AdminMessages.format_settings(Page(rows, **_page(2)))
   assert "Block signal" in out
   assert "ENABLED" in out and "DISABLED" in out
 

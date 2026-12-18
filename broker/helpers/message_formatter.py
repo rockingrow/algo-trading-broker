@@ -16,12 +16,21 @@ render numbers through :func:`format_number`.
 
 from __future__ import annotations
 
+import html
+import re
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 from broker.constants import SIGNAL_BLOCKED
-from broker.domain.broadcast_status import merge_status, status_for_action
+from broker.domain.broadcast_status import (
+  CLOSING_ACTIONS,
+  fold_status,
+  is_reopen_event,
+  merge_status,
+)
+from broker.domain.trade_status import worker_table_action, worker_table_status
 from broker.helpers import emoji_constants as em
+from broker.helpers.closed_body import BROADCAST_DIVIDER
 from broker.helpers.signal_helper import action_to_emoji
 from broker.helpers.timeframe_helper import format_timeframe
 from broker.helpers.timezone_helper import format_notification_time
@@ -60,15 +69,16 @@ def format_number(value) -> str:
 # the cycle progresses, so this renders the *entire* history from the stored
 # events every time rather than formatting a single signal.
 
-_STATUS_ICONS = {
-  BroadcastStatusEnum.RUNNING: em.CYCLE_RUNNING,
-  # The partial take-profit borrows the TP1 action's own glyph, so the header
-  # and the line it came from read as the same event.
-  BroadcastStatusEnum.TP1: em.TP1,
-  BroadcastStatusEnum.CLOSED: em.CYCLE_CLOSED,
-}
+#: Result shown when a stop-out follows a partial take-profit: part of the trade
+#: was banked, so a bare cross would read as a lost trade.
+_STOPPED_AFTER_TP1 = "TP1 → SL"
 
-_BROADCAST_DIVIDER = "-----------"
+_BROADCAST_DIVIDER = BROADCAST_DIVIDER
+#: Any HTML tag, for counting what a reader sees.
+_TAG = re.compile(r"<[^>]+>")
+#: A dot followed by a letter: what Telegram's link detection reads as a domain
+#: (``US30.cash``, ``GER40.cash``, ``XAUUSD.m``).
+_DOMAIN_LIKE = re.compile(r"\.[A-Za-z]")
 
 #: Actions that open a position, and are therefore the only ones whose SL/TP
 #: levels are worth rendering.
@@ -85,6 +95,20 @@ def _event_action(event: dict) -> SignalActionEnum | None:
     return SignalActionEnum(_enum_value(event.get("action")))
   except ValueError:
     return None
+
+
+#: Suffix on the action line of a reopen event. That event repeats the entry
+#: action and carries no price, so without it the line would read as a fresh
+#: entry of the same trade.
+REOPEN_LABEL = "reopened"
+
+
+def _event_label(event: dict) -> str:
+  """The action name shown for *event*, marked when it reopens the cycle."""
+  label = _enum_value(event.get("action"))
+  if is_reopen_event(event):
+    return f"{label} {REOPEN_LABEL}"
+  return label
 
 
 def _event_time(value, timezone_offset: str | None) -> str:
@@ -128,7 +152,7 @@ def _format_entry_block(event: dict) -> str:
   lines = []
   if event.get("price") is not None:
     lines.append(f"Price: {format_number(event.get('price'))}")
-    
+
   qty_risk = []
   if event.get("quantity") is not None:
     qty_risk.append(f"Quantity: {format_number(event.get('quantity'))}")
@@ -136,24 +160,24 @@ def _format_entry_block(event: dict) -> str:
     qty_risk.append(f"Risk: {format_number(event.get('risk_percent'))}%")
   if qty_risk:
     lines.append(" | ".join(qty_risk))
-    
+
   levels = []
-  for name, key in (("SL", "sl"), ("TP1", "tp1"), ("TP2", "tp2")):
+  for name, key in (("SL", "sl"), ("TP", "tp"), ("TP1", "tp1"), ("TP2", "tp2")):
     if event.get(key) is not None:
       levels.append(f"{name}: {format_number(event.get(key))}")
   if levels:
     lines.append(" | ".join(levels))
-    
+
   return "\n".join(lines)
 
 
 def _format_action_block(event: dict, *, timezone_offset: str | None) -> str:
   action = _event_action(event)
-  label = _enum_value(event.get("action"))
+  label = _event_label(event)
   icon = action_to_emoji(action) if action is not None else em.DEFAULT_SIGNAL
-  
+
   lines = [f"{icon} {label}"]
-  
+
   qty_risk = []
   if event.get("price") is not None:
     qty_risk.append(f"Price: {format_number(event.get('price'))}")
@@ -163,7 +187,7 @@ def _format_action_block(event: dict, *, timezone_offset: str | None) -> str:
     qty_risk.append(f"Risk: {format_number(event.get('risk_percent'))}%")
   if qty_risk:
     lines.append(" | ".join(qty_risk))
-    
+
   stamp = _event_time(event.get("timestamp"), timezone_offset)
   attempt = event.get("attempt")
   if stamp:
@@ -171,7 +195,7 @@ def _format_action_block(event: dict, *, timezone_offset: str | None) -> str:
     if attempt:
       time_line += f" {em.CYCLE_RETRY} attempt {attempt}"
     lines.append(time_line)
-    
+
   return "\n".join(lines)
 
 
@@ -190,7 +214,7 @@ def worker_label(worker) -> str:
     masked = f"****{account_id[-4:]}"
   else:
     masked = account_id or "?"
-    
+
   gateway = getattr(worker, "gateway", None)
   if not gateway:
     market = getattr(worker, "market", None)
@@ -199,7 +223,16 @@ def worker_label(worker) -> str:
 
 
 def _format_worker_table(workers) -> str:
-  """Two-column ``worker | latest status`` table of who executed the cycle.
+  """Three-column ``worker | status | last action`` table of who executed the
+  cycle.
+
+  ``Status`` answers only whether the account is still in the trade
+  (``OPENED`` / ``CLOSED``, plus ``REJECTED`` for a worker that never took
+  it), and ``Last`` names the action that put it there — ``TP1`` / ``TP2`` /
+  ``SL`` / ``R_SL`` / ``FLAT`` / ``MANUAL`` / ``TERMINATED``. Split in two
+  because one column could not say both: five different ways of ending a trade
+  used to collapse onto the one word the column had room for, so the table
+  said a position was over without ever saying how.
 
   Columns line up because the whole broadcast body is sent inside a single
   ``<pre>`` box (see ``BroadcastNotifier``) — this does not open its own, since
@@ -207,14 +240,181 @@ def _format_worker_table(workers) -> str:
   same table is re-rendered on every update, which is what makes the message
   readable as it fills in.
   """
-  rows = [(worker_label(w), _enum_value(w.latest_status)) for w in workers or []]
+  rows = [
+    (
+      worker_label(worker),
+      worker_table_status(worker.latest_status),
+      html.escape(worker_table_action(worker.latest_action)),
+    )
+    for worker in workers or []
+  ]
   if not rows:
     return ""
-  width = max(len(name) for name, _ in rows)
-  width = max(width, len("ID"))
-  header = f"{'Name'.ljust(width)}  Status"
-  lines = "\n".join(f"{name.ljust(width)}  {status}" for name, status in rows)
+  name_width = max(len("Name"), *(len(name) for name, _, _ in rows))
+  status_width = max(len("Status"), *(len(status) for _, status, _ in rows))
+  header = f"{'Name'.ljust(name_width)}  {'Status'.ljust(status_width)}  Last"
+  # Right-padded then stripped: a row whose Last is blank must not trail
+  # spaces inside the <pre> box.
+  lines = "\n".join(
+    f"{name.ljust(name_width)}  {status.ljust(status_width)}  {action}".rstrip()
+    for name, status, action in rows
+  )
   return f"Workers ({len(rows)})\n{header}\n{lines}"
+
+
+def _recorded_entry(events: list[dict]) -> dict | None:
+  """The event that opened the trade, or None when the cycle never saw one."""
+  return next(
+    (
+      event
+      for event in events
+      if _event_action(event) in _ENTRY_ACTIONS and not is_reopen_event(event)
+    ),
+    None,
+  )
+
+
+def _closing_index(events: list[dict]) -> int | None:
+  """Position of the event that closed the cycle: the last closing action.
+
+  The last one rather than the first, because a late partial after a close does
+  not rename it and a reopened cycle that closes again is closed by the second.
+  """
+  for index in range(len(events) - 1, -1, -1):
+    if _event_action(events[index]) in CLOSING_ACTIONS:
+      return index
+  return None
+
+
+def _outcome(events: list[dict], status: BroadcastStatusEnum) -> tuple[str, str]:
+  """The glyph and the word a cycle in *status* is summed up by.
+
+  Two glyphs open every headline, so a channel reads at a glance when scrolled:
+  the first is the direction (the entry's square), the second is this one — how
+  far the trade got. ``⏳`` still running, ``🎯`` a partial take-profit filled,
+  then whatever closed it: ``✅`` a target, ``❌`` the stop, ``🛡️`` a stop that was
+  already protected, ``⚖️`` a stop after a partial take-profit, ``🏳️`` a flat. The
+  word is empty while the trade runs.
+  """
+  if status == BroadcastStatusEnum.RUNNING:
+    return em.CYCLE_RUNNING, ""
+  if status == BroadcastStatusEnum.TP1:
+    return em.TP1, SignalActionEnum.TP1.value
+  index = _closing_index(events)
+  if index is None:
+    # Closed by the row alone (no closing event survives to say how).
+    return em.CYCLE_CLOSED, BroadcastStatusEnum.CLOSED.value
+  action = _event_action(events[index])
+  if action is SignalActionEnum.SL and any(
+    _event_action(event) is SignalActionEnum.TP1 for event in events[:index]
+  ):
+    return em.PARTIAL_STOP, _STOPPED_AFTER_TP1
+  return action_to_emoji(action), action.value
+
+
+def _headline(
+  record,
+  events: list[dict],
+  outcome_icon: str,
+  result: str,
+  *,
+  plain_text: bool = False,
+) -> str:
+  """The first line of a broadcast body and of its reply notices::
+
+      🟩✅ LONG XAGUSD · M15 · TP2
+
+  Direction first, outcome second, then what the trade is. A cycle whose entry
+  was never recorded has no direction to show, so it gets the generic glyph and
+  no LONG/SHORT word rather than a guess.
+
+  *plain_text* is a line that will be sent outside a ``<pre>`` box, where
+  Telegram's link detection is on: a symbol that reads as a domain
+  (``US30.cash``) would turn into a link, so it goes in ``<code>``, which
+  detection skips. Inside a box nothing is detected and nothing is wrapped.
+  """
+  entry = _recorded_entry(events)
+  action = _event_action(entry) if entry is not None else None
+  direction = action_to_emoji(action) if action is not None else em.DEFAULT_SIGNAL
+  words = [f"{direction}{outcome_icon}"]
+  if action is not None:
+    words.append(action.value)
+  symbol = html.escape(str(record.symbol))
+  if plain_text and _DOMAIN_LIKE.search(symbol):
+    symbol = f"<code>{symbol}</code>"
+  words.append(symbol)
+  line = " ".join(words)
+  if record.timeframe:
+    line += f" · {html.escape(format_timeframe(record.timeframe))}"
+  if result:
+    line += f" · {result}"
+  return line
+
+
+def format_collapsed_body(record) -> str:
+  """The one line a collapsed message is cut down to.
+
+  A closed trade's message does not stay in the channel in full: once its time
+  to live has passed — or an operator asks for it — the body is edited down to
+  the single line that still identifies the trade::
+
+      [CLOSED]Signal: 4330216F2E02A8B9
+
+  Editing, not deleting, because Telegram only lets a bot delete a message for
+  48 hours after it was posted and a closed trade's message is collapsed days
+  later. An edit has no such deadline, so this works whatever the message's age
+  — which is the whole reason the flow is an edit.
+
+  This line replaces the entire Rich Message, chart included. It also fits
+  the caption of a legacy photo, where Telegram keeps the picture.
+  """
+  if not record.signal_uxid:
+    return f"[{BroadcastStatusEnum.CLOSED.value}]"
+  return (
+    f"[{BroadcastStatusEnum.CLOSED.value}]"
+    f"Signal: {html.escape(str(record.signal_uxid))}"
+  )
+
+
+def _format_closed_body(record, events: list[dict], entry: dict) -> str:
+  """The body of a closed cycle whose message is waiting to be collapsed.
+
+  Once the trade is over the timeline, the settings and the worker table are
+  history nobody acts on, so the message is cut to what identifies the trade
+  and says how it ended::
+
+      🟩✅ LONG XAGUSD · M15 · TP2
+      Entry 42.407 | SL 41.488 | TP2 44.233
+      Signal: 9F2C4B7E18A3D605
+
+  The levels are the entry's own, and only those the producer sent, so a
+  single-target trade (``TP``) and a two-target one (``TP1`` / ``TP2``) each
+  show just their own. Private and public chats get the same body, and it is
+  short enough for a photo caption as it is. It is sent as plain text, not
+  boxed (see :func:`is_closed_body`): the copy button a box carries is no use
+  on a finished trade.
+  """
+  outcome_icon, result = _outcome(events, BroadcastStatusEnum.CLOSED)
+  level_keys = (
+    ("Entry", "price"),
+    ("SL", "sl"),
+    ("TP", "tp"),
+    ("TP1", "tp1"),
+    ("TP2", "tp2"),
+  )
+  levels = " | ".join(
+    f"{name} {html.escape(format_number(entry.get(key)))}"
+    for name, key in level_keys
+    if key == "price" or entry.get(key) is not None
+  )
+
+  lines = [
+    _headline(record, events, outcome_icon, result, plain_text=True),
+    levels,
+  ]
+  if record.signal_uxid:
+    lines.append(f"Signal: {html.escape(str(record.signal_uxid))}")
+  return "\n".join(lines)
 
 
 def format_broadcast_message(
@@ -224,7 +424,28 @@ def format_broadcast_message(
   timezone_offset: str | None = None,
   include_raw: bool = False,
   include_meta: bool = False,
+  include_flags: bool = True,
+  include_workers: bool = True,
+  max_actions: int | None = None,
+  compact_closed: bool = True,
 ) -> str:
+  """The cycle's broadcast body, re-rendered whole from its stored events.
+
+  A closed cycle with an ``expires_at`` renders as the compact closed body
+  instead (:func:`_format_closed_body`), whatever the other options say — unless
+  its entry was never recorded, in which case the compact body would be all
+  dashes and the close's own price, the only one there is, would be lost.
+
+  ``compact_closed=False`` turns that shortcut off and renders the position and
+  action boxes however the trade ended. It is for showing a trade back to
+  somebody who asked for it by its id (``/signal``): the channel's own copy is
+  cut down on purpose, and what they are asking for is the detail it no longer
+  carries.
+
+  ``include_flags``, ``include_workers`` and ``max_actions`` exist for
+  :func:`format_broadcast_caption`, which sheds parts of the body to fit a
+  photo caption; their defaults render the full body.
+  """
   events = [event for event in (record.events or []) if isinstance(event, dict)]
   status = record.status
   try:
@@ -240,22 +461,23 @@ def format_broadcast_message(
   if events:
     status = merge_status(status, _status_through(events, len(events) - 1, status))
 
-  status_icon = _STATUS_ICONS.get(status, em.CYCLE_RUNNING)
-  timeframe = f" ({format_timeframe(record.timeframe)})" if record.timeframe else ""
+  if (
+    compact_closed
+    and status == BroadcastStatusEnum.CLOSED
+    and getattr(record, "expires_at", None) is not None
+  ):
+    entry = _recorded_entry(events)
+    if entry is not None:
+      return _format_closed_body(record, events, entry)
 
   entry_event = events[0] if events else {}
-  entry_action = _event_action(entry_event) if entry_event else None
-  entry_icon = action_to_emoji(entry_action) if entry_action is not None else em.DEFAULT_SIGNAL
-  entry_label = _enum_value(entry_event.get("action")) if entry_event else ""
 
   # Box 1: Position
-  position_lines = []
-  position_lines.append(f"[{status_icon}{status.value}]")
-  if entry_label:
-    position_lines.append(f"{entry_icon} {entry_label} {record.symbol}{timeframe}")
-  else:
-    position_lines.append(f"{entry_icon} {record.symbol}{timeframe}")
-  position_lines.append(_BROADCAST_DIVIDER)
+  outcome_icon, result = _outcome(events, status)
+  position_lines = [
+    _headline(record, events, outcome_icon, result),
+    _BROADCAST_DIVIDER,
+  ]
   if entry_event:
     entry_block = _format_entry_block(entry_event)
     if entry_block:
@@ -276,10 +498,16 @@ def format_broadcast_message(
   actions_box = ""
   if action_events:
     actions_lines = ["Actions:", _BROADCAST_DIVIDER]
+    if max_actions is not None and len(action_events) > max_actions:
+      # Newest win: the latest action is what a reader of the card needs.
+      hidden = len(action_events) - max_actions
+      action_events = action_events[hidden:]
+      actions_lines.append(f"… {hidden} earlier action(s) not shown")
     action_blocks = []
     for event in action_events:
       action_blocks.append(_format_action_block(event, timezone_offset=timezone_offset))
-    actions_lines.append("\n\n".join(action_blocks))
+    if action_blocks:
+      actions_lines.append("\n\n".join(action_blocks))
     actions_lines.append(_BROADCAST_DIVIDER)
     actions_box = "\n</pre>\n<pre>" + "\n".join(actions_lines)
 
@@ -291,7 +519,7 @@ def format_broadcast_message(
     settings_lines.append(f"Signal: {record.signal_uxid}")
     settings_lines.append(_BROADCAST_DIVIDER)
 
-    flags = _broadcast_flags_line(entry_event) if entry_event else ""
+    flags = _broadcast_flags_line(entry_event) if entry_event and include_flags else ""
     if flags:
       settings_lines.append(f"{em.BAR_CHART}Settings:")
       settings_lines.append(_BROADCAST_DIVIDER)
@@ -308,12 +536,73 @@ def format_broadcast_message(
 
   # Box 4: Workers (Private)
   workers_box = ""
-  if include_meta:
+  if include_meta and include_workers:
     executions = _format_worker_table(workers)
     if executions:
       workers_box = "\n</pre>\n<pre>" + executions
 
   return f"{position_box}{actions_box}{settings_box}{workers_box}"
+
+
+#: Telegram's limit on a photo caption, in characters after entity parsing.
+TELEGRAM_CAPTION_LIMIT = 1024
+#: The smallest caption budget honoured: room for the position box, which is
+#: never shed. A lower ``CHART_CAPTION_LIMIT`` is raised to this.
+CAPTION_LIMIT_FLOOR = 300
+
+
+def visible_length(body: str) -> int:
+  """How long Telegram counts *body*: tags stripped, entities unescaped.
+
+  Counted in UTF-16 code units, the unit Telegram measures text in, so an
+  emoji outside the BMP counts twice — erring on the side of fitting.
+  """
+  visible = html.unescape(_TAG.sub("", body))
+  return len(visible.encode("utf-16-le")) // 2
+
+
+def format_broadcast_caption(
+  record,
+  *,
+  workers=None,
+  timezone_offset: str | None = None,
+  include_raw: bool = False,
+  include_meta: bool = False,
+  limit: int = TELEGRAM_CAPTION_LIMIT,
+) -> str:
+  """The broadcast body cut down to fit a photo caption.
+
+  Legacy Telegram photos have a 1024-character caption budget. New chart
+  broadcasts carry their full body in rich blocks. Parts are shed in order
+  of how little a channel reader loses: the raw dump, the worker table, the
+  settings line, then the oldest actions (the newest stay). Each step drops
+  whole ``<pre>`` boxes or whole blocks, so the HTML stays valid.
+  """
+  # Floored at what the position box alone needs, so the last resort fits.
+  limit = max(CAPTION_LIMIT_FLOOR, min(limit, TELEGRAM_CAPTION_LIMIT))
+  events = [event for event in (record.events or []) if isinstance(event, dict)]
+  action_count = max(len(events) - 1, 0)
+
+  shed = dict(include_raw=False, include_workers=False, include_flags=False)
+  attempts: list[dict] = [
+    dict(include_raw=include_raw, include_meta=include_meta),
+    dict(include_raw=False, include_meta=include_meta),
+    dict(include_raw=False, include_meta=include_meta, include_workers=False),
+    dict(shed, include_meta=include_meta),
+  ]
+  for kept in range(action_count - 1, -1, -1):
+    attempts.append(dict(shed, include_meta=include_meta, max_actions=kept))
+  # Last resort: the position box alone, with a count of what is not shown.
+  attempts.append(dict(shed, include_meta=False, max_actions=0))
+
+  body = ""
+  for options in attempts:
+    body = format_broadcast_message(
+      record, workers=workers, timezone_offset=timezone_offset, **options
+    )
+    if visible_length(body) <= limit:
+      return body
+  return body
 
 
 def _status_through(events, index: int, fallback: BroadcastStatusEnum):
@@ -324,14 +613,7 @@ def _status_through(events, index: int, fallback: BroadcastStatusEnum):
   (the dispatcher coalesces everything pending on a cycle), the row's status is
   already the final one and would mark an intermediate TP1 as CLOSED.
   """
-  status = None
-  for event in events[: index + 1]:
-    action = _event_action(event)
-    if action is None:
-      continue
-    incoming = status_for_action(action)
-    status = incoming if status is None else merge_status(status, incoming)
-  return status or fallback
+  return fold_status(events[: index + 1]) or fallback
 
 
 def format_broadcast_update_notice(record, event_index: int) -> str | None:
@@ -340,11 +622,13 @@ def format_broadcast_update_notice(record, event_index: int) -> str | None:
   The message itself is *edited* in place, so anyone who read it earlier never
   learns that the trade moved on — Telegram shows no notification for an edit.
   A reply does notify, and being a reply it points straight back at the full
-  body, so it stays deliberately minimal: the cycle's status at that point and
-  the action that produced it.
+  body, so it stays deliberately minimal: the same headline as the body, as of
+  that point, ending with the action that produced it. It is the line a phone
+  shows as the notification, so it carries the symbol and the direction too::
 
-      [🏁CLOSED]
-      🎯 TP1
+      🟩🎯 LONG XAGUSD · M15 · TP1
+      🟩✅ LONG XAGUSD · M15 · TP2
+      🟥⚖️ SHORT EURUSD · M5 · TP1 → SL
 
   ``None`` when *event_index* names no event, so a caller can walk a range
   without first checking how many events the cycle holds.
@@ -360,13 +644,23 @@ def format_broadcast_update_notice(record, event_index: int) -> str | None:
     row_status = BroadcastStatusEnum.RUNNING
 
   status = _status_through(events, event_index, row_status)
-  status_icon = _STATUS_ICONS.get(status, em.CYCLE_RUNNING)
+  outcome_icon, result = _outcome(events[: event_index + 1], status)
 
   event = events[event_index]
-  action = _event_action(event)
-  label = _enum_value(event.get("action"))
-  icon = action_to_emoji(action) if action is not None else em.DEFAULT_SIGNAL
-  return f"[{status_icon}{status.value}]\n{icon} {label}".rstrip()
+  if event is _recorded_entry(events):
+    # The entry is what the headline already says.
+    label = ""
+  elif result == _STOPPED_AFTER_TP1 and _event_action(event) is SignalActionEnum.SL:
+    label = result
+  else:
+    label = _event_label(event)
+  return _headline(
+    record,
+    events,
+    outcome_icon,
+    label,
+    plain_text=status == BroadcastStatusEnum.CLOSED,
+  )
 
 
 def _format_raw_dicts(indicators, inputs) -> str:
@@ -389,6 +683,29 @@ def format_blocked_message(payload: WebhookPayload) -> str:
     f"Symbol: <b>{payload.symbol}</b>\n"
     f"Reason: Signal processing is temporarily disabled "
     f"(<code>{SIGNAL_BLOCKED}</code> != 1)"
+  )
+
+
+def format_rejected_signal_message(payload: WebhookPayload, *, reason: str) -> str:
+  """Operator-channel line for a signal the broker refused to forward.
+
+  *reason* is a sentence fragment completing "Rejected because ...", written by
+  the gate that refused it, so one renderer covers every refusal.
+
+  This is the fast notice, not the record: the refusal is also persisted as a
+  ``REJECTED`` row. It goes to the broker-log chats because a producer that
+  published straight onto ``SIGNALS.<strategy>`` gets no answer from the broker
+  and has no other way to learn its signal was refused.
+  """
+  position = payload.position
+  return (
+    f"{em.BLOCKED} <b>Broker signal rejected</b>\n"
+    f"Strategy: <code>{payload.strategy}</code>\n"
+    f"Symbol: <b>{payload.symbol}</b> ({format_timeframe(payload.timeframe)})\n"
+    f"Action: <b>{_enum_value(position.action)}</b>\n"
+    f"Cycle: <code>{payload.signal_uxid}</code>\n"
+    f"Reason: {reason}\n"
+    f"Nothing reached a worker; the signal is stored as <code>REJECTED</code>."
   )
 
 

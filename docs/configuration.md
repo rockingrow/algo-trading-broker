@@ -85,6 +85,11 @@ TELEGRAM_HTTP_READ_TIMEOUT=20.0  # seconds to wait for its answer
 TELEGRAM_LOG_BOT_TOKEN=        # dedicated log bot (falls back to TELEGRAM_BOT_TOKEN)
 TELEGRAM_LOG_CHAT_ID=          # dedicated log chat (falls back to TELEGRAM_BROKER_LOG_CHAT_IDS)
 
+# Seconds the broadcast message of a closed trade keeps its body before the
+# nightly job cuts it down to one line (60 to 315360000). Default 3 days; a value
+# set with /admin_closed_ttl wins over it.
+BROADCAST_CLOSED_MESSAGE_TTL_SECONDS=259200
+
 # ── Telegram bot service (interactive, ./bot) ────────
 # A *second* BotFather bot, separate from TELEGRAM_BOT_TOKEN above.
 # Full reference: bot/README.md → Configuration
@@ -154,6 +159,8 @@ environment if you really need to:
 | `WEBHOOK_DEFERRED_ENQUEUE_INTERVAL` | `settings.webhook.DEFERRED_ENQUEUE_INTERVAL` | `2.0` | Gap between background re-enqueue attempts after the webhook deadline expired |
 | `WEBHOOK_DEFERRED_ENQUEUE_MAX_ATTEMPTS` | `settings.webhook.DEFERRED_ENQUEUE_MAX_ATTEMPTS` | `15` | Re-enqueue attempts spent on one envelope before it is dropped (logged at `error`) |
 | `SIGNAL_MAX_ATTEMPTS` | `settings.signal.MAX_ATTEMPTS` | `3` | Total fan-out attempts before a signal is marked `FAILED` |
+| `SIGNAL_MAX_AGE_SECONDS` | `settings.signal.MAX_AGE_SECONDS` | `60` | How far a new `LONG`/`SHORT`'s payload `timestamp` may be from the broker's clock (either direction) when first handled; beyond it the entry is stored `REJECTED` and the operator notified. Closes are never gated for age. `0` disables the limit |
+| `SIGNAL_MAX_AGE_GATES_WEBHOOK` | `settings.signal.MAX_AGE_GATES_WEBHOOK` | `false` | Whether that limit also covers alerts delivered through `POST /secret/webhook`. Off by default, so only producers publishing straight onto `SIGNALS.<strategy>` are held to it; turn on once TradingView templates are known to send the alert's fire time |
 | `SIGNAL_RETRY_INTERVAL_SECONDS` | `settings.signal.RETRY_INTERVAL_SECONDS` | `15` | Retry-job tick, and the minimum gap between two attempts on one row |
 | `JETSTREAM_SIGNAL_CONSUMER` | `settings.jetstream.SIGNAL_CONSUMER` | `broker_signal_handler` | Durable consumer name on the `SIGNALS` stream |
 | `JETSTREAM_FETCH_BATCH` | `settings.jetstream.FETCH_BATCH` | `10` | Envelopes pulled per fetch |
@@ -162,8 +169,8 @@ environment if you really need to:
 
 > **Settings layout** — In code, settings are grouped into nested sub-models on
 > the `Settings` object (`settings.webhook`, `.broker_api`, `.nats`,
-> `.postgres`, `.logging`, `.docs`, `.telegram`, `.notification`, `.signal`,
-> `.jetstream`), e.g. `settings.webhook.HOST`. The **env var names are flat and
+> `.postgres`, `.logging`, `.docs`, `.telegram`, `.notification`, `.broadcast`,
+> `.signal`, `.jetstream`), e.g. `settings.webhook.HOST`. The **env var names are flat and
 > unchanged** — each sub-model carries an `env_prefix`, so `WEBHOOK_HOST` still
 > populates `settings.webhook.HOST`. The `settings.broker_url` / `nats_url` /
 > `postgres_dsn` convenience properties remain on the top-level object.

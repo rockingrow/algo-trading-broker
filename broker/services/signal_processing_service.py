@@ -33,10 +33,14 @@ There are three entry points, all built on the same fan-out helper:
 
 ``_fanout`` publishes on the strategy subject and hands the signal to the
 broadcaster, which folds it into the one Telegram message that represents its
-signal cycle (see ``broker/services/broadcast_service.py``). On success the row
-is flipped to ``PUBLISHED``; on failure the row's ``attempts`` counter is
-decremented (and turned into ``FAILED`` when it hits zero) so the retry job
-knows whether to pick it up again.
+signal cycle (see ``broker/services/broadcast_service.py``). Its two halves are
+recorded separately, because only one of them can be taken back: the row is
+flipped to ``PUBLISHED`` as soon as the workers have the signal, and
+``broadcast_at`` is stamped once the cycle write lands. A publish failure
+decrements the row's ``attempts`` (and turns it into ``FAILED`` when it hits
+zero) so the retry job knows whether to pick it up again; a cycle-write failure
+spends no attempt and is resumed by a redelivery, which retries that write
+alone.
 
 The service depends only on abstractions (``SignalRepository``,
 ``SettingRepository``, ``SignalPublisher``, ``Notifier``, ``SignalBroadcaster``)
@@ -64,15 +68,24 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
-import uuid
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
 from pydantic import ValidationError
 
 from broker.constants import SIGNAL_BLOCKED
-from broker.helpers.message_formatter import format_blocked_message
-from broker.helpers.signal_helper import parse_signal
+from broker.helpers.message_formatter import (
+  format_blocked_message,
+  format_rejected_signal_message,
+)
+from broker.helpers.signal_helper import (
+  is_entry_action,
+  parse_signal,
+  payload_from_stored,
+  payload_idempotency_key,
+  signal_age_seconds,
+)
 from broker.interfaces import (
   Notifier,
   SettingRepository,
@@ -82,6 +95,7 @@ from broker.interfaces import (
 )
 from broker.logger import get_logger
 from broker.nats import (
+  JETSTREAM_DUPLICATE_WINDOW_SECONDS,
   JETSTREAM_SIGNAL_STREAM,
   JETSTREAM_SIGNAL_SUBJECT_FILTER,
   NatsClient,
@@ -93,6 +107,18 @@ from broker.services.jetstream_service import JetStreamPullWorker, delivery_coun
 from broker.settings import settings
 
 log = get_logger(__name__)
+
+
+# Envelope key the broker's own ``enqueue`` stamps onto the message it writes,
+# so ``SignalWorker`` can tell an alert delivered through
+# ``POST /secret/webhook`` from one a producer published straight onto
+# ``SIGNALS.<strategy>``. It sits beside ``payload``, never inside it: the
+# payload schema stays one for every producer, and the idempotency digest is
+# taken from the payload alone, so stamping this changes no alert's identity.
+# An envelope without it is read as a direct publish — the stricter of the two
+# treatments, which is the right way round for a key a producer may not know.
+ENVELOPE_SOURCE_KEY = "source"
+SOURCE_WEBHOOK = "WEBHOOK"
 
 
 class SignalError(Exception):
@@ -124,6 +150,27 @@ class SignalParseError(Exception):
 # TradingView's alert cadence this is minutes' worth of backlog.
 DEFERRED_QUEUE_MAXSIZE = 500
 
+# How close to the stream's duplicate window a deferred envelope may get before
+# its retries stop being de-duplicated by the stream. ``_attempt`` sleeps inside
+# the single retry loop and puts a failure back at the *end* of the queue, so
+# with a real backlog one envelope can wait far longer than the window: 60
+# failing items at ``DEFERRED_ENQUEUE_INTERVAL`` already make one lap of the
+# queue 120s. Past the window JetStream no longer recognises the retry's
+# ``Nats-Msg-Id``, so a first publish that did land and was only slow to ack is
+# stored a second time. The envelope is still published — the row's
+# ``idempotency_key`` resolves both stored messages to one signal, so the second
+# never reaches a worker, whereas dropping the envelope here would lose an alert
+# that may never have been stored at all. Crossing the margin is logged so the
+# operator knows the stream may hold a redundant copy.
+DEFERRED_DEDUP_MARGIN_SECONDS = 10.0
+
+
+def _monotonic() -> float:
+  """Indirection over ``time.monotonic`` so a test can move this clock without
+  also moving the event loop's — patching ``time.monotonic`` itself breaks
+  every asyncio timer in the process."""
+  return time.monotonic()
+
 
 @dataclass
 class _DeferredEnvelope:
@@ -133,6 +180,12 @@ class _DeferredEnvelope:
   envelope: dict
   msg_id: str
   attempts: int = field(default=0)
+  #: Monotonic clock reading when the webhook handed this envelope over, used
+  #: to tell how much of the stream's duplicate window is left for it.
+  created_at: float = field(default_factory=_monotonic)
+
+  def age_seconds(self) -> float:
+    return _monotonic() - self.created_at
 
 
 class DeferredEnqueuer:
@@ -238,6 +291,7 @@ class DeferredEnqueuer:
       if remaining <= 0:
         lost += 1
         continue
+      self._note_dedup_window_spent(item)
       try:
         await asyncio.wait_for(
           self._publisher.publish_webhook_event(
@@ -307,8 +361,33 @@ class DeferredEnqueuer:
       finally:
         self._queue.task_done()
 
+  def _note_dedup_window_spent(self, item: _DeferredEnvelope) -> None:
+    """Report that *item* is too old for JetStream to recognise its ``msg_id``.
+
+    The envelope is still published. Past the window a first publish that did
+    land, and was only slow to ack, is stored a second time — but the row's
+    ``idempotency_key`` resolves both stored messages to the same signal, so
+    the copy never reaches a worker, while dropping the envelope here would
+    lose an alert that may never have been stored at all. The warning is what
+    tells the operator the stream may now hold it twice.
+    """
+    budget = JETSTREAM_DUPLICATE_WINDOW_SECONDS - DEFERRED_DEDUP_MARGIN_SECONDS
+    if item.age_seconds() < budget:
+      return
+    log.warning(
+      "Deferred enqueue is %.0fs old — past the %.0fs duplicate window, so the "
+      "stream may store this alert twice; the row's idempotency key is what "
+      "keeps it from reaching a worker twice strategy=%s msg_id=%s attempts=%d",
+      item.age_seconds(),
+      JETSTREAM_DUPLICATE_WINDOW_SECONDS,
+      item.strategy,
+      item.msg_id,
+      item.attempts,
+    )
+
   async def _attempt(self, item: _DeferredEnvelope) -> None:
     """One publish attempt; re-queues the envelope when it fails again."""
+    self._note_dedup_window_spent(item)
     item.attempts += 1
     try:
       await self._publisher.publish_webhook_event(
@@ -379,6 +458,18 @@ def _first_fanout_unconfirmed(row) -> bool:
   return row.status == SignalStatusEnum.QUEUED and row.last_attempt is None
 
 
+def _broadcast_record_owed(row) -> bool:
+  """A row the workers already have, whose cycle line was never written.
+
+  The two halves of a fan-out settle separately — see ``_fanout`` — and this
+  is the state in between: ``PUBLISHED`` says the publish is done and cannot
+  be undone, ``broadcast_at IS NULL`` says the database write that the
+  Telegram message is rebuilt from still has to happen. It is the one state a
+  redelivery resumes *without* publishing to the workers again.
+  """
+  return row.status == SignalStatusEnum.PUBLISHED and row.broadcast_at is None
+
+
 class SignalProcessingService:
   """Coordinates persistence, JetStream enqueue, publishing, and notification."""
 
@@ -394,6 +485,8 @@ class SignalProcessingService:
     deferred_enqueuer: Optional[DeferredEnqueuer] = None,
     enqueue_timeout: float | None = None,
     max_attempts: int | None = None,
+    max_age_seconds: float | None = None,
+    max_age_gates_webhook: bool | None = None,
   ) -> None:
     self._signals = signal_repository
     self._settings = setting_repository
@@ -416,6 +509,16 @@ class SignalProcessingService:
     self._max_attempts = (
       max_attempts if max_attempts is not None else settings.signal.MAX_ATTEMPTS
     )
+    self._max_age_seconds = (
+      max_age_seconds
+      if max_age_seconds is not None
+      else settings.signal.MAX_AGE_SECONDS
+    )
+    self._max_age_gates_webhook = (
+      max_age_gates_webhook
+      if max_age_gates_webhook is not None
+      else settings.signal.MAX_AGE_GATES_WEBHOOK
+    )
 
   # ── Enqueue path (called from the webhook route) ───────────────────
 
@@ -432,11 +535,16 @@ class SignalProcessingService:
     otherwise be gone.
     """
     self._verify_token(payload)
-    envelope = {"payload": payload.model_dump(mode="json")}
-    # Stable across every retry of *this* alert, so a re-publish of an envelope
-    # whose first ack was merely slow is de-duplicated by JetStream instead of
-    # reaching workers twice.
-    msg_id = uuid.uuid4().hex
+    envelope = {
+      "payload": payload.model_dump(mode="json"),
+      ENVELOPE_SOURCE_KEY: SOURCE_WEBHOOK,
+    }
+    # Derived from the payload, not minted per request, so JetStream's
+    # duplicate window de-duplicates *the alert*: a re-publish whose first ack
+    # was merely slow, and equally a re-POST of the same alert, are dropped by
+    # the stream instead of reaching workers twice. Past that window the row's
+    # ``idempotency_key`` is what still catches it (see ``handle_enqueued``).
+    msg_id = payload_idempotency_key(payload)
     deadline = self._enqueue_timeout
 
     try:
@@ -500,31 +608,53 @@ class SignalProcessingService:
     payload: WebhookPayload,
     delivery_key: str | None = None,
     redelivered: bool = False,
+    source: str | None = None,
   ) -> Dict[str, Any]:
     """First-time processing of a JetStream envelope.
 
     Checks the block gate (blocked signals get a notification and are dropped
     without persisting — matches the pre-JetStream 403 behaviour aside from
-    the fact TradingView already got its 202), persists the row and delegates
-    to the fan-out. Raises on persist failure so JetStream redelivers.
+    the fact TradingView already got its 202), then the rejection gates (see
+    ``_rejection_reason``, whose refusals *are* persisted, as ``REJECTED``),
+    persists the row and delegates to the fan-out. Raises on persist failure so
+    JetStream redelivers.
 
-    *delivery_key* is the JetStream message's identity. When a row already
-    carries it, this delivery is a redelivery — the broker crashed after the
-    first one, or its ack was lost — and the row decides what happens:
+    *source* is the envelope's ``ENVELOPE_SOURCE_KEY``, which says which path
+    the alert arrived on — the one thing the payload cannot say, since every
+    producer sends the same schema.
+
+    The row this alert may already own is looked up first, and whichever way
+    it is found the row decides what happens next:
 
     * ``QUEUED`` with no recorded attempt: the first fan-out was interrupted
       and may or may not have reached the workers. Fan out again **with the
       same ``signal_id``**, which workers de-duplicate on, so the signal is
       delivered at least once and executed at most once.
-    * anything else (``PUBLISHED``, ``FAILED``, or a recorded failure the
-      retry job now owns): already handled — ack and stop.
+    * ``PUBLISHED`` with no ``broadcast_at``: the workers have it and only the
+      cycle write is missing. Retry that write alone — nothing is published a
+      second time.
+    * anything else (``PUBLISHED`` and recorded, ``FAILED``, ``REJECTED``, or a
+      recorded failure the retry job now owns): already handled — ack and stop.
+      A ``REJECTED`` row is how a refused signal stops costing a gate run and a
+      Telegram notice on every one of its redeliveries.
 
-    The lookup only runs when the message may have been seen before
-    (*redelivered*: JetStream's delivery count is above one, or the worker is
-    retrying it in place), so a first delivery costs no extra query.
+    The lookup is by ``idempotency_key`` — the digest of the payload — and it
+    runs on **every** delivery, not only on a redelivery. That costs one
+    indexed ``SELECT`` per signal, and it is the only thing that recognises
+    one alert arriving as two separate JetStream messages: a producer
+    re-publishing to ``SIGNALS.<strategy>``, a replayed request. Without it
+    each message minted its own ``signal_id``, which is exactly what workers
+    de-duplicate on, so the alert was executed twice.
+
+    *delivery_key* (the stored message's own identity) is still consulted as a
+    fallback on a redelivery, because a row written before
+    ``idempotency_key`` existed carries only that one — and missing it would
+    turn its redelivery into a unique-constraint failure redelivered for ever.
     """
-    existing = None
-    if delivery_key is not None and redelivered:
+    existing = await self._signals.get_by_idempotency_key(
+      payload_idempotency_key(payload)
+    )
+    if existing is None and delivery_key is not None and redelivered:
       existing = await self._signals.get_by_delivery_key(delivery_key)
 
     if await self._is_blocked(payload):
@@ -543,6 +673,10 @@ class SignalProcessingService:
     if existing is not None:
       return await self._handle_redelivery(existing, payload)
 
+    reason = await self._rejection_reason(payload, source=source)
+    if reason is not None:
+      return await self._reject(payload, reason=reason, delivery_key=delivery_key)
+
     signal_id = await self._signals.log_signal(
       payload, delivery_key=delivery_key, attempts=self._max_attempts
     )
@@ -555,12 +689,138 @@ class SignalProcessingService:
       attempts_before=self._max_attempts,
     )
 
+  def _freshness_limit_applies(self, source: str | None) -> bool:
+    """Whether the freshness limit is enforced for an envelope from *source*.
+
+    The limit exists for producers that stamp the moment a decision was made
+    and publish it immediately, which is QTE on ``SIGNALS.<strategy>``. A
+    TradingView alert template may interpolate the bar's *open* time instead,
+    and holding those to the same limit would refuse every entry on an M5 chart
+    the day it is switched on — so the webhook path is covered only when
+    ``SIGNAL_MAX_AGE_GATES_WEBHOOK`` says the templates have been checked.
+    """
+    if self._max_age_seconds <= 0:
+      return False
+    if source == SOURCE_WEBHOOK:
+      return self._max_age_gates_webhook
+    return True
+
+  async def _rejection_reason(
+    self, payload: WebhookPayload, *, source: str | None
+  ) -> str | None:
+    """Why this signal must not be forwarded, or ``None`` to let it through.
+
+    Two refusals, both about a signal that would command something the market
+    or the broker's own records no longer support:
+
+    * **A stale entry.** A ``LONG``/``SHORT`` whose ``timestamp`` is further
+      than ``SIGNAL_MAX_AGE_SECONDS`` from the broker's clock, in either
+      direction — a future stamp is a producer whose clock is wrong, not a
+      signal worth acting on. The age is measured at first handling, so an
+      envelope that waited out a broker restart or a database outage in the
+      stream is refused too. A close is never refused for its age: it still has
+      a position to close, and over NATS its producer is not told otherwise.
+    * **A close belonging to a rejected cycle.** Its entry was refused, so
+      nothing was opened for it to close, and forwarding it would hand a worker
+      an orphan ``FLAT`` — which a worker tracking positions per
+      ``(strategy, symbol)`` reads as "close everything on this strategy" and
+      answers by flattening an unrelated live position. This one holds whatever
+      path the close arrived on: the question is what the broker's own records
+      say, not who is asking.
+
+    Runs only for an alert that owns no row yet (``handle_enqueued`` checks
+    that first), so a redelivery of an accepted entry keeps being finished —
+    the gates decide whether to take a signal on, never to undo one.
+
+    A failed cycle lookup raises rather than answering "not rejected": the
+    message goes back to JetStream and is retried, because reading "could not
+    look" as "the entry is fine" is how an orphan close reaches a worker.
+    """
+    action = payload.position.action
+    if is_entry_action(action):
+      if not self._freshness_limit_applies(source):
+        return None
+      age = signal_age_seconds(payload)
+      if abs(age) <= self._max_age_seconds:
+        return None
+      direction = "old" if age >= 0 else "ahead of the broker clock"
+      return (
+        f"its timestamp is {abs(age):.1f}s {direction}, past the "
+        f"{self._max_age_seconds:g}s limit"
+      )
+
+    if await self._signals.cycle_entry_was_rejected(
+      strategy=payload.strategy, signal_uxid=payload.signal_uxid
+    ):
+      return (
+        "the entry of its cycle was rejected, so no position was ever opened "
+        "for it to close"
+      )
+    return None
+
+  async def _reject(
+    self,
+    payload: WebhookPayload,
+    *,
+    reason: str,
+    delivery_key: str | None,
+  ) -> Dict[str, Any]:
+    """Persist a refused signal as ``REJECTED`` and tell the operator.
+
+    The row is the point. A refusal that left no trace but a log line was
+    invisible to everything that reads the broker's state, and a producer
+    publishing onto NATS is never told its signal was refused — so the table is
+    the only place the decision can be read back from. ``attempts=0`` and the
+    terminal status keep it away from the retry job, and
+    ``list_recent_by_strategies`` replays only ``PUBLISHED`` and ``QUEUED``
+    rows, so a rejection can never turn into a delivery later.
+
+    It also carries the payload's ``idempotency_key``, which is what makes a
+    JetStream redelivery of a refused signal find the decision and stop, rather
+    than re-running the gate and re-notifying on every delivery for an hour.
+
+    A persist failure raises, like the accepted path's: the envelope goes back
+    to JetStream and the refusal is written on the next delivery. Nothing is
+    published in the meantime, so retrying costs only the delay.
+    """
+    log.warning(
+      "Signal REJECTED (%s) strategy=%s symbol=%s action=%s signal_uxid=%s "
+      "timestamp=%s",
+      reason,
+      payload.strategy,
+      payload.symbol,
+      payload.position.action.value,
+      payload.signal_uxid,
+      payload.timestamp.isoformat(),
+    )
+    signal_id = await self._signals.log_signal(
+      payload,
+      delivery_key=delivery_key,
+      attempts=0,
+      status=SignalStatusEnum.REJECTED,
+    )
+    if not signal_id:
+      raise RuntimeError("Failed to persist rejected signal into database")
+
+    try:
+      await self._notifier.send_message(
+        format_rejected_signal_message(payload, reason=reason)
+      )
+    except Exception as exc:
+      log.warning("Rejected-signal notification failed: %s", exc)
+
+    return {"status": "rejected", "signal_id": signal_id}
+
   async def _handle_redelivery(self, row, payload: WebhookPayload) -> Dict[str, Any]:
-    """A JetStream message came back for a row that already exists."""
+    """An envelope arrived for an alert that already has a row.
+
+    Either the same stored message came back, or a second message carrying the
+    same alert did; the row is what matters either way.
+    """
     signal_id = str(row.id)
     if _first_fanout_unconfirmed(row):
       log.warning(
-        "Redelivered signal_id=%s was never confirmed published — fanning out "
+        "Signal_id=%s was never confirmed published — fanning out "
         "again under the same signal_id",
         signal_id,
       )
@@ -569,8 +829,22 @@ class SignalProcessingService:
         payload=payload,
         attempts_before=row.attempts,
       )
+    if _broadcast_record_owed(row):
+      # The workers have this signal; only the cycle write is missing, and
+      # that is all this delivery retries. Publishing again would be the one
+      # thing that could turn a database problem into a second position — and
+      # with no state to say the publish had already happened, that is exactly
+      # what the previous ordering did on every redelivery, for as long as the
+      # write kept failing.
+      log.warning(
+        "Signal_id=%s was published but its broadcast was never recorded — "
+        "retrying the cycle write only",
+        signal_id,
+      )
+      await self._broadcast(payload, attempts_before=row.attempts, signal_id=signal_id)
+      return {"status": "recorded", "signal_id": signal_id}
     log.info(
-      "Redelivered signal_id=%s already handled (status=%s) — not re-sent",
+      "Signal_id=%s already handled (status=%s) — not re-sent",
       signal_id,
       row.status,
     )
@@ -598,7 +872,7 @@ class SignalProcessingService:
       return {"status": "invalid", "signal_id": signal_id}
 
     try:
-      payload = WebhookPayload(**row.raw)
+      payload = payload_from_stored(row.raw)
     except Exception as exc:
       log.exception(
         "retry_signal id=%s: cannot rebuild WebhookPayload: %s", signal_id, exc
@@ -655,10 +929,31 @@ class SignalProcessingService:
         "attempts_before": attempts_before,
       }
 
-    # Broadcast and mark-published are best-effort — they must not roll
-    # back a successful worker publish.
-    await self._broadcast(payload, attempts_before=attempts_before)
-    await self._signals.mark_published(signal_id)
+    # The publish above cannot be undone, so it is recorded *first* and on its
+    # own: that is the invariant. Only then is the cycle write attempted, and a
+    # failure there leaves the row ``PUBLISHED`` with ``broadcast_at`` NULL —
+    # the state ``_handle_redelivery`` resumes by retrying the write alone.
+    # Without that split every redelivery re-ran the whole fan-out, publishing
+    # to the workers again for as long as the database write kept failing.
+    #
+    # Only a redelivery resumes it: on the retry-job path the JetStream message
+    # was acked long ago and ``list_retryable`` sees no ``QUEUED`` row, so a
+    # cycle write that fails on a *retried* signal stays owed and its line is
+    # missing from the message. That path only runs for a signal whose publish
+    # had already failed once, and the alternative — leaving the row QUEUED so
+    # the job re-picks it — is what made every retry publish again.
+    #
+    # Deliberately *not* routed through ``record_attempt_failure``: the workers
+    # already have the signal, so spending attempts on a database problem would
+    # mark FAILED a signal that was in fact delivered, and a FAILED row is also
+    # dropped from the reconnect replay.
+    #
+    # Raising when the status cannot be written is the price of relying on it:
+    # a row left QUEUED with no recorded attempt is one nothing ever revisits
+    # (the retry job skips it), so it goes back to JetStream instead.
+    if not await self._signals.mark_published(signal_id):
+      raise RuntimeError(f"Signal {signal_id} was published but not recorded")
+    await self._broadcast(payload, attempts_before=attempts_before, signal_id=signal_id)
 
     return {
       "status": "accepted",
@@ -716,25 +1011,48 @@ class SignalProcessingService:
 
     await self._publisher.publish(signal=signal)
 
-  async def _broadcast(self, payload: WebhookPayload, *, attempts_before: int) -> None:
+  async def _broadcast(
+    self,
+    payload: WebhookPayload,
+    *,
+    attempts_before: int,
+    signal_id: str | None = None,
+  ) -> None:
     """Fold the signal into its cycle's Telegram message.
 
     The service no longer formats anything itself: the broadcaster owns the
     cycle (``strategy`` + ``signal_uxid``), the message ids per chat and the
     rendering, because a signal is a line inside a longer-lived message rather
     than a message of its own.
+
+    Failures are **not** swallowed. No Telegram call happens here — the
+    broadcaster only writes to the database, and that write is the record the
+    message is rebuilt from, so losing it silently left the cycle wrong for
+    good. Letting it raise hands the signal back to JetStream redelivery; see
+    the ordering note in ``_fanout``.
+
+    On success the row is stamped, which is what stops a later delivery from
+    retrying this write. The stamp is taken even when no broadcaster is wired
+    or Telegram is off: nothing is owed in either case. A failed stamp is only
+    logged — the row then reads as still owed, and re-recording the event is a
+    no-op because the cycle de-duplicates on ``signal_id``.
     """
-    if self._broadcaster is None:
-      return
-    try:
+    if self._broadcaster is not None:
       await self._broadcaster.broadcast(
         payload,
         attempt_number=_attempt_number_for_notification(
           attempts_before, self._max_attempts
         ),
+        signal_id=signal_id,
       )
-    except Exception as exc:
-      log.warning("Signal broadcast failed: %s", exc)
+    if signal_id is not None and not await self._signals.mark_broadcast_recorded(
+      signal_id
+    ):
+      log.warning(
+        "Signal_id=%s broadcast recorded but broadcast_at not stamped — a "
+        "redelivery will record it again, which the cycle de-duplicates",
+        signal_id,
+      )
 
 
 def delivery_key_for(msg) -> str | None:
@@ -759,6 +1077,16 @@ def delivery_key_for(msg) -> str | None:
     )
   except Exception:
     return None
+
+
+# Deliveries one SIGNALS envelope gets before it is given up on. The handler
+# NAKs with ``NAK_DELAY_SECONDS`` (5s) between deliveries, so this is about an
+# hour of retrying — long enough to outlast a database restart or a failover.
+# A handler still failing the same way after an hour is not waiting on
+# anything transient, and the alert behind it is far too stale to send to a
+# worker, so it is terminated with an ERROR to read in the log instead of
+# being redelivered for ever. Mirrors ``TRADE_MAX_DELIVERIES``.
+SIGNAL_MAX_DELIVERIES = 720
 
 
 class SignalWorker(JetStreamPullWorker):
@@ -803,6 +1131,11 @@ class SignalWorker(JetStreamPullWorker):
       await self._term(msg)
       return
 
+    # Which path the alert arrived on. Only the broker's own webhook enqueue
+    # stamps it, so anything else — a producer publishing straight onto
+    # ``SIGNALS.<strategy>`` — reads as ``None``.
+    source = envelope.get(ENVELOPE_SOURCE_KEY)
+
     try:
       payload = WebhookPayload(**raw_payload)
     except ValidationError as exc:
@@ -815,7 +1148,8 @@ class SignalWorker(JetStreamPullWorker):
       return
 
     delivery_key = delivery_key_for(msg)
-    redelivered = delivery_count(msg) > 1
+    deliveries = delivery_count(msg)
+    redelivered = deliveries > 1
 
     # ``handle_enqueued`` records per-attempt failures onto the persisted row
     # itself (attempts / last_attempt / FAILED), and the message is ack-ed on
@@ -831,12 +1165,25 @@ class SignalWorker(JetStreamPullWorker):
     while True:
       try:
         await self._service.handle_enqueued(
-          payload=payload, delivery_key=delivery_key, redelivered=redelivered
+          payload=payload,
+          delivery_key=delivery_key,
+          redelivered=redelivered,
+          source=source,
         )
         break
       except Exception as exc:
         delay = next(delays, None)
         if delay is None:
+          if deliveries >= SIGNAL_MAX_DELIVERIES:
+            log.error(
+              "SIGNAL envelope given up after %d deliveries strategy=%s symbol=%s: %s",
+              deliveries,
+              payload.strategy,
+              payload.symbol,
+              exc,
+            )
+            await self._term(msg)
+            return
           log.exception(
             "SIGNAL handler failed: %s — leaving for JetStream redelivery", exc
           )

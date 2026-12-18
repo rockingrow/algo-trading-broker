@@ -44,6 +44,7 @@ class PositionEvent(BaseModel):
   sl: Optional[float] = None
   tp1: Optional[float] = None
   tp2: Optional[float] = None
+  tp: Optional[float] = None
   risk_percent: float = 0.0
   opened_price: float
   closed_price: Optional[float] = None

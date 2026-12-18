@@ -8,7 +8,7 @@ those modules never import infrastructure directly.
 
 from __future__ import annotations
 
-from fastapi import Depends, Request
+from fastapi import Depends, HTTPException, Request, status
 
 from broker.db.repository import (
   SqlAlchemyAccountRepository,
@@ -31,11 +31,14 @@ from broker.interfaces import (
   TradeNotificationRepository,
   TradeRepository,
 )
+from broker.services.broadcast_clean_service import BroadcastCleanService
 from broker.services.broadcast_service import (
   BroadcastDispatcher,
   SignalBroadcastService,
 )
+from broker.services.chart_service import ChartStore
 from broker.services.notification_service import TelegramNotification
+from broker.services.signal_lookup_service import SignalLookupService
 from broker.services.signal_processing_service import (
   DeferredEnqueuer,
   SignalProcessingService,
@@ -71,6 +74,20 @@ def get_broadcast_message_repository() -> BroadcastMessageRepository:
   return SqlAlchemyBroadcastMessageRepository()
 
 
+def get_signal_lookup(
+  setting_repository: SettingRepository = Depends(get_setting_repository),
+) -> SignalLookupService:
+  """Reads a trade back by its ``signal_uxid``, for ``/signal`` and friends.
+
+  Request-scoped and stateless: it only reads, so it needs none of the locks
+  or the single-run state the broadcast services hold on app.state.
+  """
+  return SignalLookupService(
+    repository=get_broadcast_message_repository(),
+    setting_repository=setting_repository,
+  )
+
+
 def make_signal_broadcaster() -> SignalBroadcastService:
   """Build the signal-cycle broadcast *writer* outside a FastAPI request.
 
@@ -95,15 +112,18 @@ def get_signal_broadcaster() -> SignalBroadcaster:
 
 def make_broadcast_dispatcher(
   setting_repository: SettingRepository,
+  charts: ChartStore | None = None,
 ) -> BroadcastDispatcher:
   """CDC dispatcher that turns write-log entries into Telegram edits.
 
   One per process, started and stopped with the app: it owns a Postgres
   LISTEN connection plus a sweeper task that re-reads the log on a timer.
+  *charts* is the position-chart folder it attaches pictures from.
   """
   return BroadcastDispatcher(
     repository=get_broadcast_message_repository(),
     setting_repository=setting_repository,
+    charts=charts,
   )
 
 
@@ -116,7 +136,8 @@ def make_signals_notifier(setting_repository: SettingRepository) -> Notifier:
   ``Depends``.
   """
   return TelegramNotification(
-    chat_id=settings.telegram.PRIVATE_BROADCAST_CHAT_IDS or settings.telegram.BROKER_LOG_CHAT_IDS,
+    chat_id=settings.telegram.PRIVATE_BROADCAST_CHAT_IDS
+    or settings.telegram.BROKER_LOG_CHAT_IDS,
     setting_repository=setting_repository,
   )
 
@@ -136,6 +157,21 @@ def get_admin_notifier() -> Notifier:
 def get_publisher(request: Request) -> SignalPublisher:
   """The NATS publisher created during app startup and stored on app.state."""
   return request.app.state.publisher
+
+
+def get_broadcast_cleaner(request: Request) -> BroadcastCleanService:
+  """The clean-run service created during app startup and stored on app.state.
+
+  One per process: it holds the run in progress, and edits through the
+  dispatcher that owns the per-cycle locks.
+  """
+  cleaner = getattr(request.app.state, "broadcast_cleaner", None)
+  if cleaner is None:
+    raise HTTPException(
+      status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+      detail="The broker has not finished starting",
+    )
+  return cleaner
 
 
 def get_deferred_enqueuer(request: Request) -> DeferredEnqueuer | None:

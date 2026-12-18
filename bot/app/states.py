@@ -62,6 +62,20 @@ class AdminMaxOpenOrders(StatesGroup):
   waiting_for_value = State()
 
 
+class FindSignal(StatesGroup):
+  """Lookup flow: type the id of the signal to show, or paste the line that
+  carries it. Used by ``/signal`` and, separately, by ``/admin_signal``."""
+
+  waiting_for_id = State()
+
+
+class AdminFindSignal(StatesGroup):
+  """Admin lookup flow: same prompt as :class:`FindSignal`, answered with the
+  chats the trade was broadcast to and a link into each."""
+
+  waiting_for_id = State()
+
+
 class AdminPublicBroadcastChats(StatesGroup):
   """Admin flow: after seeing the chats the public signal broadcast goes to,
   type a new comma-separated list (or ``-`` to turn the public flow off)."""

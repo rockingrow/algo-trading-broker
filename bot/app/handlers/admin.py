@@ -7,6 +7,11 @@ only the IsAdmin filter. Everything maps to existing broker management endpoints
 Callback-data scheme (all well under Telegram's 64-byte limit; account_id is
 String(50) and never contains ':'):
 - aacc:{offset}                /admin_accounts pagination
+- asig:{signal_uxid}:{offset}  /admin_signal chat copies
+- asetpg:{offset}              /admin_settings pagination
+- naccids:{market}:{gateway}:{offset}  /admin_newaccount existing ids pagination
+- pg:{picker}[:{arg}]:{offset} Prev/Next under any button picker (see
+                                cb_picker_page and app/paged_lists.py)
 - atrp:{account_id}            picker → show trades
 - atr:{account_id}:{offset}    trades pagination
 - aflat:confirm|cancel         target resolved server-side, kept in FSM data
@@ -18,6 +23,9 @@ String(50) and never contains ':'):
                                 aflat_strategies, or "a" for All)
 - aflm:{market|a}              /aflat scope picker → market ("a" for All)
 - aflg:{gateway|a}             /aflat scope picker → gateway ("a" for All)
+- aclean:pick:{scope}          /admin_clean_signals scope buttons
+- aclean:confirm|cancel        picked scope kept in FSM data with the message id
+- aclean:status                refresh the clean run's progress
 - arotp:{account_id}           picker → rotate confirm
 - arot:{account_id}:ok|no      rotate confirm
 - aset:{slug}                  toggle a broker setting
@@ -33,26 +41,29 @@ from __future__ import annotations
 
 import html
 import json
+import time
 from typing import Awaitable, Callable, Optional
 
 from aiogram import F, Router
+from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.types import (
+  CallbackQuery,
+  InlineKeyboardMarkup,
+  LinkPreviewOptions,
+  Message,
+)
 from aiogram.utils.deep_linking import create_start_link
 
-from app import emojis
-from app.constants import (
-  ADMIN_ACCOUNTS_PER_PAGE,
-  GATEWAYS_BY_MARKET,
-  MARKETS,
-  TRADES_PER_PAGE,
-)
+from app import emojis, paged_lists
+from app.constants import GATEWAYS_BY_MARKET, MARKETS
 from app.filters.is_admin import IsAdmin
 from app.presenters import messages
 from app.services.menu import CommandMenu
 from app.states import (
   AdminCryptoAllowedSymbol,
+  AdminFindSignal,
   AdminCryptoMaxLeverage,
   AdminMaxOpenOrders,
   AdminLinkAccount,
@@ -61,8 +72,9 @@ from app.states import (
   SetStrategyMagicMap,
 )
 from app.utils.invite import to_payload
-from app.utils.pagination import paginate
-from app.utils.telegram import safe_edit_text
+from app.utils.signal_id import parse_signal_id
+from app.utils.pagination import PagedList
+from app.utils.telegram import safe_edit_reply_markup, safe_edit_text
 from app.utils.timezone import offset_hours_from_payload
 from app.keyboards import inline
 from app.services.broker_client import BrokerClientAdmin
@@ -74,7 +86,7 @@ router.callback_query.filter(IsAdmin())
 
 # ── /accounts ───────────────────────────────────────────────────────
 # /v1/accounts returns every account in one response, so the page is sliced
-# here rather than requested — see utils.pagination.paginate.
+# here rather than requested.
 
 
 async def _accounts_view(
@@ -83,10 +95,10 @@ async def _accounts_view(
   accounts = await broker_admin.admin_list_accounts()
   if accounts is None:
     return None, None
-  rows, page = paginate(accounts, ADMIN_ACCOUNTS_PER_PAGE, offset)
+  page = paged_lists.ADMIN_ACCOUNTS.page(accounts, offset)
   return (
-    messages.AdminMessages.format_accounts_admin(rows, page),
-    inline.admin_accounts_pagination(page),
+    messages.AdminMessages.format_accounts_admin(page),
+    paged_lists.ADMIN_ACCOUNTS.keyboard(page),
   )
 
 
@@ -121,15 +133,16 @@ async def cb_accounts_page(
 async def _atrades_view(
   broker_admin: BrokerClientAdmin, account_id: str, offset: int
 ) -> tuple[Optional[str], Optional[InlineKeyboardMarkup]]:
+  paged = paged_lists.ADMIN_TRADES
   payload = await broker_admin.admin_list_trades(
-    account_id, limit=TRADES_PER_PAGE, offset=offset
+    account_id, limit=paged.page_size, offset=offset
   )
   if payload is None:
     return None, None
   tz_offset = offset_hours_from_payload(await broker_admin.get_notification_timezone())
   return (
     messages.AdminMessages.format_admin_trades(account_id, payload, tz_offset),
-    inline.admin_trades_pagination(account_id, payload.get("page", {})),
+    paged.keyboard(paged.page_from_payload(payload), args=(account_id,)),
   )
 
 
@@ -178,6 +191,121 @@ async def cb_atrades_page(call: CallbackQuery, broker_admin: BrokerClientAdmin) 
     await call.answer("Failed to load data", show_alert=True)
     return
   await safe_edit_text(call.message, text, kb)
+  await call.answer()
+
+
+# ── Picker pages ────────────────────────────────────────────────────
+# Turning the page of a button picker changes only its buttons, so one handler
+# serves them all. Each entry rebuilds its keyboard at the requested offset, or
+# returns None when what it listed is gone.
+
+PickerBuilder = Callable[
+  [FSMContext, BrokerClientAdmin, list[str], int],
+  Awaitable[Optional[InlineKeyboardMarkup]],
+]
+
+
+async def _aflat_strategies_page(
+  state: FSMContext, _: BrokerClientAdmin, args: list[str], offset: int
+) -> Optional[InlineKeyboardMarkup]:
+  # From FSM data, never re-fetched: the buttons address this list by index.
+  strategies = (await state.get_data()).get("aflat_strategies")
+  if strategies is None:
+    return None
+  return inline.aflat_strategy_picker(strategies, offset)
+
+
+async def _aflat_candidates_page(
+  state: FSMContext, _: BrokerClientAdmin, args: list[str], offset: int
+) -> Optional[InlineKeyboardMarkup]:
+  candidates = (await state.get_data()).get("aflat_candidates")
+  if not candidates:
+    return None
+  return inline.aflat_candidates_picker(candidates, offset)
+
+
+async def _aflat_markets_page(
+  state: FSMContext, _: BrokerClientAdmin, args: list[str], offset: int
+) -> Optional[InlineKeyboardMarkup]:
+  if (await state.get_data()).get("aflat_scope") is None:
+    return None
+  return inline.aflat_market_picker(offset)
+
+
+async def _aflat_gateways_page(
+  state: FSMContext, _: BrokerClientAdmin, args: list[str], offset: int
+) -> Optional[InlineKeyboardMarkup]:
+  scope = (await state.get_data()).get("aflat_scope")
+  if scope is None:
+    return None
+  return inline.aflat_gateway_picker(scope.get("market"), offset)
+
+
+async def _new_account_markets_page(
+  state: FSMContext, _: BrokerClientAdmin, args: list[str], offset: int
+) -> Optional[InlineKeyboardMarkup]:
+  return inline.market_picker(offset)
+
+
+async def _new_account_gateways_page(
+  state: FSMContext, _: BrokerClientAdmin, args: list[str], offset: int
+) -> Optional[InlineKeyboardMarkup]:
+  if len(args) != 1 or args[0] not in MARKETS:
+    return None
+  return inline.gateway_picker(args[0], offset)
+
+
+def _account_picker_page(action_prefix: str) -> PickerBuilder:
+  # The link and invite pickers address an account by row UUID, the others by
+  # account_id — see the two builders in keyboards/inline.py.
+  build = (
+    inline.accounts_uuid_picker
+    if action_prefix in ("alink", "ainv")
+    else inline.accounts_picker
+  )
+
+  async def _page(
+    state: FSMContext, broker_admin: BrokerClientAdmin, args: list[str], offset: int
+  ) -> Optional[InlineKeyboardMarkup]:
+    accounts = await broker_admin.admin_list_accounts()
+    if not accounts:
+      return None
+    return build(accounts, action_prefix, offset)
+
+  return _page
+
+
+_PICKER_PAGES: dict[PagedList, PickerBuilder] = {
+  paged_lists.AFLAT_STRATEGIES: _aflat_strategies_page,
+  paged_lists.AFLAT_CANDIDATES: _aflat_candidates_page,
+  paged_lists.AFLAT_MARKETS: _aflat_markets_page,
+  paged_lists.AFLAT_GATEWAYS: _aflat_gateways_page,
+  paged_lists.NEW_ACCOUNT_MARKETS: _new_account_markets_page,
+  paged_lists.NEW_ACCOUNT_GATEWAYS: _new_account_gateways_page,
+  **{
+    paged: _account_picker_page(prefix)
+    for prefix, paged in paged_lists.ACCOUNT_PICKERS.items()
+  },
+}
+
+
+@router.callback_query(F.data.startswith("pg:"))
+async def cb_picker_page(
+  call: CallbackQuery, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  for paged, build in _PICKER_PAGES.items():
+    parsed = paged.parse(call.data)
+    if parsed is None:
+      continue
+    args, offset = parsed
+    keyboard = await build(state, broker_admin, args, offset)
+    if keyboard is None:
+      await call.answer(
+        f"{emojis.WARNING} Expired — run the command again.", show_alert=True
+      )
+      return
+    await safe_edit_reply_markup(call.message, keyboard)
+    break
   await call.answer()
 
 
@@ -688,25 +816,53 @@ async def cb_newaccount_gateway(
     await call.answer()
     return
 
-  accounts = await broker_admin.admin_list_accounts() or []
-  existing = [
-    a for a in accounts if a.get("market") == market and a.get("gateway") == gateway
-  ]
-
   await state.update_data(market=market, gateway=gateway)
   await state.set_state(CreateAccount.waiting_for_account_id)
 
-  text = f"Market: <b>{market}</b> · Gateway: <b>{gateway}</b>\n\n"
-  if existing:
-    ids = ", ".join(
-      f"<code>{html.escape(str(a.get('account_id')))}</code>" for a in existing
-    )
-    text += f"Existing account_id(s) for this pair: {ids}\n\n"
-  text += (
-    "Send the account_id to register (no market/gateway prefix — just the "
-    "raw id, no ':' or spaces):"
+  text, kb = await _new_account_prompt(broker_admin, market, gateway, 0)
+  await safe_edit_text(call.message, text, kb)
+  await call.answer()
+
+
+async def _new_account_prompt(
+  broker_admin: BrokerClientAdmin, market: str, gateway: str, offset: int
+) -> tuple[str, Optional[InlineKeyboardMarkup]]:
+  """The account_id prompt with one page of the ids already registered."""
+  accounts = await broker_admin.admin_list_accounts() or []
+  paged = paged_lists.EXISTING_ACCOUNT_IDS
+  page = paged.page(
+    [a for a in accounts if a.get("market") == market and a.get("gateway") == gateway],
+    offset,
   )
-  await safe_edit_text(call.message, text, None)
+  return (
+    messages.AdminMessages.format_new_account_prompt(market, gateway, page),
+    paged.keyboard(page, args=(market, gateway)),
+  )
+
+
+@router.callback_query(F.data.startswith("naccids:"))
+async def cb_newaccount_ids_page(
+  call: CallbackQuery, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  parsed = paged_lists.EXISTING_ACCOUNT_IDS.parse(call.data)
+  if parsed is None or len(parsed[0]) != 2:
+    await call.answer()
+    return
+  (market, gateway), offset = parsed
+  data = await state.get_data()
+  # Only while the bot is still waiting for an id for this pair: otherwise the
+  # edit would bring back a prompt whose answer goes nowhere.
+  if (
+    await state.get_state() != CreateAccount.waiting_for_account_id.state
+    or data.get("market") != market
+    or data.get("gateway") != gateway
+  ):
+    await call.answer(
+      f"{emojis.WARNING} Expired — run /newaccount again.", show_alert=True
+    )
+    return
+  text, kb = await _new_account_prompt(broker_admin, market, gateway, offset)
+  await safe_edit_text(call.message, text, kb)
   await call.answer()
 
 
@@ -749,14 +905,21 @@ async def prompt_new_account_id_text(message: Message) -> None:
 
 
 async def _render_settings(
-  broker_admin: BrokerClientAdmin,
+  broker_admin: BrokerClientAdmin, offset: int = 0, slug: Optional[str] = None
 ) -> tuple[Optional[str], Optional[InlineKeyboardMarkup]]:
+  """One page of settings: the one at *offset*, or the one holding *slug* so a
+  toggle doesn't throw the admin back to page one."""
   states = await broker_admin.admin_get_settings()
   if states is None:
     return None, None
-  return messages.AdminMessages.format_settings(states), inline.settings_keyboard(
-    states
-  )
+  paged = paged_lists.SETTINGS
+  if slug is not None:
+    position = next(
+      (i for i, s in enumerate(states) if inline.setting_slug(s) == slug), 0
+    )
+    offset = position - position % paged.page_size
+  page = paged.page(states, offset)
+  return messages.AdminMessages.format_settings(page), inline.settings_keyboard(page)
 
 
 @router.message(Command("admin_settings", "settings"))
@@ -768,13 +931,29 @@ async def cmd_settings(message: Message, broker_admin: BrokerClientAdmin) -> Non
   await message.answer(text, reply_markup=kb)
 
 
+@router.callback_query(F.data.startswith("asetpg:"))
+async def cb_settings_page(
+  call: CallbackQuery, broker_admin: BrokerClientAdmin
+) -> None:
+  parsed = paged_lists.SETTINGS.parse(call.data)
+  if parsed is None:
+    await call.answer()
+    return
+  text, kb = await _render_settings(broker_admin, parsed[1])
+  if text is None:
+    await call.answer("Failed to load data", show_alert=True)
+    return
+  await safe_edit_text(call.message, text, kb)
+  await call.answer()
+
+
 @router.callback_query(F.data.startswith("aset:"))
 async def cb_settings_toggle(
   call: CallbackQuery, broker_admin: BrokerClientAdmin
 ) -> None:
   slug = call.data.split(":", 1)[1]
   await broker_admin.admin_toggle_setting(slug)
-  text, kb = await _render_settings(broker_admin)
+  text, kb = await _render_settings(broker_admin, slug=slug)
   if text is None:
     await call.answer("Error", show_alert=True)
     return
@@ -1236,3 +1415,407 @@ async def cmd_public_reply_notify(
     get=broker_admin.get_public_reply_notify,
     setter=broker_admin.set_public_reply_notify,
   )
+
+
+# ── /admin_closed_expiry, /admin_closed_ttl ─────────────────────────
+# A trade that closes has its broadcast message cut down to three lines and, once
+# its time to live has passed, edited down to a single line by a nightly job
+# (see broker/services/broadcast_expiry_job.py). One command switches that on or
+# off (default on), the other sets the time to live in seconds (3 days by
+# default). Both take their value as the command argument and show the current
+# one without it.
+
+#: The broker's own bounds (``broker/constants.py``), repeated here so a typo is
+#: answered with the range instead of a generic "failed to update".
+MIN_CLOSED_TTL_SECONDS = 60
+MAX_CLOSED_TTL_SECONDS = 10 * 365 * 86400
+
+
+def _format_duration(seconds: int) -> str:
+  """``259200`` → ``3d``; ``90061`` → ``1d 1h 1m 1s``."""
+  parts: list[str] = []
+  remaining = seconds
+  for unit, size in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
+    count, remaining = divmod(remaining, size)
+    if count:
+      parts.append(f"{count}{unit}")
+  return " ".join(parts) or "0s"
+
+
+@router.message(Command("admin_closed_expiry", "closed_expiry"))
+async def cmd_closed_expiry(
+  message: Message, command: CommandObject, broker_admin: BrokerClientAdmin
+) -> None:
+  arg = (command.args or "").strip()
+  if not arg:
+    current = await broker_admin.get_closed_message_expiry()
+    state = str(current.get("state")) if current else "UNKNOWN"
+    await message.answer(
+      f"{emojis.GEAR} <b>Collapse closed broadcast messages</b>\n\n"
+      f"Current: <b>{state}</b>\n\n"
+      "While enabled, a closed trade's message is shortened and then cut down "
+      "to a single line after the time set with /admin_closed_ttl.\n\n"
+      "Usage: <code>/admin_closed_expiry enable</code> or "
+      "<code>/admin_closed_expiry disable</code>"
+    )
+    return
+
+  parsed = _parse_enable_disable(arg)
+  if parsed is None:
+    await message.answer(
+      f"{emojis.WARNING} Send <code>enable</code> or <code>disable</code>."
+    )
+    return
+
+  result = await broker_admin.set_closed_message_expiry(parsed)
+  if result is None:
+    await message.answer(
+      f"{emojis.CROSS} Failed to update the setting. Run /admin_closed_expiry to retry."
+    )
+    return
+  state = str(result.get("state"))
+  await message.answer(
+    f"{emojis.CHECK} <b>Collapse closed broadcast messages</b>: <b>{state}</b>"
+  )
+
+
+@router.message(Command("admin_closed_ttl", "closed_ttl"))
+async def cmd_closed_ttl(
+  message: Message, command: CommandObject, broker_admin: BrokerClientAdmin
+) -> None:
+  arg = (command.args or "").strip()
+  if not arg:
+    current = await broker_admin.get_closed_message_ttl()
+    value = str(current.get("value", "")) if current else ""
+    shown = (
+      f"{value}s ({_format_duration(int(value))})" if value.isdecimal() else "UNKNOWN"
+    )
+    await message.answer(
+      f"{emojis.GEAR} <b>Closed broadcast message lifetime</b>\n\n"
+      f"Current: <b>{shown}</b>\n\n"
+      "The message is cut down to a single line at the first midnight after "
+      "this time has passed since the trade closed.\n\n"
+      "Usage: <code>/admin_closed_ttl &lt;seconds&gt;</code>, "
+      "e.g. <code>/admin_closed_ttl 259200</code> for 3 days."
+    )
+    return
+
+  seconds = int(arg) if arg.isascii() and arg.isdecimal() else None
+  if seconds is None or not (
+    MIN_CLOSED_TTL_SECONDS <= seconds <= MAX_CLOSED_TTL_SECONDS
+  ):
+    await message.answer(
+      f"{emojis.WARNING} Send a whole number of seconds between "
+      f"<code>{MIN_CLOSED_TTL_SECONDS}</code> and "
+      f"<code>{MAX_CLOSED_TTL_SECONDS}</code>."
+    )
+    return
+
+  result = await broker_admin.set_closed_message_ttl(seconds)
+  if result is None:
+    await message.answer(
+      f"{emojis.CROSS} Failed to update the lifetime. Run /admin_closed_ttl to retry."
+    )
+    return
+  await message.answer(
+    f"{emojis.CHECK} <b>Closed broadcast message lifetime</b>: "
+    f"<b>{seconds}s ({_format_duration(seconds)})</b>\n"
+    "Applies to trades that close from now on."
+  )
+
+
+# ── /admin_clean_signals ────────────────────────────────────────────
+# Cuts the signal messages still in the broadcast chats down to one line, for
+# running trades, closed trades or both. The broker does the editing in the
+# background (see broker/services/broadcast_clean_service.py); the bot picks the
+# scope, asks for a confirmation that says how much goes, and shows how far the
+# run has come.
+#
+# The picked scope lives in FSM data together with the id of the message asking
+# for the confirmation, and is spent by the first answer: a Confirm button left
+# behind in an older message collapses nothing.
+#
+# Two more things ride along with it, because the confirmation names a number of
+# messages and a collapsed body cannot be restored: when it was asked, so a stale
+# screen is asked again rather than acted on, and the broker's own
+# ``counted_at``, which bounds the run to the trades counted into that number.
+
+#: How long a confirmation screen stays answerable.
+CLEAN_CONFIRM_TTL_SECONDS = 300.0
+
+_CLEAN_PENDING_CLEARED = {
+  "aclean_scope": None,
+  "aclean_message_id": None,
+  "aclean_counted_at": None,
+  "aclean_asked_at": None,
+}
+
+
+@router.message(Command("admin_clean_signals", "clean_signals"))
+async def cmd_clean_signals(
+  message: Message, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  await state.update_data(**_CLEAN_PENDING_CLEARED)
+  overview = await broker_admin.get_broadcast_messages()
+  if overview is None:
+    await message.answer(
+      f"{emojis.CROSS} Couldn't count the signal messages. Try again in a moment."
+    )
+    return
+
+  run = overview.get("run")
+  if run and run.get("state") == "RUNNING":
+    await message.answer(
+      messages.AdminMessages.format_clean_run(run),
+      reply_markup=inline.clean_refresh_keyboard(),
+    )
+    return
+
+  await message.answer(
+    messages.AdminMessages.format_clean_overview(overview),
+    reply_markup=inline.clean_scope_keyboard(),
+  )
+
+
+@router.callback_query(F.data.startswith("aclean:pick:"))
+async def cb_clean_pick(
+  call: CallbackQuery, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  scope = call.data.split(":", 2)[2]
+  if scope not in inline.CLEAN_SCOPES:
+    await call.answer()
+    return
+
+  # Counted again: the numbers in the confirmation are what is agreed to.
+  overview = await broker_admin.get_broadcast_messages()
+  if overview is None:
+    await call.answer(
+      f"{emojis.CROSS} Couldn't reach the broker. Try again.", show_alert=True
+    )
+    return
+  counts = (overview.get("scopes") or {}).get(scope) or {}
+  if not counts.get("messages"):
+    await call.answer(f"Nothing to collapse for {scope}.", show_alert=True)
+    return
+
+  await state.update_data(
+    aclean_scope=scope,
+    aclean_message_id=call.message.message_id,
+    aclean_counted_at=overview.get("counted_at"),
+    aclean_asked_at=time.monotonic(),
+  )
+  await safe_edit_text(
+    call.message,
+    messages.AdminMessages.format_clean_confirm(
+      scope, counts, overview.get("trades_per_run", 0)
+    ),
+    inline.confirm_keyboard("aclean"),
+  )
+  await call.answer()
+
+
+@router.callback_query(F.data.in_({"aclean:confirm", "aclean:cancel"}))
+async def cb_clean(
+  call: CallbackQuery, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  decision = call.data.split(":", 1)[1]
+  data = await state.get_data()
+  scope = data.get("aclean_scope")
+  asked_in = data.get("aclean_message_id")
+  asked_at = data.get("aclean_asked_at")
+
+  if decision != "confirm":
+    await state.update_data(**_CLEAN_PENDING_CLEARED)
+    await safe_edit_text(call.message, "Cancelled.")
+    await call.answer()
+    return
+
+  if scope is None or asked_in != call.message.message_id:
+    await call.answer(
+      f"{emojis.WARNING} Expired — run /admin_clean_signals again.", show_alert=True
+    )
+    return
+
+  if asked_at is None or time.monotonic() - asked_at > CLEAN_CONFIRM_TTL_SECONDS:
+    # The count on screen is old news, and so is what the operator agreed to.
+    await state.update_data(**_CLEAN_PENDING_CLEARED)
+    await safe_edit_text(
+      call.message,
+      f"{emojis.WARNING} These numbers are out of date — nothing was collapsed. "
+      "Run /admin_clean_signals again.",
+    )
+    await call.answer()
+    return
+
+  # Spent before the request, so a double tap cannot send it twice.
+  await state.update_data(**_CLEAN_PENDING_CLEARED)
+  started = await broker_admin.start_broadcast_clean(
+    scope, data.get("aclean_counted_at")
+  )
+  if started.run is not None:
+    await safe_edit_text(
+      call.message,
+      messages.AdminMessages.format_clean_run(started.run),
+      inline.clean_refresh_keyboard(),
+    )
+  elif started.unsure:
+    # It may be editing right now: never say nothing happened.
+    await safe_edit_text(
+      call.message,
+      f"{emojis.WARNING} Couldn't tell whether the clean started — "
+      f"{html.escape(str(started.reason))}. Refresh before running it again.",
+      inline.clean_refresh_keyboard(),
+    )
+  else:
+    await safe_edit_text(
+      call.message, f"{emojis.CROSS} Not started: {html.escape(str(started.reason))}"
+    )
+  await call.answer()
+
+
+@router.callback_query(F.data == "aclean:status")
+async def cb_clean_status(call: CallbackQuery, broker_admin: BrokerClientAdmin) -> None:
+  overview = await broker_admin.get_broadcast_messages()
+  if overview is None:
+    await call.answer(
+      f"{emojis.CROSS} Couldn't reach the broker. Try again.", show_alert=True
+    )
+    return
+
+  run = overview.get("run")
+  if not run:
+    await safe_edit_text(
+      call.message,
+      f"{emojis.WARNING} The broker restarted and no longer has this run. "
+      "Run /admin_clean_signals to see what is left.",
+    )
+  else:
+    await safe_edit_text(
+      call.message,
+      messages.AdminMessages.format_clean_run(run),
+      inline.clean_refresh_keyboard() if run.get("state") == "RUNNING" else None,
+    )
+  await call.answer()
+
+
+# ── /admin_signal ───────────────────────────────────────────────────
+# Shows one trade back by the signal id its message carries, with every chat it
+# was broadcast to and a link straight into each. What it is for: the public
+# channel keeps nothing but ``[CLOSED]Signal: <id>`` once a trade has been
+# collapsed, and that id is the way back to the private copy, which still shows
+# the whole trade.
+#
+# The id is taken from the command argument or asked for; either way it is read
+# leniently (``app/utils/signal_id.py``), because the line it comes from is
+# copied whole more often than it is retyped.
+
+
+async def _show_admin_signal(
+  message: Message, broker_admin: BrokerClientAdmin, raw: str
+) -> bool:
+  """Answer with the trade, or say why there is none. True once it is shown."""
+  signal_uxid = parse_signal_id(raw)
+  if signal_uxid is None:
+    await message.answer(
+      f"{emojis.WARNING} That is not a signal id. Send the 16-character id, or "
+      "the whole <code>Signal: &lt;id&gt;</code> line it comes from."
+    )
+    return False
+
+  answered, trade = await broker_admin.find_broadcast_signal(signal_uxid)
+  if not answered:
+    await message.answer(
+      f"{emojis.CROSS} Couldn't reach the broker. Try again in a moment."
+    )
+    return False
+  if trade is None:
+    await message.answer(messages.UserMessages.format_signal_not_found(signal_uxid))
+    return False
+
+  page = paged_lists.SIGNAL_CHATS.page(trade.get("chats") or [])
+  *details, listing = messages.AdminMessages.format_broadcast_signal(trade, page)
+  for part in details:
+    await message.answer(part)
+  await message.answer(
+    listing,
+    reply_markup=inline.signal_links_keyboard(page, signal_uxid),
+    link_preview_options=LinkPreviewOptions(is_disabled=True),
+  )
+  return True
+
+
+# The router checks who asked. The chat filter also limits who sees the
+# private body and the links, including replies to a prompt and page turns.
+@router.message(F.chat.type == ChatType.PRIVATE, Command("admin_signal", "find_signal"))
+async def cmd_admin_signal(
+  message: Message,
+  command: CommandObject,
+  state: FSMContext,
+  broker_admin: BrokerClientAdmin,
+) -> None:
+  await state.clear()
+  arg = (command.args or "").strip()
+  if arg:
+    await _show_admin_signal(message, broker_admin, arg)
+    return
+  await state.set_state(AdminFindSignal.waiting_for_id)
+  await message.answer(messages.UserMessages.SIGNAL_USAGE)
+
+
+@router.message(
+  F.chat.type == ChatType.PRIVATE, AdminFindSignal.waiting_for_id, Command("cancel")
+)
+async def cancel_admin_signal(message: Message, state: FSMContext) -> None:
+  await state.clear()
+  await message.answer("Cancelled.")
+
+
+@router.message(
+  F.chat.type == ChatType.PRIVATE,
+  AdminFindSignal.waiting_for_id,
+  F.text & ~F.text.startswith("/"),
+)
+async def receive_admin_signal(
+  message: Message, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  # Stay in the state while the id does not resolve, so a mistyped one can be
+  # corrected without running the command again.
+  if await _show_admin_signal(message, broker_admin, message.text or ""):
+    await state.clear()
+
+
+@router.message(
+  F.chat.type == ChatType.PRIVATE, AdminFindSignal.waiting_for_id, ~F.text
+)
+async def prompt_admin_signal_text(message: Message) -> None:
+  await message.answer(f"{emojis.WARNING} Please send the signal id as text.")
+
+
+@router.callback_query(
+  F.message.chat.type == ChatType.PRIVATE, F.data.startswith("asig:")
+)
+async def cb_signal_chats_page(
+  call: CallbackQuery, broker_admin: BrokerClientAdmin
+) -> None:
+  paged = paged_lists.SIGNAL_CHATS
+  parsed = paged.parse(call.data)
+  if parsed is None:
+    await call.answer()
+    return
+  args, offset = parsed
+  if len(args) != 1 or parse_signal_id(args[0]) != args[0]:
+    await call.answer()
+    return
+  signal_uxid = args[0]
+  answered, trade = await broker_admin.find_broadcast_signal(signal_uxid)
+  if not answered or trade is None:
+    await call.answer("Could not load the signal.", show_alert=True)
+    return
+  page = paged.page(trade.get("chats") or [], offset)
+  await safe_edit_text(
+    call.message,
+    messages.AdminMessages.format_signal_chats(signal_uxid, page),
+    inline.signal_links_keyboard(page, signal_uxid),
+    disable_link_preview=True,
+  )
+  await call.answer()

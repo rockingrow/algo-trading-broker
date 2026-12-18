@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -19,12 +20,20 @@ from broker.providers import (
   get_account_repository,
   get_publisher,
   get_setting_repository,
+  get_signal_broadcaster,
+  get_signal_lookup,
   get_trade_broadcast_repository,
   get_trade_repository,
 )
 from broker.router import get_core_router
 from broker.schemas.account_schema import MarketTypeEnum
-from broker.schemas.core import SignalActionEnum
+from broker.schemas.core import (
+  BroadcastAudienceEnum,
+  BroadcastStatusEnum,
+  BroadcastTelegramStateEnum,
+  SignalActionEnum,
+)
+from broker.services.signal_lookup_service import SignalChatCopy, SignalLookup
 from broker.schemas.trade_schema import TradeStatusEnum
 from broker.security.ensure_api_key import ensure_api_key
 
@@ -159,6 +168,20 @@ class FakeSettingRepo:
     return True
 
 
+class FakeBroadcaster:
+  """Records the operator FLATs an endpoint hands to the broadcast writer."""
+
+  def __init__(self):
+    self.admin_flats = []
+
+  async def broadcast(self, payload, **kwargs):
+    raise AssertionError("an endpoint never broadcasts a signal")
+
+  async def record_admin_flat(self, **kwargs):
+    self.admin_flats.append(kwargs)
+    return 1
+
+
 def _make_account() -> Account:
   return Account(
     id=uuid.uuid4(),
@@ -201,17 +224,20 @@ def ctx():
   trade_repo = FakeTradeRepo([_make_trade()], total=1)
   publisher = FakePublisher()
   setting_repo = FakeSettingRepo()
+  broadcaster = FakeBroadcaster()
 
   app.dependency_overrides[get_account_repository] = lambda: account_repo
   app.dependency_overrides[get_trade_repository] = lambda: trade_repo
   app.dependency_overrides[get_publisher] = lambda: publisher
   app.dependency_overrides[get_setting_repository] = lambda: setting_repo
+  app.dependency_overrides[get_signal_broadcaster] = lambda: broadcaster
   app.dependency_overrides[ensure_api_key] = lambda: None
 
   return {
     "client": TestClient(app),
     "account_repo": account_repo,
     "publisher": publisher,
+    "broadcaster": broadcaster,
     "setting_repo": setting_repo,
   }
 
@@ -372,6 +398,13 @@ def test_flat_publishes_scoped_to_account(ctx):
   # disambiguate account_id reused across gateways.
   assert published["market"] == MarketTypeEnum.FOREX
   assert published["gateway"] is None
+  # The same FLAT closes the account's open broadcast cycles.
+  flat = ctx["broadcaster"].admin_flats[-1]
+  assert flat["account_id"] == "acc-1"
+  assert flat["strategy"] is None and flat["symbol"] is None
+  assert flat["timestamp"] == published["timestamp"]
+  assert flat["market"] == MarketTypeEnum.FOREX
+  assert flat.get("single_cycle") is not True
 
 
 def test_prevent_block_publishes_block_signal(ctx):
@@ -1002,6 +1035,188 @@ def test_set_max_open_orders_fails_when_the_write_fails(ctx):
 
 def test_set_max_open_orders_requires_a_linked_account(ctx):
   assert _set_max_orders(ctx, 3).status_code == 404
+
+
+# ── one signal, by its id ───────────────────────────────────────────
+
+
+UXID = "4330216F2E02A8B9"
+
+
+class FakeLookup:
+  """Stands in for ``SignalLookupService``: one scripted trade."""
+
+  def __init__(self, found=None, error=None):
+    self.found = found
+    self.error = error
+    self.asked: list[str] = []
+
+  async def find(self, signal_uxid):
+    self.asked.append(signal_uxid)
+    if self.error is not None:
+      raise self.error
+    return self.found
+
+
+def _signal_found() -> SignalLookup:
+  cycle = SimpleNamespace(
+    signal_uxid=UXID,
+    symbol="XAGUSD",
+    strategy="strat",
+    timeframe="15",
+    status=BroadcastStatusEnum.CLOSED,
+    latest_action=SignalActionEnum.TP2,
+    createdAt=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    expires_at=None,
+    cleaned_at=None,
+  )
+  return SignalLookup(
+    cycle=cycle,
+    bodies={
+      BroadcastAudienceEnum.PRIVATE: "private body: strat, workers",
+      BroadcastAudienceEnum.PUBLIC: "public body",
+    },
+    chats=[
+      SignalChatCopy(
+        audience=BroadcastAudienceEnum.PRIVATE,
+        chat_id="-1002173777783",
+        message_id="101",
+        telegram_state=BroadcastTelegramStateEnum.ON_TELEGRAM,
+        link="https://t.me/c/2173777783/101",
+      ),
+      SignalChatCopy(
+        audience=BroadcastAudienceEnum.PUBLIC,
+        chat_id="-1002173777784",
+        message_id="102",
+        telegram_state=BroadcastTelegramStateEnum.CLEANED,
+        link="https://t.me/c/2173777784/102",
+      ),
+    ],
+  )
+
+
+def _signal_never_public() -> SignalLookup:
+  """The same trade, in a deployment that broadcasts to the operator only."""
+  found = _signal_found()
+  return SignalLookup(
+    cycle=found.cycle,
+    bodies=found.bodies,
+    chats=[
+      chat for chat in found.chats if chat.audience is BroadcastAudienceEnum.PRIVATE
+    ],
+  )
+
+
+def _lookup(ctx, **kwargs) -> FakeLookup:
+  fake = FakeLookup(**kwargs)
+  ctx["client"].app.dependency_overrides[get_signal_lookup] = lambda: fake
+  return fake
+
+
+def _link(ctx) -> None:
+  ctx["client"].post(
+    "/v1/telegram/link",
+    json={"token": str(TOKEN), "telegram_user_id": TG_ID},
+    headers=_headers(),
+  )
+
+
+def test_a_signal_lookup_requires_a_linked_account(ctx):
+  lookup = _lookup(ctx, found=_signal_found())
+
+  resp = ctx["client"].get(f"/v1/telegram/{TG_ID}/signals/{UXID}", headers=_headers())
+
+  assert resp.status_code == 404
+  # Not even asked for: an unlinked id gets nothing to see.
+  assert lookup.asked == []
+
+
+def test_a_linked_user_gets_the_public_body_only(ctx):
+  """Any linked user may ask, so the answer carries what the channel carries."""
+  _link(ctx)
+  _lookup(ctx, found=_signal_found())
+
+  resp = ctx["client"].get(f"/v1/telegram/{TG_ID}/signals/{UXID}", headers=_headers())
+
+  assert resp.status_code == 200
+  body = resp.json()
+  assert body == {
+    "signal_uxid": UXID,
+    "symbol": "XAGUSD",
+    "timeframe": "15",
+    "status": "CLOSED",
+    "latest_action": "TP2",
+    "body": "public body",
+  }
+  # Nothing of the operator's copy: no strategy, no worker table, no chat ids.
+  assert "strat" not in resp.text
+  assert "2173777783" not in resp.text
+
+
+def test_a_trade_never_broadcast_publicly_is_a_404_for_a_linked_user(ctx):
+  """A linked account is not a reason to be given the operator's own trades.
+
+  With no public chat configured a trade goes to the private channel alone. The
+  uxid cannot be guessed, but it is a handle, not an authorisation — and the
+  answer is the same 404 as an unknown id, so the endpoint does not say which
+  ids exist either.
+  """
+  _link(ctx)
+  lookup = _lookup(ctx, found=_signal_never_public())
+
+  resp = ctx["client"].get(f"/v1/telegram/{TG_ID}/signals/{UXID}", headers=_headers())
+
+  assert resp.status_code == 404
+  assert lookup.asked == [UXID]
+  assert "XAGUSD" not in resp.text
+
+
+def test_a_public_copy_that_was_only_configured_does_not_open_the_trade(ctx):
+  """``NOT_SENT`` is a chat the trade was never actually posted to."""
+  _link(ctx)
+  found = _signal_found()
+  _lookup(
+    ctx,
+    found=SignalLookup(
+      cycle=found.cycle,
+      bodies=found.bodies,
+      chats=[
+        chat
+        if chat.audience is BroadcastAudienceEnum.PRIVATE
+        else SignalChatCopy(
+          audience=chat.audience,
+          chat_id=chat.chat_id,
+          message_id=None,
+          telegram_state=BroadcastTelegramStateEnum.NOT_SENT,
+          link=None,
+        )
+        for chat in found.chats
+      ],
+    ),
+  )
+
+  resp = ctx["client"].get(f"/v1/telegram/{TG_ID}/signals/{UXID}", headers=_headers())
+
+  assert resp.status_code == 404
+
+
+def test_an_unknown_signal_id_is_a_404_for_a_linked_user(ctx):
+  _link(ctx)
+  _lookup(ctx, found=None)
+
+  resp = ctx["client"].get(f"/v1/telegram/{TG_ID}/signals/NOPE", headers=_headers())
+
+  assert resp.status_code == 404
+
+
+def test_a_signal_lookup_that_cannot_run_is_a_503(ctx):
+  _link(ctx)
+  _lookup(ctx, error=RuntimeError("db down"))
+
+  resp = ctx["client"].get(f"/v1/telegram/{TG_ID}/signals/{UXID}", headers=_headers())
+
+  assert resp.status_code == 503
+  assert resp.json()["detail"] == "Failed to look up the signal"
 
 
 # ── auth enforcement ────────────────────────────────────────────────

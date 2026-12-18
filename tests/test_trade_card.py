@@ -31,6 +31,7 @@ from broker.helpers.trade_card import (
 from broker.providers import (
   get_account_repository,
   get_publisher,
+  get_signal_broadcaster,
   get_trade_repository,
 )
 from broker.router import get_core_router
@@ -39,7 +40,7 @@ from broker.schemas.core import SignalActionEnum
 from broker.schemas.trade_event_schema import PositionEvent, PositionEventType
 from broker.schemas.trade_schema import TradeCard, TradeStatusEnum
 from broker.security.ensure_api_key import ensure_api_key
-from broker.services.notification_service import EditOutcome
+from broker.services.notification_service import EditOutcome, SendOutcome, SendResult
 from broker.services.trade_card_service import TradeCardService
 
 API_KEY = "test-api-key"
@@ -72,8 +73,18 @@ class FakeCardRepo:
     return list(self._cards.values())
 
   async def record(self, trade_id, chat_id, message_id, status, platform=None):
+    # Keyed on the chat, like ``uq_trade_notifications_trade_platform_chat``:
+    # recording twice for one recipient updates that row, it does not add a
+    # second card.
+    existing = next(
+      (c for c in self._cards.values() if c.chat_id == chat_id),
+      None,
+    )
     card = TradeCard(
-      id=uuid.uuid4(), chat_id=chat_id, message_id=message_id, status=status
+      id=existing.id if existing is not None else uuid.uuid4(),
+      chat_id=chat_id,
+      message_id=message_id,
+      status=status,
     )
     self._cards[card.id] = card
     return True
@@ -115,6 +126,25 @@ class FakeCardNotifier:
   async def edit_message(self, target, message_id, text, reply_markup=None):
     self.edits.append((target.chat_id, message_id, text, reply_markup))
     return self._edit_outcome
+
+
+class FakeOutcomeNotifier(FakeCardNotifier):
+  """A notifier that reports a :class:`SendOutcome`, like the real one.
+
+  ``FakeCardNotifier`` above only offers ``send_and_get_message_id``, which is
+  the older shape the service still tolerates; this one exercises the path
+  where a send that timed out is distinguished from one that was refused.
+  """
+
+  def __init__(self, outcome=SendOutcome.OK, message_id: int | None = 500, **kwargs):
+    super().__init__(message_id=message_id, **kwargs)
+    self._outcome = outcome
+
+  async def send_message(self, target, text, reply_markup=None):
+    self.sent.append((target.chat_id, text, reply_markup))
+    if self._outcome is SendOutcome.OK:
+      return SendResult(self._outcome, str(self._message_id))
+    return SendResult(self._outcome, None)
 
 
 class FakeTradeRepo:
@@ -404,6 +434,64 @@ async def test_failed_send_is_not_recorded_as_a_card():
   assert await repo.list_for_trade(uuid.uuid4()) == []
 
 
+async def test_a_send_that_timed_out_is_recorded_so_it_is_not_posted_twice():
+  """A ``ReadTimeout`` is not a failed send: the DM is in the chat and only
+  its id never came back. Recording nothing meant the next TRADE event — and
+  workers emit plenty — posted the card again, one copy per event."""
+  repo = FakeCardRepo()
+  notifier = FakeOutcomeNotifier(outcome=SendOutcome.UNKNOWN)
+  svc = _service(targets=["111"], card_repo=repo, notifier=notifier)
+
+  await _deliver(svc, _event("OPENED"), _make_trade(TradeStatusEnum.OPENED))
+
+  cards = await repo.list_for_trade(uuid.uuid4())
+  assert len(cards) == 1
+  assert cards[0].message_id is None
+  assert cards[0].status is TradeStatusEnum.OPENED
+
+  # A second event at the same status must not send anything at all.
+  await _deliver(svc, _event("OPENED"), _make_trade(TradeStatusEnum.OPENED))
+  assert len(notifier.sent) == 1
+
+
+async def test_a_card_with_no_message_id_is_replaced_on_the_next_status():
+  """It cannot be edited, so the status change posts one fresh card and takes
+  over the row — at most one orphan, rather than one per event."""
+  repo = FakeCardRepo(
+    cards=[
+      TradeCard(
+        id=uuid.uuid4(),
+        chat_id="111",
+        message_id=None,
+        status=TradeStatusEnum.OPENED,
+      )
+    ]
+  )
+  notifier = FakeOutcomeNotifier(message_id=777)
+  svc = _service(targets=["111"], card_repo=repo, notifier=notifier)
+
+  await _deliver(svc, _event("CLOSED"), _make_trade(TradeStatusEnum.CLOSED))
+
+  assert notifier.edits == []
+  assert len(notifier.sent) == 1
+  cards = await repo.list_for_trade(uuid.uuid4())
+  assert len(cards) == 1
+  assert cards[0].message_id == 777
+  assert cards[0].status is TradeStatusEnum.CLOSED
+
+
+async def test_a_refused_send_still_records_nothing():
+  """Telegram answered and refused, so nothing was posted and a later event
+  may try again — unlike the timeout above."""
+  repo = FakeCardRepo()
+  notifier = FakeOutcomeNotifier(outcome=SendOutcome.FAILED)
+  svc = _service(targets=["111"], card_repo=repo, notifier=notifier)
+
+  await _deliver(svc, _event("OPENED"), _make_trade(TradeStatusEnum.OPENED))
+
+  assert await repo.list_for_trade(uuid.uuid4()) == []
+
+
 async def test_no_subscribers_and_no_cards_is_a_no_op():
   notifier = FakeCardNotifier()
   svc = _service(targets=[], notifier=notifier)
@@ -639,6 +727,20 @@ def test_running_trades_keep_their_keyboard(status):
 # ── Per-trade endpoints ──────────────────────────────────────────────
 
 
+class FakeBroadcaster:
+  """Records the operator FLATs an endpoint hands to the broadcast writer."""
+
+  def __init__(self):
+    self.admin_flats = []
+
+  async def broadcast(self, payload, **kwargs):
+    raise AssertionError("an endpoint never broadcasts a signal")
+
+  async def record_admin_flat(self, **kwargs):
+    self.admin_flats.append(kwargs)
+    return 1
+
+
 @pytest.fixture
 def trade_ctx():
   trade = _make_trade(TradeStatusEnum.OPENED)
@@ -648,12 +750,15 @@ def trade_ctx():
   app.include_router(get_core_router())
   app.dependency_overrides[get_trade_repository] = lambda: repo
   app.dependency_overrides[get_publisher] = lambda: publisher
+  broadcaster = FakeBroadcaster()
+  app.dependency_overrides[get_signal_broadcaster] = lambda: broadcaster
   app.dependency_overrides[ensure_api_key] = lambda: None
   return {
     "client": TestClient(app),
     "trade": trade,
     "repo": repo,
     "publisher": publisher,
+    "broadcaster": broadcaster,
     "headers": {"X-API-KEY": API_KEY},
   }
 
@@ -697,6 +802,15 @@ def test_exit_publishes_a_flat_scoped_to_the_trade(trade_ctx):
   # The trade's own ref_id rides along so a worker can scope the FLAT to this
   # exact position instead of matching every open position on the scope.
   assert published[0]["ref_id"] == "ref-1"
+  # The trade's broadcast cycle is closed on the same scope.
+  flat = trade_ctx["broadcaster"].admin_flats[-1]
+  assert (flat["strategy"], flat["symbol"], flat["account_id"]) == (
+    "BTC-M15",
+    "BTCUSDT",
+    "acc-1",
+  )
+  assert flat["gateway"] == "MT5"
+  assert flat["single_cycle"] is True
 
 
 def test_exit_404s_for_another_users_trade(trade_ctx):
@@ -706,6 +820,7 @@ def test_exit_404s_for_another_users_trade(trade_ctx):
   )
   assert r.status_code == 404
   assert trade_ctx["publisher"].admin_signals == []
+  assert trade_ctx["broadcaster"].admin_flats == []
 
 
 def test_exit_409s_on_an_already_closed_trade():
@@ -763,3 +878,21 @@ def test_admin_link_telegram_unknown_account():
     json={"telegram_user_id": 999},
   )
   assert r.status_code == 404
+
+
+def test_single_target_card_shows_one_take_profit():
+  trade = _make_trade(last_action="TP")
+  trade.tp1 = None
+  trade.tp2 = None
+  trade.tp = 68000.0
+
+  body = format_trade_card(trade)
+
+  assert "TP: <code>68000</code>" in body
+  assert "TP1:" not in body and "TP2:" not in body
+
+
+def test_split_card_still_shows_both_targets():
+  body = format_trade_card(_make_trade())
+  assert "TP1: <code>67000</code>" in body
+  assert "TP2: <code>69000</code>" in body

@@ -61,6 +61,12 @@ FastAPI, NATS, PostgreSQL. The `bot/` directory is a separate uv project.
    with commits of your own, move them to a prefixed branch
    (`git branch <prefix>/<name>`), restore the protected branch to its remote
    state and push the prefixed branch instead. Extends rule 7.
+10. **Always propose a code review before a pull request.** In every session,
+    once a task has changed the repository, end the hand-back by proposing a
+    code review of the diff — before a PR is created or offered. Every kind of
+    change counts, documentation included; propose a new review whenever the diff
+    has changed since the last one. It is a proposal: the user decides whether
+    the review runs and whether the PR is opened.
 
 ## Working approach
 
@@ -165,6 +171,10 @@ Do not scan `.venv/`, `uv.lock`, `__pycache__/`, `.pytest_cache/` or `logs/`.
   `DemoSignalConsumer` accepts neither a publisher nor a signal repository, so
   a demo can reach a worker neither directly nor through the handshake's
   `retry_signals` replay. Keep all three true, or the drill becomes a trade.
+- **Every list the bot shows is paged through `PagedList`.** Table or buttons,
+  it is declared in `bot/app/paged_lists.py`; its page size comes from the
+  screen layout there, never from a number picked in a handler. See
+  `bot/README.md`, "Pagination".
 - **Schema changes go through the single Alembic chain** under
   `alembic/versions/` (`make db-revision m="..."`). No ad-hoc DDL, and a model
   change without a migration is an unfinished change.

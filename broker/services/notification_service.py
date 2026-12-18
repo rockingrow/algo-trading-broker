@@ -44,6 +44,7 @@ from __future__ import annotations
 import abc
 import asyncio
 import html
+import json
 import logging
 import re
 import time
@@ -54,6 +55,7 @@ import httpx
 
 from broker.constants import SILENT_SIGNAL
 from broker.helpers import emoji_constants as em
+from broker.helpers.closed_body import is_short_closed_body
 from broker.interfaces.db_protocol import SettingRepository
 from broker.interfaces.notifier_protocol import Notifier
 from broker.logger import get_logger
@@ -64,6 +66,24 @@ logger = get_logger("broker.services.notification_service")
 
 def _box(text: str) -> str:
   return f"<pre>{text.strip()}</pre>"
+
+
+#: The ``<code>`` pair a closed body wraps a domain-like symbol in.
+_CODE_TAG = re.compile(r"</?code>")
+
+
+def _box_broadcast(text: str) -> str:
+  """Box a broadcast body, unless it is one of a closed trade's short bodies.
+
+  Telegram draws ``<pre>`` as a quote with a copy button, which a finished
+  trade has no use for. A closed body that still carries its full history is
+  several boxes joined by ``</pre>\\n<pre>`` and stays boxed: it needs the outer
+  pair to be valid HTML, and its worker table needs the monospace.
+  """
+  body = text.strip()
+  if is_short_closed_body(body):
+    return body
+  return _box(body)
 
 
 def _telegram_timeout() -> httpx.Timeout:
@@ -296,6 +316,10 @@ class EditOutcome(Enum):
   MISSING = "MISSING"
   #: Transient failure — keep the message id and retry on the next signal.
   FAILED = "FAILED"
+  #: Legacy photo messages need a caption edit even if the chart index is gone.
+  NOT_TEXT = "NOT_TEXT"
+  #: ``editMessageCaption`` on a message that is text: edit the text instead.
+  NOT_CAPTION = "NOT_CAPTION"
 
 
 class SendOutcome(Enum):
@@ -337,12 +361,14 @@ _UNKNOWN_SEND_ERRORS = (
 )
 
 
-#: Bot API error fragments (lower-cased) that mean the message is unrecoverable.
-_MESSAGE_GONE_MARKERS = (
-  "message to edit not found",
-  "message can't be edited",
-  "message_id_invalid",
-)
+#: Only a confirmed absence lets a broadcast forget its message id. A refusal
+#: to edit can be temporary, for example while a channel permission is missing.
+_MESSAGE_GONE_MARKERS = ("message to edit not found",)
+
+#: What ``editMessageText`` answers when the message carries media instead.
+_NOT_TEXT_MARKER = "there is no text in the message to edit"
+#: What ``editMessageCaption`` answers when the message is text.
+_NOT_CAPTION_MARKER = "there is no caption in the message to edit"
 
 
 class BroadcastNotifier:
@@ -353,8 +379,9 @@ class BroadcastNotifier:
   message per chat, so the send has to hand back the ``message_id`` for later
   edits, and every subsequent update rewrites that same message in place.
   Like :class:`TelegramNotification`, the body is wrapped in the same
-  ``<pre>`` box (see :func:`_box`) so a cycle reads the same way in the chat
-  as every other broker notification.
+  ``<pre>`` box so a cycle reads the same way in the chat as every other
+  broker notification — except a closed trade's short bodies, which go out as
+  plain text (see :func:`_box_broadcast`).
 
   :class:`TradeCardNotifier` reuses this whole path for the per-owner trade
   card — same HTTP calls, same error classification — and only overrides what
@@ -364,17 +391,75 @@ class BroadcastNotifier:
 
   #: Body formatting applied to every send/edit. Overridable: a trade card
   #: carries its own ``<b>`` markup and must not be boxed.
-  format_text = staticmethod(_box)
+  format_text = staticmethod(_box_broadcast)
 
   #: Errors that make a message unrecoverable for *this* channel.
   gone_markers: tuple[str, ...] = _MESSAGE_GONE_MARKERS
 
+  #: Clock the 429 windows are measured on. A class attribute so a test can
+  #: drive the windows without patching ``time.monotonic`` for every module.
+  clock = staticmethod(time.monotonic)
+
   def __init__(self, bot_token: str | None = None) -> None:
     self.enabled = settings.telegram.ENABLED
     self.bot_token = bot_token if bot_token is not None else settings.telegram.BOT_TOKEN
+    # Per chat id, the ``clock()`` reading until which Telegram asked this bot
+    # to leave that chat alone (a 429's ``retry_after``). See
+    # :meth:`cooldown_remaining`.
+    self._cooldowns: dict[str, float] = {}
 
   def _api_url(self, method: str) -> str:
     return f"https://api.telegram.org/bot{self.bot_token}/{method}"
+
+  def cooldown_remaining(self, target: ChatTarget) -> float:
+    """Seconds left of the last 429's ``retry_after`` for *target*'s chat.
+
+    While it runs every call to that chat answers FAILED without reaching
+    Telegram: each request made inside the window is refused anyway and, by
+    Telegram's flood control, pushes the window further out — which is how one
+    admin FLAT over 55 cycles turned into minutes of 429s. FAILED is the honest
+    outcome, since nothing was posted. The broadcast dispatcher reads this to
+    hand a pass back without spending a delivery attempt on it.
+
+    Kept per chat, not per bot, because Telegram's limits mostly are: a group
+    takes about 20 messages a minute and a private chat about one a second.
+    A window for one chat must not mute the others — a trade card is never
+    retried, so a card edit refused because *another* owner's DM hit a 429
+    would leave that card showing an open trade for good. Topics of one group
+    share its chat id, and its limit.
+    """
+    key = str(target.chat_id)
+    until = self._cooldowns.get(key)
+    if until is None:
+      return 0.0
+    remaining = until - self.clock()
+    if remaining <= 0:
+      # Dropped once over, so a bot that DMs many owners does not keep one
+      # entry per chat that ever hit a limit.
+      self._cooldowns.pop(key, None)
+      return 0.0
+    return remaining
+
+  def _cooling_down(self, method: str, target: ChatTarget) -> bool:
+    """True, and logged at debug, when *target*'s 429 window is still open."""
+    remaining = self.cooldown_remaining(target)
+    if remaining <= 0:
+      return False
+    logger.debug(
+      "Telegram %s chat_id=%s skipped — rate limited for %.1fs more",
+      method,
+      target.label,
+      remaining,
+    )
+    return True
+
+  def _note_rate_limit(self, response, target: ChatTarget) -> None:
+    """Open the window a 429 asks for (``parameters.retry_after``) on *target*."""
+    if getattr(response, "status_code", None) != 429:
+      return
+    key = str(target.chat_id)
+    until = self.clock() + _retry_after(response)
+    self._cooldowns[key] = max(self._cooldowns.get(key, 0.0), until)
 
   def _ready(self, target: ChatTarget) -> bool:
     if not self.enabled:
@@ -417,7 +502,7 @@ class BroadcastNotifier:
     A 200 whose body holds no ``message_id`` is UNKNOWN for the same reason:
     Telegram accepted the message, we just cannot address it afterwards.
     """
-    if not self._ready(target):
+    if not self._ready(target) or self._cooling_down("sendMessage", target):
       return SendResult(SendOutcome.FAILED, None)
     try:
       async with httpx.AsyncClient(timeout=_telegram_timeout()) as client:
@@ -442,6 +527,7 @@ class BroadcastNotifier:
       )
       return SendResult(SendOutcome.FAILED, None)
 
+    self._note_rate_limit(response, target)
     if response.status_code != 200:
       logger.error(
         "Telegram sendMessage failed chat_id=%s: %s",
@@ -470,7 +556,13 @@ class BroadcastNotifier:
 
   async def reply_message(
     self, target: ChatTarget, reply_to_message_id: str, text: str
-  ) -> bool:
+  ) -> SendOutcome:
+    """:meth:`send_reply`, keeping only the outcome."""
+    return (await self.send_reply(target, reply_to_message_id, text)).outcome
+
+  async def send_reply(
+    self, target: ChatTarget, reply_to_message_id: str, text: str
+  ) -> SendResult:
     """Post *text* as a reply to an existing broadcast message.
 
     Editing a message notifies nobody: a reader who already opened the cycle
@@ -481,26 +573,34 @@ class BroadcastNotifier:
 
     ``allow_sending_without_reply`` keeps the notice from being lost when the
     message it answers has been deleted: it then lands as a plain message
-    rather than a 400. Best-effort, like every other Telegram call here — the
-    boolean is for logging and bookkeeping, failures never raise.
+    rather than a 400.
+
+    Reports a :class:`SendOutcome` rather than a bool, for the reason that
+    class exists: a reply whose request timed out is probably *in* the chat,
+    and treating that as a failure made the next dispatcher pass post the same
+    notice again. The reply's own id comes with OK, so the notice can be
+    deleted with its message later. Best-effort throughout — failures never
+    raise.
     """
-    if not self._ready(target):
-      return False
+    if not self._ready(target) or self._cooling_down("reply", target):
+      return SendResult(SendOutcome.FAILED, None)
     payload = self._payload(target, text)
     payload["reply_to_message_id"] = reply_to_message_id
     payload["allow_sending_without_reply"] = True
     try:
       async with httpx.AsyncClient(timeout=_telegram_timeout()) as client:
         response = await client.post(self._api_url("sendMessage"), json=payload)
-      if response.status_code == 200:
-        return True
+    except _UNKNOWN_SEND_ERRORS as exc:
+      # Deliberately not ``logger.exception``: the traceback is httpx plumbing.
       logger.error(
-        "Telegram reply failed chat_id=%s reply_to=%s: %s",
+        "Telegram reply chat_id=%s reply_to=%s did not answer (%s: %s) — "
+        "the notice may be in the chat, not re-sending",
         target.label,
         reply_to_message_id,
-        response.text,
+        type(exc).__name__,
+        exc,
       )
-      return False
+      return SendResult(SendOutcome.UNKNOWN, None)
     except Exception as exc:
       logger.exception(
         "Exception on Telegram reply chat_id=%s reply_to=%s: %s",
@@ -508,7 +608,21 @@ class BroadcastNotifier:
         reply_to_message_id,
         exc,
       )
-      return False
+      return SendResult(SendOutcome.FAILED, None)
+
+    if response.status_code == 200:
+      message_id = _safe_json(response).get("message_id")
+      return SendResult(
+        SendOutcome.OK, str(message_id) if message_id is not None else None
+      )
+    self._note_rate_limit(response, target)
+    logger.error(
+      "Telegram reply failed chat_id=%s reply_to=%s: %s",
+      target.label,
+      reply_to_message_id,
+      response.text,
+    )
+    return SendResult(SendOutcome.FAILED, None)
 
   async def edit_message(
     self,
@@ -516,6 +630,8 @@ class BroadcastNotifier:
     message_id: str,
     text: str,
     reply_markup: dict | None = None,
+    *,
+    image_png: bytes | None = None,
   ) -> EditOutcome:
     """Rewrite an already-sent broadcast message.
 
@@ -527,18 +643,28 @@ class BroadcastNotifier:
     Passing ``reply_markup=None`` also *clears* the message's buttons, since
     the field is then omitted from the payload — see :meth:`_payload`.
     """
-    if not self._ready(target):
+    if not self._ready(target) or self._cooling_down("editMessageText", target):
       return EditOutcome.FAILED
-    payload = self._payload(target, text, reply_markup)
-    payload["message_id"] = message_id
+    if image_png is None:
+      request = {
+        "json": {**self._payload(target, text, reply_markup), "message_id": message_id}
+      }
+    else:
+      fields = {"chat_id": target.chat_id, "message_id": message_id}
+      if reply_markup is not None:
+        fields["reply_markup"] = json.dumps(reply_markup)
+      request = self._rich_request(fields, text, image_png)
     try:
       async with httpx.AsyncClient(timeout=_telegram_timeout()) as client:
-        response = await client.post(self._api_url("editMessageText"), json=payload)
+        response = await client.post(self._api_url("editMessageText"), **request)
       if response.status_code == 200:
         return EditOutcome.OK
+      self._note_rate_limit(response, target)
       body = (response.text or "").lower()
       if "message is not modified" in body:
         return EditOutcome.OK
+      if _NOT_TEXT_MARKER in body:
+        return EditOutcome.NOT_TEXT
       logger.error(
         "Telegram editMessageText failed chat_id=%s message_id=%s: %s",
         target.label,
@@ -557,6 +683,191 @@ class BroadcastNotifier:
       )
       return EditOutcome.FAILED
 
+  # ── Rich broadcasts and legacy position photos ─────────────────────
+
+  def _media_fields(self, target: ChatTarget) -> dict[str, Any]:
+    """Form fields for a multipart upload: every value is a string there."""
+    fields: dict[str, Any] = {"chat_id": target.chat_id}
+    if target.message_thread_id is not None:
+      fields["message_thread_id"] = str(target.message_thread_id)
+    return fields
+
+  def _rich_request(
+    self, fields: dict[str, Any], text: str, image_png: bytes
+  ) -> dict[str, Any]:
+    """Make the chart a removable block, keeping the formatter's box boundaries.
+
+    Telegram takes literal text in blocks. Decode escaped symbols once, after
+    splitting the formatter's HTML, so user data cannot inject block markup.
+    """
+    blocks: list[dict[str, Any]] = [
+      {"type": "photo", "photo": {"type": "photo", "media": "attach://chart"}}
+    ]
+    body = self.format_text(text)
+    if body.startswith("<pre>") and body.endswith("</pre>"):
+      boxes = body.removeprefix("<pre>").removesuffix("</pre>").split("</pre>\n<pre>")
+      blocks.extend(
+        {"type": "pre", "text": html.unescape(box.rstrip("\n"))} for box in boxes
+      )
+    else:
+      # One block per line: nothing says a paragraph keeps its newlines, and a
+      # closed body is three lines that must stay three. The ``<code>`` that
+      # keeps a ``US30.cash`` from becoming a link is markup here, where
+      # entity detection is off and the text is literal, so it goes.
+      literal = _CODE_TAG.sub("", body)
+      lines = [line for line in literal.split("\n") if line.strip()] or [""]
+      blocks.extend(
+        {"type": "paragraph", "text": html.unescape(line)} for line in lines
+      )
+    fields["rich_message"] = json.dumps(
+      {"blocks": blocks, "skip_entity_detection": True}
+    )
+    return {"data": fields, "files": {"chart": ("chart.png", image_png, "image/png")}}
+
+  async def send_rich_message(
+    self, target: ChatTarget, image_png: bytes, text: str
+  ) -> SendResult:
+    """Post a chart and its body together. An unanswered upload may have landed."""
+    if not self._ready(target) or self._cooling_down("sendRichMessage", target):
+      return SendResult(SendOutcome.FAILED, None)
+    request = self._rich_request(self._media_fields(target), text, image_png)
+    try:
+      async with httpx.AsyncClient(timeout=_telegram_timeout()) as client:
+        response = await client.post(self._api_url("sendRichMessage"), **request)
+    except (*_UNKNOWN_SEND_ERRORS, httpx.WriteError) as exc:
+      logger.error(
+        "Telegram sendRichMessage chat_id=%s did not answer (%s)",
+        target.label,
+        type(exc).__name__,
+      )
+      return SendResult(SendOutcome.UNKNOWN, None)
+    except Exception as exc:
+      logger.error(
+        "Exception on Telegram sendRichMessage chat_id=%s: %s",
+        target.label,
+        type(exc).__name__,
+      )
+      return SendResult(SendOutcome.FAILED, None)
+    self._note_rate_limit(response, target)
+    if response.status_code != 200:
+      logger.error(
+        "Telegram sendRichMessage failed chat_id=%s: %s",
+        target.label,
+        response.status_code,
+      )
+      # A gateway can lose the response after Telegram accepted the upload.
+      # Falling back to sendMessage in that case would post a duplicate.
+      if response.status_code >= 500:
+        return SendResult(SendOutcome.UNKNOWN, None)
+      return SendResult(SendOutcome.FAILED, None)
+    message_id = _safe_json(response).get("message_id")
+    if message_id is None:
+      return SendResult(SendOutcome.UNKNOWN, None)
+    return SendResult(SendOutcome.OK, str(message_id))
+
+  async def edit_caption(
+    self, target: ChatTarget, message_id: str, caption: str
+  ) -> EditOutcome:
+    """Rewrite the caption of a broadcast message that carries its chart.
+
+    Photos sent before Rich Messages only support caption edits or media
+    replacement. Same outcomes as :meth:`edit_message`: an
+    unchanged caption is OK, a deleted message is MISSING.
+    """
+    if not self._ready(target) or self._cooling_down("editMessageCaption", target):
+      return EditOutcome.FAILED
+    payload: dict[str, Any] = {
+      "chat_id": target.chat_id,
+      "message_id": message_id,
+      "caption": self.format_text(caption),
+      "parse_mode": "HTML",
+    }
+    try:
+      async with httpx.AsyncClient(timeout=_telegram_timeout()) as client:
+        response = await client.post(self._api_url("editMessageCaption"), json=payload)
+    except Exception as exc:
+      logger.error(
+        "Telegram editMessageCaption chat_id=%s message_id=%s raised: %s: %s",
+        target.label,
+        message_id,
+        type(exc).__name__,
+        exc,
+      )
+      return EditOutcome.FAILED
+    if response.status_code == 200:
+      return EditOutcome.OK
+    self._note_rate_limit(response, target)
+    body = (response.text or "").lower()
+    if "message is not modified" in body:
+      return EditOutcome.OK
+    if _NOT_CAPTION_MARKER in body:
+      return EditOutcome.NOT_CAPTION
+    logger.error(
+      "Telegram editMessageCaption failed chat_id=%s message_id=%s: %s",
+      target.label,
+      message_id,
+      response.text,
+    )
+    if any(marker in body for marker in self.gone_markers):
+      return EditOutcome.MISSING
+    return EditOutcome.FAILED
+
+  async def edit_photo(
+    self, target: ChatTarget, message_id: str, image_png: bytes, caption: str
+  ) -> EditOutcome:
+    """Replace the picture (and caption) of a photo this bot posted.
+
+    ``editMessageMedia`` with a fresh multipart upload — allowed on any
+    non-inline message, with no time limit on a bot editing its own. The
+    caption is always sent: what the API does with an omitted one is not
+    documented.
+    """
+    if not self._ready(target) or self._cooling_down("editMessageMedia", target):
+      return EditOutcome.FAILED
+    fields = self._media_fields(target)
+    fields["message_id"] = message_id
+    fields["media"] = json.dumps(
+      {
+        "type": "photo",
+        "media": "attach://chart",
+        "caption": self.format_text(caption),
+        "parse_mode": "HTML",
+      }
+    )
+    try:
+      async with httpx.AsyncClient(timeout=_telegram_timeout()) as client:
+        response = await client.post(
+          self._api_url("editMessageMedia"),
+          data=fields,
+          files={"chart": ("chart.png", image_png, "image/png")},
+        )
+    except Exception as exc:
+      # ``type`` too: a ReadTimeout's message is empty, which is how this line
+      # once logged nothing after "raised:".
+      logger.error(
+        "Telegram editMessageMedia chat_id=%s message_id=%s raised: %s: %s",
+        target.label,
+        message_id,
+        type(exc).__name__,
+        exc,
+      )
+      return EditOutcome.FAILED
+    if response.status_code == 200:
+      return EditOutcome.OK
+    self._note_rate_limit(response, target)
+    body = (response.text or "").lower()
+    if "message is not modified" in body:
+      return EditOutcome.OK
+    logger.error(
+      "Telegram editMessageMedia failed chat_id=%s message_id=%s: %s",
+      target.label,
+      message_id,
+      response.text,
+    )
+    if any(marker in body for marker in self.gone_markers):
+      return EditOutcome.MISSING
+    return EditOutcome.FAILED
+
 
 #: On top of the shared markers, a *direct message* can also become
 #: unreachable because of the recipient rather than the message: they blocked
@@ -564,6 +875,8 @@ class BroadcastNotifier:
 #: recovers from MISSING by re-sending; for a DM those three mean re-sending
 #: would fail too, so the card is forgotten instead.
 _DM_GONE_MARKERS = _MESSAGE_GONE_MARKERS + (
+  "message can't be edited",
+  "message_id_invalid",
   "chat not found",
   "bot was blocked by the user",
   "user is deactivated",
@@ -608,6 +921,25 @@ class TradeCardNotifier(BroadcastNotifier):
       logger.warning("BOT_TELEGRAM_TOKEN and a chat id must be set for trade cards.")
       return False
     return True
+
+
+#: Cooldown used when a 429 carries no readable ``retry_after``.
+_DEFAULT_RETRY_AFTER_SECONDS = 5.0
+#: Upper bound on one cooldown, so a garbled ``retry_after`` cannot mute the
+#: broadcast for hours; a longer real window simply reopens on the next 429.
+_MAX_RETRY_AFTER_SECONDS = 300.0
+
+
+def _retry_after(response) -> float:
+  """Seconds a 429 asks the bot to wait, from ``parameters.retry_after``."""
+  try:
+    body = response.json()
+    value = float(body["parameters"]["retry_after"])
+  except Exception:
+    return _DEFAULT_RETRY_AFTER_SECONDS
+  if value <= 0:
+    return _DEFAULT_RETRY_AFTER_SECONDS
+  return min(value, _MAX_RETRY_AFTER_SECONDS)
 
 
 def _safe_json(response) -> dict:

@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from broker.constants import (
+  CLOSED_MESSAGE_EXPIRY_KEY,
+  CLOSED_MESSAGE_TTL_KEY,
   CRYPTO_ALLOWED_SYMBOL_KEY,
   CRYPTO_MAX_LEVERAGE_KEY,
   MAX_OPEN_ORDERS_KEY,
@@ -17,6 +19,7 @@ from broker.constants import (
   SILENT_SIGNAL,
   STRATEGY_MAGIC_MAP_KEY,
 )
+from broker.domain.broadcast_expiry import resolve_ttl_seconds
 from broker.helpers import emoji_constants as em
 from broker.helpers.timezone_helper import (
   format_offset_value,
@@ -26,14 +29,18 @@ from broker.helpers.timezone_helper import (
 from broker.providers import (
   get_account_repository,
   get_admin_notifier,
+  get_broadcast_cleaner,
   get_publisher,
   get_setting_repository,
+  get_signal_lookup,
+  get_signal_broadcaster,
   get_trade_repository,
 )
 from broker.interfaces import (
   AccountRepository,
   Notifier,
   SettingRepository,
+  SignalBroadcaster,
   SignalPublisher,
   TradeRepository,
 )
@@ -46,6 +53,13 @@ from broker.schemas.account_schema import (
 from broker.schemas.admin_schema import (
   AdminLinkTelegramRequest,
   AdminResponse,
+  BroadcastCleanRequest,
+  BroadcastCleanRunResponse,
+  BroadcastMessagesResponse,
+  BroadcastSignalChatResponse,
+  BroadcastSignalResponse,
+  ClosedMessageExpiryRequest,
+  ClosedMessageTtlRequest,
   CreateAccountRequest,
   CryptoAllowedSymbolRequest,
   CryptoMaxLeverageRequest,
@@ -58,11 +72,19 @@ from broker.schemas.admin_schema import (
   SettingValueResponse,
   StrategyMagicMapRequest,
   FlatRequest,
+  TelegramMessageCountResponse,
 )
+from broker.schemas.core import BroadcastAudienceEnum
 from broker.schemas.publisher_schema import (
   AdminActionEnum,
   SystemActionEnum,
 )
+from broker.services.broadcast_clean_service import (
+  BroadcastCleanService,
+  CleanInProgressError,
+  CleanUnavailableError,
+)
+from broker.services.signal_lookup_service import SignalLookupService
 from broker.services.account_settings_service import (
   parse_account_settings,
   parse_global_max_open_orders,
@@ -91,13 +113,13 @@ def _normalise_chat_ids(raw: str | None) -> list[str]:
   return list(dict.fromkeys(i for i in ids if i and i != "-"))
 
 
-async def _reply_notify_state(
+async def _default_on_state(
   setting_repo: SettingRepository, key: str
 ) -> SettingToggleResponse:
-  """Current enabled/disabled state of a reply-notify setting.
+  """Current enabled/disabled state of a switch that is on until turned off.
 
-  Unlike the toggles above (unset = disabled), these default to *enabled* —
-  the reply notice is on unless an admin has explicitly turned it off.
+  The reply-notify settings and the closed-message expiry. Unlike the
+  ``/settings`` toggles (unset = disabled), these default to *enabled*.
   """
   enabled = await setting_repo.get(key) != "0"
   state_label = "ENABLED" if enabled else "DISABLED"
@@ -106,11 +128,13 @@ async def _reply_notify_state(
   )
 
 
-async def _set_reply_notify(
+async def _set_default_on(
   setting_repo: SettingRepository,
   notifier: Notifier,
   key: str,
   enabled: bool,
+  *,
+  label: str,
 ) -> SettingToggleResponse:
   value = "1" if enabled else "0"
   ok = await setting_repo.set(key, value)
@@ -125,7 +149,7 @@ async def _set_reply_notify(
   await notifier.send_message(
     f"{em.GEAR} <b>Broker setting changed</b>\n"
     f"Setting: <code>{key}</code>\n"
-    f"Reply notify: <b>{state_label}</b>\n"
+    f"{label}: <b>{state_label}</b>\n"
   )
   return SettingToggleResponse(setting=key, value=value, state=state_label)
 
@@ -512,7 +536,7 @@ def get_admin_router() -> APIRouter:
     setting_repo: SettingRepository = Depends(get_setting_repository),
   ) -> SettingToggleResponse:
     """Current PRIVATE_REPLY_NOTIFY_KEY state (unset = ENABLED)."""
-    return await _reply_notify_state(setting_repo, PRIVATE_REPLY_NOTIFY_KEY)
+    return await _default_on_state(setting_repo, PRIVATE_REPLY_NOTIFY_KEY)
 
   @router.post(
     "/settings/private-reply-notify",
@@ -531,8 +555,12 @@ def get_admin_router() -> APIRouter:
     """Set PRIVATE_REPLY_NOTIFY_KEY. When disabled, the private broadcast
     message keeps being edited in place — only the reply notice under it, the
     thing that actually notifies a reader, is silenced."""
-    return await _set_reply_notify(
-      setting_repo, notifier, PRIVATE_REPLY_NOTIFY_KEY, body.enabled
+    return await _set_default_on(
+      setting_repo,
+      notifier,
+      PRIVATE_REPLY_NOTIFY_KEY,
+      body.enabled,
+      label="Reply notify",
     )
 
   @router.get(
@@ -546,7 +574,7 @@ def get_admin_router() -> APIRouter:
     setting_repo: SettingRepository = Depends(get_setting_repository),
   ) -> SettingToggleResponse:
     """Current PUBLIC_REPLY_NOTIFY_KEY state (unset = ENABLED)."""
-    return await _reply_notify_state(setting_repo, PUBLIC_REPLY_NOTIFY_KEY)
+    return await _default_on_state(setting_repo, PUBLIC_REPLY_NOTIFY_KEY)
 
   @router.post(
     "/settings/public-reply-notify",
@@ -565,9 +593,108 @@ def get_admin_router() -> APIRouter:
     """Set PUBLIC_REPLY_NOTIFY_KEY. When disabled, the public broadcast
     message keeps being edited in place — only the reply notice under it, the
     thing that actually notifies a reader, is silenced."""
-    return await _set_reply_notify(
-      setting_repo, notifier, PUBLIC_REPLY_NOTIFY_KEY, body.enabled
+    return await _set_default_on(
+      setting_repo,
+      notifier,
+      PUBLIC_REPLY_NOTIFY_KEY,
+      body.enabled,
+      label="Reply notify",
     )
+
+  @router.get(
+    "/settings/closed-message-expiry",
+    tags=["settings"],
+    summary="Get whether closed broadcast messages expire",
+    response_model=SettingToggleResponse,
+    responses=AUTH_RESPONSES,
+  )
+  async def get_closed_message_expiry(
+    setting_repo: SettingRepository = Depends(get_setting_repository),
+  ) -> SettingToggleResponse:
+    """Current CLOSED_MESSAGE_EXPIRY_KEY state (unset = ENABLED)."""
+    return await _default_on_state(setting_repo, CLOSED_MESSAGE_EXPIRY_KEY)
+
+  @router.post(
+    "/settings/closed-message-expiry",
+    tags=["settings"],
+    summary="Set whether closed broadcast messages expire",
+    responses={
+      **AUTH_RESPONSES,
+      500: {"description": "Failed to persist the setting."},
+    },
+  )
+  async def set_closed_message_expiry(
+    body: ClosedMessageExpiryRequest,
+    setting_repo: SettingRepository = Depends(get_setting_repository),
+    notifier: Notifier = Depends(get_admin_notifier),
+  ) -> SettingToggleResponse:
+    """Set CLOSED_MESSAGE_EXPIRY_KEY.
+
+    While enabled, a trade that closes has its broadcast message cut down to
+    the compact closed body and stamped with a deadline, and a job edits the
+    message down to a single line at the first midnight after that deadline
+    (notification timezone). Only the public chats are collapsed; the private
+    ones keep the whole trade. Disabling it stops both: later closes are left
+    as they are, and messages already stamped keep their body until it is
+    enabled again."""
+    return await _set_default_on(
+      setting_repo,
+      notifier,
+      CLOSED_MESSAGE_EXPIRY_KEY,
+      body.enabled,
+      label="Closed message expiry",
+    )
+
+  @router.get(
+    "/settings/closed-message-ttl",
+    tags=["settings"],
+    summary="Get how long a closed broadcast message keeps its body",
+    response_model=SettingValueResponse,
+    responses=AUTH_RESPONSES,
+  )
+  async def get_closed_message_ttl(
+    setting_repo: SettingRepository = Depends(get_setting_repository),
+  ) -> SettingValueResponse:
+    """Seconds a closed message keeps its body: CLOSED_MESSAGE_TTL_KEY, or
+    ``BROADCAST_CLOSED_MESSAGE_TTL_SECONDS`` while it is unset."""
+    seconds = resolve_ttl_seconds(await setting_repo.get(CLOSED_MESSAGE_TTL_KEY))
+    return SettingValueResponse(setting=CLOSED_MESSAGE_TTL_KEY, value=str(seconds))
+
+  @router.post(
+    "/settings/closed-message-ttl",
+    tags=["settings"],
+    summary="Set how long a closed broadcast message keeps its body",
+    responses={
+      **AUTH_RESPONSES,
+      500: {"description": "Failed to persist the setting."},
+    },
+  )
+  async def set_closed_message_ttl(
+    body: ClosedMessageTtlRequest,
+    setting_repo: SettingRepository = Depends(get_setting_repository),
+    notifier: Notifier = Depends(get_admin_notifier),
+  ) -> SettingValueResponse:
+    """Set CLOSED_MESSAGE_TTL_KEY, in seconds.
+
+    The deadline is stamped when a trade closes, so a new value applies to
+    trades that close from now on; messages already waiting keep theirs."""
+    value = str(body.seconds)
+
+    ok = await setting_repo.set(CLOSED_MESSAGE_TTL_KEY, value)
+    if not ok:
+      raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Failed to update broker setting",
+      )
+
+    log.info("%s updated -> %s", CLOSED_MESSAGE_TTL_KEY, value)
+    await notifier.send_message(
+      f"{em.GEAR} <b>Broker setting changed</b>\n"
+      f"Setting: <code>{CLOSED_MESSAGE_TTL_KEY}</code>\n"
+      f"Closed message TTL: <b>{value}s</b>\n"
+    )
+
+    return SettingValueResponse(setting=CLOSED_MESSAGE_TTL_KEY, value=value)
 
   @router.get(
     "/settings/crypto-max-leverage",
@@ -787,6 +914,155 @@ def get_admin_router() -> APIRouter:
     return SettingValueResponse(setting=NOTIFICATION_TIMEZONE_KEY, value=value)
 
   @router.get(
+    "/broadcast-messages",
+    tags=["broadcast"],
+    summary="Signal messages still showing in full on Telegram",
+    description=(
+      "How many signal messages still show a whole trade in the public broadcast "
+      "chats, per clean scope, and how the latest clean run is doing. The private "
+      "chats are never collapsed, so they are not counted."
+    ),
+    response_model=BroadcastMessagesResponse,
+    responses={
+      **AUTH_RESPONSES,
+      503: {"description": "The messages could not be counted."},
+    },
+  )
+  async def get_broadcast_messages(
+    cleaner: BroadcastCleanService = Depends(get_broadcast_cleaner),
+  ) -> BroadcastMessagesResponse:
+    # Taken before the counting, not after: a cycle broadcast while the query
+    # runs is newer than the stamp, and a clean bounded by it leaves that cycle
+    # alone rather than collapsing a message nobody was shown.
+    counted_at = datetime.now(timezone.utc)
+    try:
+      counts = await cleaner.counts()
+    except Exception as exc:
+      log.exception("Failed to count the broadcast messages on Telegram: %s", exc)
+      raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Failed to count the broadcast messages",
+      ) from exc
+    run = cleaner.latest_run
+    return BroadcastMessagesResponse(
+      counted_at=counted_at,
+      trades_per_run=cleaner.trades_per_run,
+      scopes={
+        scope: TelegramMessageCountResponse.model_validate(count)
+        for scope, count in counts.items()
+      },
+      run=BroadcastCleanRunResponse.model_validate(run) if run else None,
+    )
+
+  @router.post(
+    "/broadcast-messages/clean",
+    tags=["broadcast"],
+    summary="Cut signal messages down to one line",
+    description=(
+      "Start cutting the signal messages still in the **public** broadcast chats "
+      "down to the single line `[CLOSED]Signal: <uxid>`, for closed trades "
+      "(CLOSED) or for every trade (ALL, which reaches the running ones too). The "
+      "private chats are never touched — they keep the whole trade. The messages "
+      "are edited, not deleted — Telegram refuses a bot's delete 48 hours after a "
+      "message was posted, which is most of what a clean covers. "
+      "**The body cannot be restored** in the chat, and nothing more is posted "
+      "about a trade a clean has covered. The edit removes charts from Rich "
+      "Messages. Legacy photos keep their pictures with a one-line caption. "
+      "Existing reply notices remain.\n\n"
+      "One run takes at most `trades_per_run` trades, the oldest first, and "
+      "answers `capped` when it left some out.\n\n"
+      "Answers as soon as the run has started; follow it with "
+      "`GET /admin/broadcast-messages`. Pass that endpoint's `counted_at` as "
+      "`created_before` to cover exactly what was counted there."
+    ),
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=BroadcastCleanRunResponse,
+    responses={
+      **AUTH_RESPONSES,
+      409: {
+        "description": "A run is already in progress, or Telegram is switched off."
+      },
+      503: {"description": "The messages to collapse could not be listed."},
+    },
+  )
+  async def clean_broadcast_messages(
+    body: BroadcastCleanRequest,
+    cleaner: BroadcastCleanService = Depends(get_broadcast_cleaner),
+  ) -> BroadcastCleanRunResponse:
+    try:
+      run = await cleaner.start_clean(
+        body.scope, created_before=body.created_before, limit=body.limit
+      )
+    except CleanInProgressError as exc:
+      raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="A clean run is already in progress",
+      ) from exc
+    except CleanUnavailableError as exc:
+      raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+      ) from exc
+    except Exception as exc:
+      log.exception("Failed to start a broadcast clean run: %s", exc)
+      raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Failed to list the broadcast messages",
+      ) from exc
+    return BroadcastCleanRunResponse.model_validate(run)
+
+  @router.get(
+    "/broadcast-messages/{signal_uxid}",
+    tags=["broadcast"],
+    summary="One trade, by the signal id its message carries",
+    description=(
+      "The trade behind a `signal_uxid` — the id every broadcast carries, and "
+      "all that is left of a message collapsed to `[CLOSED]Signal: <uxid>`.\n\n"
+      "Answers the private body, re-rendered whole from the trade's stored "
+      "events however it ended and whatever its messages were cut down to, and "
+      "one entry per chat it was broadcast to with a `t.me` link straight to "
+      "that chat's copy. Nothing is posted and nothing is changed.\n\n"
+      "The id is matched case-insensitively. Requires the `X-API-KEY` header."
+    ),
+    response_model=BroadcastSignalResponse,
+    responses={
+      **AUTH_RESPONSES,
+      404: {"description": "No trade carries that signal id."},
+      503: {"description": "The trade could not be looked up."},
+    },
+  )
+  async def get_broadcast_signal(
+    signal_uxid: str,
+    lookup: SignalLookupService = Depends(get_signal_lookup),
+  ) -> BroadcastSignalResponse:
+    try:
+      found = await lookup.find(signal_uxid)
+    except Exception as exc:
+      log.exception("Failed to look up signal_uxid=%s: %s", signal_uxid, exc)
+      raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Failed to look up the signal",
+      ) from exc
+    if found is None:
+      raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail=f"No broadcast found for signal {signal_uxid}",
+      )
+    cycle = found.cycle
+    return BroadcastSignalResponse(
+      signal_uxid=cycle.signal_uxid,
+      symbol=cycle.symbol,
+      strategy=cycle.strategy,
+      timeframe=cycle.timeframe,
+      status=cycle.status,
+      latest_action=cycle.latest_action,
+      created_at=getattr(cycle, "createdAt", None),
+      expires_at=cycle.expires_at,
+      cleaned_at=cycle.cleaned_at,
+      body=found.body(BroadcastAudienceEnum.PRIVATE),
+      chats=[BroadcastSignalChatResponse.model_validate(chat) for chat in found.chats],
+    )
+
+  @router.get(
     "/strategies",
     tags=["trading"],
     summary="List known strategy names",
@@ -827,10 +1103,20 @@ def get_admin_router() -> APIRouter:
     body: FlatRequest,
     publisher: SignalPublisher = Depends(get_publisher),
     notifier: Notifier = Depends(get_admin_notifier),
+    broadcaster: SignalBroadcaster = Depends(get_signal_broadcaster),
   ) -> AdminResponse:
+    flatted_at = datetime.now(timezone.utc)
     await publisher.publish_admin_signal(
       action=AdminActionEnum.FLAT,
-      timestamp=datetime.now(timezone.utc),
+      timestamp=flatted_at,
+      strategy=body.strategy,
+      symbol=body.symbol,
+      account_id=body.account_id,
+      market=body.market,
+      gateway=body.gateway,
+    )
+    await broadcaster.record_admin_flat(
+      timestamp=flatted_at,
       strategy=body.strategy,
       symbol=body.symbol,
       account_id=body.account_id,

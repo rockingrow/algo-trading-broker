@@ -34,10 +34,14 @@ class FakeService:
     self._fail_times = fail_times
     self.calls: list[dict] = []
     self.delivery_keys: list[str | None] = []
+    self.sources: list[str | None] = []
     self._raise = raise_exc
 
-  async def handle_enqueued(self, *, payload, delivery_key=None, redelivered=False):
+  async def handle_enqueued(
+    self, *, payload, delivery_key=None, redelivered=False, source=None
+  ):
     self.attempts.append(redelivered)
+    self.sources.append(source)
     if self._raise is not None and (self._fail_times is None or self._fail_times > 0):
       if self._fail_times is not None:
         self._fail_times -= 1
@@ -327,3 +331,82 @@ async def test_a_rejected_envelope_never_logs_the_webhook_token(body, caplog):
     await worker._handle_one(msg)
   assert msg.termed is True
   assert "super-secret" not in caplog.text
+
+
+async def test_an_envelope_failing_for_an_hour_is_given_up_on(caplog):
+  """A handler that has failed the same way for ``SIGNAL_MAX_DELIVERIES``
+  deliveries is not waiting on anything transient, and the alert behind it is
+  far too stale to send to a worker. It is terminated with an ERROR to read in
+  the log rather than redelivered for ever — the same bound ``TRADE`` reports
+  have had all along."""
+  from broker.services.signal_processing_service import SIGNAL_MAX_DELIVERIES
+
+  service = FakeService(raise_exc=RuntimeError("db down"))
+  worker = SignalWorker(service=service, connection=object(), inline_retry_delays=())  # type: ignore[arg-type]
+  msg = _jetstream_msg(num_delivered=SIGNAL_MAX_DELIVERIES)
+
+  with caplog.at_level(logging.ERROR):
+    await worker._handle_one(msg)
+
+  assert msg.termed is True
+  assert msg.naked is False
+  assert msg.acked is False
+  assert "given up after" in caplog.text
+
+
+async def test_an_envelope_under_the_cap_is_still_redelivered():
+  from broker.services.signal_processing_service import SIGNAL_MAX_DELIVERIES
+
+  service = FakeService(raise_exc=RuntimeError("db down"))
+  worker = SignalWorker(service=service, connection=object(), inline_retry_delays=())  # type: ignore[arg-type]
+  msg = _jetstream_msg(num_delivered=SIGNAL_MAX_DELIVERIES - 1)
+
+  await worker._handle_one(msg)
+
+  assert msg.naked is True
+  assert msg.termed is False
+
+
+# ── Envelope provenance ─────────────────────────────────────────────
+
+
+async def test_the_envelope_source_reaches_the_service():
+  """Which path an alert arrived on is the one thing its payload cannot say —
+  every producer sends the same schema."""
+  service = FakeService()
+  worker = SignalWorker(service=service, connection=object())  # type: ignore[arg-type]
+  envelope = json.loads(_envelope())
+  envelope["source"] = "WEBHOOK"
+
+  await worker._handle_one(FakeMsg(json.dumps(envelope).encode()))
+
+  assert service.sources == ["WEBHOOK"]
+
+
+async def test_an_envelope_with_no_source_reports_none():
+  """What a producer publishing straight onto SIGNALS.<strategy> sends."""
+  service = FakeService()
+  worker = SignalWorker(service=service, connection=object())  # type: ignore[arg-type]
+
+  await worker._handle_one(FakeMsg(_envelope()))
+
+  assert service.sources == [None]
+
+
+async def test_a_rejected_signal_is_acked_rather_than_redelivered():
+  """A refusal is a decision, not a failure: redelivering it would re-run the
+  gate and re-notify every five seconds for an hour."""
+
+  class RejectingService(FakeService):
+    async def handle_enqueued(self, **kwargs):
+      await super().handle_enqueued(**kwargs)
+      return {"status": "rejected", "signal_id": "a-row-id"}
+
+  worker = SignalWorker(service=RejectingService(), connection=object())  # type: ignore[arg-type]
+  msg = FakeMsg(_envelope())
+
+  await worker._handle_one(msg)
+
+  assert msg.acked is True
+  assert msg.naked is False
+  assert msg.termed is False

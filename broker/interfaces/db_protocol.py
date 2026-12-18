@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Protocol, runtime_checkable
@@ -18,7 +19,10 @@ from broker.schemas.account_schema import AccountLinkSummary, MarketTypeEnum
 from broker.schemas.core import (
   BotPlatformTypeEnum,
   BroadcastAudienceEnum,
+  BroadcastStatusEnum,
+  BroadcastTelegramStateEnum,
   SignalActionEnum,
+  SignalStatusEnum,
 )
 from broker.schemas.trade_event_schema import PositionEvent
 from broker.schemas.trade_schema import TradeCard, TradeStatusEnum
@@ -40,6 +44,24 @@ class BroadcastCycleView:
   workers: list[BroadcastMessageWorker] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class TelegramMessageCount:
+  """What one status still shows in full in the *public* broadcast chats.
+
+  Public only, because that is all a collapse ever touches: the private chats
+  keep the whole trade (see
+  :func:`broker.domain.broadcast_expiry.is_collapsible_chat`).
+  """
+
+  #: Cycles with at least one public message that still shows the whole trade.
+  trades: int = 0
+  #: Such messages, over every public chat. The reply notices are not counted:
+  #: they stay in the chat whatever happens to the message they hang under.
+  messages: int = 0
+  #: Chats whose message is probably posted, but with no id to edit it by.
+  unconfirmed: int = 0
+
+
 @runtime_checkable
 class SignalRepository(Protocol):
   """Persists inbound TradingView webhook signals."""
@@ -50,15 +72,26 @@ class SignalRepository(Protocol):
     *,
     delivery_key: str | None = None,
     attempts: int | None = None,
+    status: SignalStatusEnum = SignalStatusEnum.QUEUED,
   ) -> str | None: ...
 
+  async def cycle_entry_was_rejected(
+    self, *, strategy: str, signal_uxid: str | None
+  ) -> bool: ...
+
   async def get_by_delivery_key(self, delivery_key: str) -> Signal | None: ...
+
+  async def get_by_idempotency_key(self, idempotency_key: str) -> Signal | None: ...
 
   async def mark_failed(self, signal_id: str) -> bool: ...
 
   async def mark_published(self, signal_id: str) -> bool: ...
 
-  async def get_by_id(self, signal_id: str) -> Signal | None: ...
+  async def mark_broadcast_recorded(self, signal_id: str) -> bool: ...
+
+  async def get_by_id(
+    self, signal_id: str, *, raise_on_error: bool = False
+  ) -> Signal | None: ...
 
   async def record_attempt_failure(self, signal_id: str) -> Signal | None: ...
 
@@ -78,6 +111,8 @@ class SettingRepository(Protocol):
   async def get_strict(self, key: str) -> str | None: ...
 
   async def get_many(self, keys: list[str]) -> dict[str, str]: ...
+
+  async def get_many_strict(self, keys: list[str]) -> dict[str, str]: ...
 
   async def set(self, key: str, value: str) -> bool: ...
 
@@ -232,6 +267,18 @@ class BroadcastMessageRepository(Protocol):
     event: dict,
   ) -> BroadcastMessage | None: ...
 
+  async def close_open_cycles(
+    self,
+    *,
+    event: dict,
+    strategy: str | None = None,
+    symbol: str | None = None,
+    account_id: str | None = None,
+    market: MarketTypeEnum | None = None,
+    gateway: str | None = None,
+    single_cycle: bool = False,
+  ) -> list[BroadcastMessage]: ...
+
   async def record_worker_execution(
     self,
     *,
@@ -246,6 +293,7 @@ class BroadcastMessageRepository(Protocol):
     latest_action: str | None = None,
     reject_reason: str | None = None,
     event_at: datetime | None = None,
+    closed_price: float | None = None,
   ) -> BroadcastMessage | None: ...
 
   async def claim_pending_logs(
@@ -273,6 +321,12 @@ class BroadcastMessageRepository(Protocol):
     self, broadcast_message_id: uuid.UUID
   ) -> BroadcastCycleView | None: ...
 
+  async def find_cycle_by_uxid(self, signal_uxid: str) -> BroadcastCycleView | None: ...
+
+  async def find_cycle_id(
+    self, *, symbol: str, strategy: str, signal_uxid: str
+  ) -> uuid.UUID | None: ...
+
   async def upsert_chat(
     self,
     broadcast_message_id: uuid.UUID,
@@ -284,9 +338,44 @@ class BroadcastMessageRepository(Protocol):
     delivered_seq: int | None = None,
     notified_event_count: int | None = None,
     last_error: str | None = None,
+    notice_message_ids: list[str] | None = None,
   ) -> bool: ...
 
   async def mark_broadcast(self, broadcast_message_id: uuid.UUID) -> bool: ...
+
+  async def list_expired_cycle_ids(self, *, now: datetime) -> list[uuid.UUID]: ...
+
+  async def mark_chat_collapsed(
+    self,
+    broadcast_message_id: uuid.UUID,
+    *,
+    chat_id: str,
+    collapsed_at: datetime,
+    state: BroadcastTelegramStateEnum,
+    message: str,
+    event_count: int,
+    delivered_seq: int,
+  ) -> bool: ...
+
+  async def list_cycle_ids_to_collapse(
+    self,
+    *,
+    statuses: Sequence[BroadcastStatusEnum],
+    created_before: datetime | None = None,
+    limit: int | None = None,
+  ) -> list[uuid.UUID]: ...
+
+  async def mark_cycle_cleaning(
+    self, broadcast_message_id: uuid.UUID, *, cleaned_at: datetime
+  ) -> bool: ...
+
+  async def mark_chat_message_gone(
+    self, broadcast_message_id: uuid.UUID, *, chat_id: str
+  ) -> bool: ...
+
+  async def count_full_messages(
+    self,
+  ) -> dict[BroadcastStatusEnum, TelegramMessageCount]: ...
 
 
 @runtime_checkable
@@ -308,9 +397,7 @@ class TradeNotificationRepository(Protocol):
     platform: BotPlatformTypeEnum = BotPlatformTypeEnum.TELEGRAM,
   ) -> bool: ...
 
-  async def mark_status(
-    self, card_id: uuid.UUID, status: TradeStatusEnum
-  ) -> bool: ...
+  async def mark_status(self, card_id: uuid.UUID, status: TradeStatusEnum) -> bool: ...
 
   async def delete(self, card_id: uuid.UUID) -> bool: ...
 

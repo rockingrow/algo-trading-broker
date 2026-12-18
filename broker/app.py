@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from broker.db.engine import close_db, init_db
 from broker.db.repository import (
   SqlAlchemyAccountRepository,
+  SqlAlchemyBroadcastMessageRepository,
   SqlAlchemySettingRepository,
   SqlAlchemySignalRepository,
   SqlAlchemyTradeBroadcastRepository,
@@ -24,12 +25,16 @@ from broker.logger import get_logger
 from broker.nats import DEMO_SIGNAL_SUBJECT_FILTER, nats_client
 from broker.openapi import fastapi_kwargs
 from broker.providers import (
+  get_admin_notifier,
   make_broadcast_dispatcher,
   make_signal_broadcaster,
   make_signals_notifier,
 )
 from broker.router import get_core_router
 from broker.security.redaction import redact_secrets
+from broker.services.broadcast_clean_service import BroadcastCleanService
+from broker.services.broadcast_expiry_job import BroadcastExpiryJob
+from broker.services.chart_service import ChartStore, PositionChartConsumer
 from broker.services.demo_signal_service import DemoSignalConsumer
 from broker.services.nats_service import (
   NatsPublisher,
@@ -114,7 +119,10 @@ async def lifespan(app: FastAPI):
     # LISTEN/NOTIFY listener wakes the dispatcher which then edits the Telegram
     # message. Keeping them separate takes Telegram off the signal path entirely.
     signal_broadcaster = make_signal_broadcaster()
-    broadcast_dispatcher = make_broadcast_dispatcher(setting_repo)
+    # One chart folder, shared: the consumer writes QTE's pictures into it and
+    # the dispatcher — the only writer of a broadcast message — attaches them.
+    chart_store = ChartStore(settings.chart.DIR)
+    broadcast_dispatcher = make_broadcast_dispatcher(setting_repo, charts=chart_store)
     # Signal notifications go out through a queue: the JetStream worker handles
     # envelopes one at a time, so awaiting a Telegram send that a throttled
     # network will hold for the full HTTP timeout would delay the *next*
@@ -135,9 +143,37 @@ async def lifespan(app: FastAPI):
     # serialize the whole run behind one HTTP timeout each.
     demo_notifier = QueuedNotifier(notifier)
     await _start(stack, demo_notifier)
+    # The dispatcher's first sweep can immediately close a stored cycle.
+    # Install media retries before that sweep, even on a cold start.
+    await _start(
+      stack,
+      PositionChartConsumer(
+        attacher=broadcast_dispatcher,
+        store=chart_store,
+        connection=nats_client,
+      ),
+    )
     # Before the producers, so it stops after them: the sweeper's last pass
     # drains anything they wrote to the broadcast log on their way out.
     await _start(stack, broadcast_dispatcher)
+    # After the dispatcher, so it stops before it: the nightly collapse of
+    # closed messages goes through the dispatcher's per-cycle lock.
+    await _start(
+      stack,
+      BroadcastExpiryJob(
+        repository=SqlAlchemyBroadcastMessageRepository(),
+        setting_repository=setting_repo,
+        dispatcher=broadcast_dispatcher,
+      ),
+    )
+    # Same reason for the order: an operator's clean run edits through the
+    # dispatcher.
+    broadcast_cleaner = BroadcastCleanService(
+      repository=SqlAlchemyBroadcastMessageRepository(),
+      dispatcher=broadcast_dispatcher,
+      notifier=get_admin_notifier(),
+    )
+    await _start(stack, broadcast_cleaner)
 
     signal_service = SignalProcessingService(
       signal_repository=signal_repo,
@@ -178,6 +214,7 @@ async def lifespan(app: FastAPI):
       await _start(stack, producer)
 
     app.state.publisher = publisher
+    app.state.broadcast_cleaner = broadcast_cleaner
     # The webhook route builds its own request-scoped service, but the deferred
     # queue must outlive the request that filled it.
     app.state.deferred_enqueuer = deferred_enqueuer
@@ -187,12 +224,13 @@ async def lifespan(app: FastAPI):
     )
 
     # Notification: Startup
-    await notifier.send_message(
+    await _send_lifecycle_notice(
+      notifier,
       f"{em.BROKER_STARTED} <b>Broker Node Started</b>\n"
       f"{em.PLUG} NATS Publishing: <code>{nats_client.subjects_line()}</code> + dynamic (by strategy & per-account ADMIN)\n"
       f"{em.PLUG} NATS Listening: <code>{nats_client.listen_subjects_line()}</code>\n"
       f"{em.DEMO_SIGNAL} NATS Drill: <code>{DEMO_SIGNAL_SUBJECT_FILTER}</code> (Telegram only)\n"
-      f"{em.ENDPOINT} Endpoint: <code>{settings.broker_url}{api_prefix}</code>"
+      f"{em.ENDPOINT} Endpoint: <code>{settings.broker_url}{api_prefix}</code>",
     )
 
     try:
@@ -200,10 +238,39 @@ async def lifespan(app: FastAPI):
     finally:
       # Notification: Shutdown — sent before anything stops, while NATS and the
       # notifier queues are still up. The stack then unwinds every service.
-      await notifier.send_message(
+      await _send_lifecycle_notice(
+        notifier,
         f"{em.BROKER_STOPPED} <b>Broker Node Stopped</b>\n"
-        f"{em.ENDPOINT} Endpoint: <code>{settings.broker_url}{api_prefix}</code>"
+        f"{em.ENDPOINT} Endpoint: <code>{settings.broker_url}{api_prefix}</code>",
       )
+
+
+# Longest the start/stop notice may hold up the lifespan. Both are sent straight
+# to Telegram, where a throttled network holds a send for the full HTTP timeout
+# (connect + read, ~25s). At startup that keeps the webhook from serving — the
+# lifespan has not finished — and at shutdown it eats the container's stop grace
+# period before a single service has drained, so a SIGKILL takes the deferred
+# enqueue backlog (alerts TradingView was already answered 202 for) with it.
+LIFECYCLE_NOTICE_TIMEOUT_SECONDS = 3.0
+
+
+async def _send_lifecycle_notice(notifier, text: str) -> None:
+  """Send a broker start/stop notice, giving up after a short deadline.
+
+  Best-effort like every notification: a notice that cannot get through in
+  time is logged and skipped, never allowed to delay the services around it.
+  """
+  try:
+    await asyncio.wait_for(
+      notifier.send_message(text), timeout=LIFECYCLE_NOTICE_TIMEOUT_SECONDS
+    )
+  except asyncio.TimeoutError:
+    log.warning(
+      "Lifecycle notice not sent within %.1fs — skipped",
+      LIFECYCLE_NOTICE_TIMEOUT_SECONDS,
+    )
+  except Exception as exc:
+    log.warning("Lifecycle notice failed: %s", exc)
 
 
 async def _start(stack: AsyncExitStack, service) -> None:

@@ -10,7 +10,8 @@ from __future__ import annotations
 import html
 from typing import Any, Optional
 
-from app import emojis
+from app import emojis, paged_lists
+from app.utils.pagination import Page
 from app.utils.table import ACTIVE_MARK, render_table
 from app.utils.timezone import SHORT_TIME_FMT, format_local_time, format_utc_label
 
@@ -58,17 +59,6 @@ def _fmt_pnl(balance: Any, balance_init: Any) -> str:
   return f"{sign}{pnl:,.2f}"
 
 
-def _page_range(page: dict[str, Any], shown: int) -> str:
-  """``"1–8 / 23"`` — which slice of a paged list this message is showing.
-
-  Every table header carries one, so a user looking at page 3 can tell that
-  the rows above aren't the whole story.
-  """
-  offset = int(page.get("offset", 0))
-  total = int(page.get("total", shown))
-  return f"{offset + 1}–{offset + shown} / {total}"
-
-
 def _trade_row(trade: dict[str, Any], tz_offset_hours: float) -> tuple[str, ...]:
   """One trade as raw table cells — render_table escapes and pads them."""
   status = str(trade.get("status", ""))
@@ -97,6 +87,73 @@ def _trades_table(data: list[dict[str, Any]], tz_offset_hours: float) -> str:
   )
 
 
+_TELEGRAM_TEXT_LIMIT = 4096
+
+#: What each ``telegram_state`` means to somebody reading ``/admin_signal``.
+_TELEGRAM_STATE_LABEL = {
+  "NOT_SENT": "never posted",
+  "ON_TELEGRAM": "shows the trade",
+  "UNCONFIRMED": "posted, unconfirmed",
+  "GONE": "deleted from the chat",
+  "EXPIRED": "collapsed (expired)",
+  "CLEANED": "collapsed (cleaned)",
+}
+
+
+def _text_units(text: str) -> int:
+  return len(text.encode("utf-16-le")) // 2
+
+
+def _signal_messages(heading: str, body: Any) -> list[str]:
+  """Split at the broker's box boundaries, then at lines in oversized boxes.
+
+  Split decoded text so each message has complete entities, emoji and pre
+  tags. Charge the full heading including markup to leave a small margin.
+  """
+  messages = [heading]
+  capacity = _TELEGRAM_TEXT_LIMIT - _text_units(heading) - 2
+  remaining = capacity
+  for box in str(body or "").strip().split("</pre>\n<pre>"):
+    text = html.unescape(box)
+    while text:
+      # Keep the next box together if it fits on a fresh message.
+      if remaining != capacity and _text_units(text) > remaining:
+        messages.append(heading)
+        remaining = capacity
+      chunk = text[:remaining]
+      if _text_units(chunk) > remaining:
+        # A split surrogate pair belongs entirely to the next chunk.
+        chunk = chunk.encode("utf-16-le")[: remaining * 2].decode("utf-16-le", "ignore")
+      if len(chunk) < len(text):
+        boundary = chunk.rfind("\n")
+        if boundary > 0:
+          chunk = chunk[: boundary + 1]
+      separator = "\n\n" if remaining == capacity else "\n"
+      messages[-1] += f"{separator}<pre>{html.escape(chunk, quote=False)}</pre>"
+      remaining -= _text_units(chunk) + 1
+      text = text[len(chunk) :]
+  return messages
+
+
+def _signal_headline(trade: dict[str, Any]) -> str:
+  """``XAGUSD · M15 · CLOSED`` — the trade in one line."""
+  parts = [_esc(trade.get("symbol"))]
+  timeframe = trade.get("timeframe")
+  if timeframe:
+    value = str(timeframe)
+    if value.isdecimal():
+      minutes = int(value)
+      if minutes and minutes % 1440 == 0:
+        value = f"D{minutes // 1440}"
+      elif minutes and minutes % 60 == 0:
+        value = f"H{minutes // 60}"
+      else:
+        value = f"M{minutes}"
+    parts.append(_esc(value))
+  parts.append(_esc(trade.get("status")))
+  return " · ".join(parts)
+
+
 def format_command_result(result: dict[str, Any]) -> str:
   # Unknown actions fall through escaped, so a new broker enum still displays.
   action = _ACTION_LABEL.get(str(result.get("action")), _esc(result.get("action")))
@@ -118,6 +175,7 @@ class UserMessages:
     "/prevent — Block new orders\n"
     "/allow — Allow new orders\n"
     "/maxorders — Max open positions\n"
+    "/signal — Show a signal by its id\n"
     "/status — Account info + open positions\n"
     "/myaccounts — List linked accounts\n"
     "/link — Add another account\n"
@@ -258,20 +316,18 @@ class UserMessages:
 
   @staticmethod
   def format_accounts_list(
-    accounts: list[dict[str, Any]],
-    page: dict[str, Any],
+    page: Page[dict[str, Any]],
     with_switch_hint: bool = True,
   ) -> str:
     """One table row per linked account, starring the currently active one.
 
-    *accounts* is one page's worth of rows and *page* the metadata describing
-    it (see ``utils.pagination``) — the header states the range so a starred
-    account on another page isn't mistaken for missing.
+    The header states the page's range so a starred account on another page
+    isn't mistaken for missing.
 
     ``with_switch_hint`` appends the "tap to switch" line, relevant only when
     the message is paired with the /switch inline picker keyboard.
     """
-    if not accounts:
+    if not page.items:
       return f"{emojis.EMPTY_MAILBOX} No linked accounts."
     table = render_table(
       headers=(ACTIVE_MARK, "MARKET", "GATEWAY", "ACCOUNT"),
@@ -282,14 +338,14 @@ class UserMessages:
           a.get("gateway") or "?",
           a.get("account_id"),
         )
-        for a in accounts
+        for a in page.items
       ],
       # ACCOUNT is capped because ids can be long (an email, say) — the rest
       # are short enums that size themselves.
       max_widths=(1, None, None, 24),
     )
     lines = [
-      f"<b>{emojis.FOLDER} Your accounts</b> ({_page_range(page, len(accounts))})",
+      f"<b>{emojis.FOLDER} Your accounts</b> ({page.range_label})",
       "",
       table,
     ]
@@ -299,15 +355,15 @@ class UserMessages:
 
   @staticmethod
   def format_trades(payload: dict[str, Any], tz_offset_hours: float) -> str:
-    data = payload.get("data") or []
-    page = payload.get("page") or {}
+    page = paged_lists.TRADES.page_from_payload(payload)
+    data = page.items
 
     if not data:
       return f"{emojis.EMPTY_MAILBOX} No trades yet."
 
     # The zone is stated once here rather than repeated on every row.
     header = (
-      f"<b>{emojis.CHART} Trades</b> ({_page_range(page, len(data))}) · "
+      f"<b>{emojis.CHART} Trades</b> ({page.range_label}) · "
       f"times in {format_utc_label(tz_offset_hours)}"
     )
     return header + "\n\n" + _trades_table(data, tz_offset_hours)
@@ -317,6 +373,7 @@ class UserMessages:
     account: dict[str, Any],
     positions: Optional[dict[str, Any]],
     tz_offset_hours: float,
+    page: Optional[Page[dict[str, Any]]] = None,
   ) -> str:
     """``/status``: the account block plus an open-positions count line, and —
     when at least one position is open — the same table ``/trades`` renders,
@@ -324,6 +381,9 @@ class UserMessages:
 
     ``positions`` is None when the broker call failed; the count line then
     says so instead of showing a wrong number.
+
+    The table shows one *page* of the positions (the first when not given); the
+    count line stays the total.
     """
     if positions is None:
       count_line = f"• Open positions: {emojis.WARNING} failed to load"
@@ -334,12 +394,43 @@ class UserMessages:
 
     blocks = [UserMessages.format_account(account) + "\n" + count_line]
     if data:
+      page = page or paged_lists.STATUS_POSITIONS.page(data)
       blocks.append(
-        f"<b>{emojis.CHART} Open positions</b> · times in "
+        f"<b>{emojis.CHART} Open positions</b> ({page.range_label}) · times in "
         f"{format_utc_label(tz_offset_hours)}\n\n"
-        + _trades_table(data, tz_offset_hours)
+        + _trades_table(page.items, tz_offset_hours)
       )
     return "\n\n".join(blocks)
+
+  @staticmethod
+  def format_signal(trade: dict[str, Any]) -> list[str]:
+    """One trade, shown back to the reader who asked for it by its id.
+
+    The body comes from the broker, re-rendered from the trade's stored events,
+    so it carries the position block and the whole action timeline however the
+    trade ended — including trades whose message in the channel has been cut
+    down to a single line, which is the reason to ask.
+    """
+    return _signal_messages(
+      f"{emojis.DETAIL} <b>Signal {_esc(trade.get('signal_uxid'))}</b>\n"
+      f"{_signal_headline(trade)}",
+      trade.get("body"),
+    )
+
+  @staticmethod
+  def format_signal_not_found(signal_uxid: str) -> str:
+    return (
+      f"{emojis.EMPTY_MAILBOX} No signal <code>{_esc(signal_uxid)}</code>.\n"
+      "Check the id on the message you copied it from."
+    )
+
+  SIGNAL_USAGE = (
+    f"{emojis.DETAIL} <b>Show a signal</b>\n\n"
+    "Send the signal id — the <code>Signal: &lt;id&gt;</code> line of a "
+    "broadcast, or the whole line of a collapsed one.\n"
+    "Example: <code>/signal 4330216F2E02A8B9</code>\n\n"
+    "Send /cancel to abort."
+  )
 
 
 class AdminMessages:
@@ -357,11 +448,9 @@ class AdminMessages:
   }
 
   @staticmethod
-  def format_accounts_admin(
-    accounts: list[dict[str, Any]], page: dict[str, Any]
-  ) -> str:
-    """One page of the full account table (see ``utils.pagination``)."""
-    if not accounts:
+  def format_accounts_admin(page: Page[dict[str, Any]]) -> str:
+    """One page of the full account table."""
+    if not page.items:
       return f"{emojis.EMPTY_MAILBOX} No accounts yet."
     table = render_table(
       headers=("MARKET", "GATEWAY", "ACCOUNT", "NAME", "BALANCE", "USERS"),
@@ -376,13 +465,13 @@ class AdminMessages:
           # rather than a yes/no mark.
           len(a.get("linked_user_ids") or []),
         )
-        for a in accounts
+        for a in page.items
       ],
       aligns=("l", "l", "l", "l", "r", "r"),
       max_widths=(None, None, 24, 20, None, None),
     )
     lines = [
-      f"<b>{emojis.FOLDER} Accounts</b> ({_page_range(page, len(accounts))})",
+      f"<b>{emojis.FOLDER} Accounts</b> ({page.range_label})",
       "",
       table,
     ]
@@ -399,8 +488,8 @@ class AdminMessages:
     )
 
   @staticmethod
-  def format_settings(states: list[dict[str, Any]]) -> str:
-    if not states:
+  def format_settings(page: Page[dict[str, Any]]) -> str:
+    if not page.items:
       return f"{emojis.EMPTY_MAILBOX} No settings found."
     table = render_table(
       headers=("STATE", "SETTING"),
@@ -411,12 +500,26 @@ class AdminMessages:
             str(s.get("setting")), (str(s.get("setting")), "")
           )[0],
         )
-        for s in states
+        for s in page.items
       ],
     )
     return (
-      f"<b>{emojis.GEAR} Broker settings</b>\n\n{table}\n\n"
+      f"<b>{emojis.GEAR} Broker settings</b> ({page.range_label})\n\n{table}\n\n"
       "<i>Tap a button below to toggle.</i>"
+    )
+
+  @staticmethod
+  def format_new_account_prompt(
+    market: str, gateway: str, page: Page[dict[str, Any]]
+  ) -> str:
+    """Ask for the new account_id, listing one page of the ids already taken."""
+    text = f"Market: <b>{_esc(market)}</b> · Gateway: <b>{_esc(gateway)}</b>\n\n"
+    if page.items:
+      ids = "\n".join(f"• <code>{_esc(a.get('account_id'))}</code>" for a in page.items)
+      text += f"Existing account_id(s) for this pair ({page.range_label}):\n{ids}\n\n"
+    return text + (
+      "Send the account_id to register (no market/gateway prefix — just the "
+      "raw id, no ':' or spaces):"
     )
 
   @staticmethod
@@ -492,9 +595,155 @@ class AdminMessages:
     "/admin_public_chats — Public broadcast chats\n"
     "/admin_private_reply_notify — Toggle private broadcast reply notify\n"
     "/admin_public_reply_notify — Toggle public broadcast reply notify\n"
+    "/admin_closed_expiry — Toggle collapsing closed broadcast messages\n"
+    "/admin_closed_ttl — Set how long a closed broadcast message keeps its body\n"
+    "/admin_clean_signals — Collapse signal messages in the public chats\n"
+    "/admin_signal — Find a signal's messages by its id, with a link to each\n"
     "/admin_linkaccount — Link a Telegram user to an account\n"
     "/admin_invite_url — One-tap invite link for an account"
   )
+
+  @staticmethod
+  def format_clean_overview(overview: dict[str, Any]) -> str:
+    """What still shows in full on Telegram per scope, above the scope buttons."""
+    scopes = overview.get("scopes") or {}
+    lines = [
+      f"{emojis.BROOM} <b>Collapse signal messages</b>",
+      "",
+      "Still showing in full in the public broadcast chats:",
+    ]
+    for scope in ("CLOSED", "ALL"):
+      counts = scopes.get(scope) or {}
+      lines.append(
+        f"{scope}: <b>{counts.get('messages', 0)}</b> message(s) "
+        f"of {counts.get('trades', 0)} trade(s)"
+      )
+    unconfirmed = (scopes.get("ALL") or {}).get("unconfirmed", 0)
+    if unconfirmed:
+      lines += [
+        "",
+        f"{unconfirmed} more may be posted without Telegram ever confirming them. "
+        "Those can't be edited from here; deal with them by hand.",
+      ]
+    lines += ["", "Pick what to collapse."]
+    return "\n".join(lines)
+
+  @staticmethod
+  def format_clean_confirm(
+    scope: str, counts: dict[str, Any], trades_per_run: int = 0
+  ) -> str:
+    """The question asked before a clean run starts."""
+    trades = {
+      "ALL": "trade(s), running and closed",
+      "CLOSED": "closed trade(s)",
+    }[scope]
+    in_scope = counts.get("trades", 0)
+    capped = bool(trades_per_run and in_scope > trades_per_run)
+    # The question names what this run collapses, not what is in Telegram: a
+    # headline counting every message when only the oldest few hundred trades
+    # go is a number nobody agreed to. The totals follow, under the cap.
+    asked = (
+      f"{emojis.WARNING} Cut the messages of the oldest "
+      f"<b>{trades_per_run}</b> {trades} down to one line, in every public "
+      "broadcast chat?"
+      if capped
+      else f"{emojis.WARNING} Cut <b>{counts.get('messages', 0)}</b> "
+      f"message(s) of <b>{in_scope}</b> {trades} down to one line, in every "
+      "public broadcast chat?"
+    )
+    lines = [
+      asked,
+      "",
+      "Each one keeps only <code>[CLOSED]Signal: &lt;id&gt;</code>. This can't be "
+      "undone, and nothing more will be posted about these trades. "
+      "Charts are removed from Rich Messages. Older photo messages keep their "
+      "pictures with a one-line caption. Reply notices and private copies stay. "
+      "This only edits messages, so no position is closed. New trades are "
+      "broadcast as usual. Use /signal to read the trade history.",
+    ]
+    if capped:
+      # Said before the tap, not after.
+      lines += [
+        "",
+        f"<b>{in_scope}</b> {trades} with <b>{counts.get('messages', 0)}</b> "
+        f"message(s) are in scope, so this run takes the oldest "
+        f"<b>{trades_per_run}</b> and has to be run again for the rest.",
+      ]
+    if scope == "ALL":
+      # The only scope that reaches a live trade, so it says what that costs.
+      lines += [
+        "",
+        f"{emojis.WARNING} Trades that are still running are included: their "
+        "messages stop updating, and their TP or close is never posted.",
+      ]
+    return "\n".join(lines)
+
+  @staticmethod
+  def format_broadcast_signal(trade: dict[str, Any], page: Page) -> list[str]:
+    """Keep the private body in place when the chat listing changes pages."""
+    lines = [
+      f"{emojis.DETAIL} <b>Signal {_esc(trade.get('signal_uxid'))}</b>",
+      f"{_signal_headline(trade)} · <code>{_esc(trade.get('strategy'))}</code>",
+    ]
+    if trade.get("cleaned_at"):
+      lines.append(f"{emojis.BROOM} Cleaned by an operator.")
+    parts = _signal_messages("\n".join(lines), trade.get("body"))
+    listing = AdminMessages.format_signal_chats(trade["signal_uxid"], page)
+    combined = f"{parts[-1]}\n\n{listing}"
+    if page.total <= page.limit and _text_units(combined) <= _TELEGRAM_TEXT_LIMIT:
+      parts[-1] = combined
+    else:
+      parts.append(listing)
+    return parts
+
+  @staticmethod
+  def format_signal_chats(signal_uxid: str, page: Page) -> str:
+    if not page.total:
+      return "Not broadcast to any chat."
+    lines = [f"<b>Messages</b> · <code>{_esc(signal_uxid)}</code> ({page.range_label})"]
+    for index, chat in enumerate(page.items, page.offset + 1):
+      state = str(chat.get("telegram_state"))
+      label = _TELEGRAM_STATE_LABEL.get(state, state)
+      entry = (
+        f"{index}. {_esc(chat.get('audience'))} <code>{_esc(chat.get('chat_id'))}</code>"
+        f" — {_esc(label)}"
+      )
+      link = chat.get("link")
+      if link:
+        entry += f'\n  <a href="{_esc(link)}">{_esc(link)}</a>'
+      lines.append(entry)
+    return "\n".join(lines)
+
+  @staticmethod
+  def format_clean_run(run: dict[str, Any]) -> str:
+    """How a clean run stands, or how it ended."""
+    state = str(run.get("state"))
+    header = {
+      "RUNNING": f"{emojis.PENDING} <b>Collapsing signal messages…</b>",
+      "FINISHED": f"{emojis.CHECK} <b>Signal messages collapsed</b>",
+      "FAILED": f"{emojis.CROSS} <b>The clean stopped early</b>",
+      "STOPPED": f"{emojis.WARNING} <b>The clean was interrupted</b>",
+    }.get(state, f"{emojis.BROOM} <b>Clean: {_esc(state)}</b>")
+    failed = run.get("failed", 0)
+    lines = [
+      header,
+      f"Scope: <code>{_esc(run.get('scope'))}</code>",
+      f"Trades: <b>{run.get('processed', 0)}/{run.get('trades', 0)}</b>",
+      f"Collapsed: <b>{run.get('collapsed', 0)}</b> message(s)",
+    ]
+    if failed:
+      lines.append(f"Failed: <b>{failed}</b> trade(s)")
+    if run.get("capped"):
+      lines.append(
+        f"This run took the oldest <b>{run.get('trades', 0)}</b> trade(s) only."
+      )
+    if (
+      state in ("FAILED", "STOPPED")
+      or run.get("capped")
+      or (state == "FINISHED" and failed)
+    ):
+      lines += ["", "Run /admin_clean_signals again for the rest."]
+    return "\n".join(lines)
 
   @staticmethod
   def format_magic_map_prompt(current_value: Optional[str]) -> str:

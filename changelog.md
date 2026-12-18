@@ -5,6 +5,437 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-18
+
+### Added
+
+- **New broadcast charts are removable.** The broker sends a Rich Message
+  when a chart is ready and adds a late chart to the existing text message.
+  Expiry and admin cleanup replace the whole public message with one line,
+  keeping its ID and link. Legacy photos keep their picture and receive the
+  line as a caption. No database change is required.
+
+- The bot accepts `/admin_signal` and `/find_signal` only in private chats
+  with admins. Chat links page alongside their status rows. Both lookup
+  commands split long histories into complete Telegram messages.
+
+- **A collapsed trade can be read back by its signal id.** `/signal <id>` in the
+  bot shows any linked user the trade again — the position block and the whole
+  action timeline, re-rendered from the events the broker stored, however old
+  the trade is and whatever its message in the channel now shows. `/admin_signal
+  <id>` answers an admin with the private body instead, plus every chat the
+  trade was broadcast to, what each chat's message is now, and a `t.me` link
+  into each, so one tap lands on the message that still shows the trade. Both
+  read a pasted `[CLOSED]Signal: <id>` line as the id, and both ask for one when
+  sent bare. Behind them: `GET
+  /v1/telegram/{telegram_user_id}/signals/{signal_uxid}` (the public body) and
+  `GET /admin/broadcast-messages/{signal_uxid}` (the private body and the
+  chats). Both lookups return text and leave the broadcast untouched.
+
+- **Signal messages can be cut down to one line on request.**
+  `/admin_clean_signals` in the bot, or `POST /admin/broadcast-messages/clean`,
+  edits the messages of the closed trades (`CLOSED`) or of every trade (`ALL`)
+  down to `[CLOSED]Signal: <id>`, in the background; `GET
+  /admin/broadcast-messages` reports what still shows in full and how the run is
+  doing. There is no scope for the running trades alone — a cleaned trade never
+  updates again, so `ALL` is the only way to one, and its confirmation says what
+  that costs. Nothing more is posted about a trade a clean has claimed, from the
+  moment it claims it. One run takes the oldest 500 trades (`limit`, at most
+  5000) and answers `capped` when it left more behind, so a channel years deep is
+  cleared in runs an operator can wait out. The run is bounded to the trades
+  counted on the confirmation screen (`created_before`, the `counted_at` of the
+  overview), and a confirmation older than five minutes is not acted on.
+  `broadcast_message_chats.telegram_state` records per chat what its message is,
+  `broadcast_messages.cleaned_at` that an admin asked for the trade to be cut
+  down. Migration `e9d2a7c4b351` adds and backfills both: run `make db-upgrade`
+  before the broker restarts on this code.
+
+- **The broadcast message of a closed trade collapses to one line.** A cycle that
+  closes has its message edited down to four lines (`[CLOSED] TP2`, symbol ·
+  timeframe · side, entry and levels, signal id) and is stamped with
+  `broadcast_messages.expires_at`. A new job edits the message down to the single
+  line `[CLOSED]Signal: <id>` at the first midnight (notification timezone) after
+  that moment. On by default with a 3-day time to live
+  (`BROADCAST_CLOSED_MESSAGE_TTL_SECONDS`); switched and tuned at runtime with
+  `/admin_closed_expiry` and `/admin_closed_ttl`, or `GET`/`POST
+  /admin/settings/closed-message-expiry` and
+  `/admin/settings/closed-message-ttl`. Trades that closed before the upgrade are
+  untouched. Migration `c4b8e2f6a190` adds the columns behind it: run `make
+  db-upgrade` before the broker restarts on this code.
+
+  The messages are **edited, not deleted**: the Bot API only lets a bot delete a
+  message for 48 hours after it was posted, and with any sensible time to live
+  every message is older than that when its turn comes, so deleting them was
+  always refused. A refused edit retains the message id for retry. Only a
+  confirmed missing message loses its id. Charts disappear from Rich Messages.
+  Legacy photos and existing reply notices remain.
+  `broadcast_messages.delete_first_refused_at` is now unused.
+
+  **Only the public chats are collapsed** by this job and the clean run.
+  Private copies keep the closing summary. Late charts cannot restore a
+  collapsed message. A reopened trade that closes before delivery updates
+  its original message with the new close unless an admin cleaned it.
+
+- **A new `LONG` / `SHORT` is only taken on while its `timestamp` is fresh, and
+  a refusal is now a row.** An entry whose payload `timestamp` is more than
+  `SIGNAL_MAX_AGE_SECONDS` (default `60`, `0` disables) from the broker's clock
+  — older, or stamped ahead of it by a wrong producer clock — is refused when
+  the `SignalWorker` first handles it. The age is measured at first handling, so
+  an envelope that waited out a restart or a database outage is refused too,
+  while a redelivery of an entry already accepted is still finished. `TP1`,
+  `TP2`, `TP`, `R_SL`, `SL` and `FLAT` are never refused for their own age, because a
+  late exit still has a position to close and over NATS the producer is not told
+  otherwise; the `SIGNALS_DEMO` drill is not gated at all. `timestamp` was
+  already a required field of `WebhookPayload`; tests now pin that.
+
+- **`signals.status` gained `REJECTED`**, and every refusal is persisted under
+  it with `attempts = 0` rather than dropped. A refusal that left only a log
+  line was invisible to everything that reads the broker's state, and a producer
+  that published straight onto `SIGNALS.<strategy>` is never told — so the table
+  is the only place the decision can be read back from. It is deliberately not
+  `FAILED`: that one is "meant to deliver and could not", this one is "decided
+  not to deliver". Neither the retry job (`attempts > 0`) nor the reconnect
+  replay (`PUBLISHED`/`QUEUED` only) ever picks such a row up, and its
+  `idempotency_key` is what makes a JetStream redelivery of a refused signal
+  find the decision instead of re-running the gate and re-notifying every 5 s
+  for an hour. The operator channel gets a `Broker signal rejected` line
+  carrying the reason. Migration `d7c1e4a92b58` adds the enum label.
+
+- **The closes of a rejected cycle are refused with it.** A `TP1`/`TP2`/`TP`/`SL`/
+  `R_SL`/`FLAT` whose cycle's entry was rejected has no position to close, and
+  forwarding it handed a worker an orphan `FLAT` — which a worker that tracks
+  positions per `(strategy, symbol)` rather than per cycle reads as "close
+  everything on this strategy" and answers by flattening an unrelated live
+  position. Matched on `strategy` + `signal_uxid` (not on `symbol`: the column
+  holds it exactly as the producer spelled it) and true only when *every* entry
+  persisted for the cycle is `REJECTED`, so a cycle re-entered fresh keeps
+  closing normally. A cycle with no persisted entry is left alone, and a failed
+  lookup is handed back to JetStream rather than read as "the entry is fine".
+
+- **`SIGNAL_MAX_AGE_GATES_WEBHOOK`** (default `false`) says whether the
+  freshness limit also covers alerts delivered through `POST /secret/webhook`.
+  The limit was written for producers that stamp the moment a decision was made
+  and publish it immediately, so it covers direct publishes onto
+  `SIGNALS.<strategy>` always; a TradingView template that interpolates the
+  bar's *open* time would otherwise have had every entry on an M5 chart refused
+  the day this shipped. Turn it on once the templates are known to send the time
+  the alert fires (`{{timenow}}`). The broker tells the two apart by stamping
+  `"source": "WEBHOOK"` on the envelopes it writes itself — beside `payload`,
+  never inside it, so the payload schema stays one for every producer and no
+  alert's identity changes. An envelope without the key is read as a direct
+  publish, the stricter of the two.
+
+- The `examples/webhook/` timestamps are now ISO-8601 UTC, the shape QTE sends,
+  and the Bruno requests stamp the send time with `{{$isoTimestamp}}` so they
+  are not refused by a limit they would otherwise trip.
+
+- **A single-target trade has its own exit, `TP`, and its own target, `tp`.**
+  A producer with one take-profit had to spell it `tp2` with `tp1 = null` and
+  close it with `TP2`. `SignalActionEnum` gains `TP` and the webhook's
+  `position` block gains `tp`, the entry's one take-profit, sent instead of
+  `tp1`/`tp2`. A position naming both shapes is relayed untouched — the broker
+  routes signals and never judges a bracket — and the worker rests `tp2`. `tp` is
+  forwarded on the `SIGNAL` payload, stored on `signals` and `trades`, captured
+  in the broadcast event and shown on the message, the trade card and the bot's
+  card in place of `TP1`/`TP2`. A `TP` closes the broadcast cycle like `TP2`,
+  a worker `TRADE` event with status `TP` closes the trade, and accounts that
+  all left at `TP` close the cycle as `TP` rather than `FLAT`. Samples:
+  `examples/webhook/{entry.long.tp,close.tp}.json`,
+  `examples/nats/{entry.long.tp,close.tp,trade.updated.tp}.json`, Bruno
+  `Webhook - TP`. Migration `7a3e5c9d1b24` adds `TP` to `signalactionenum`
+  and the two columns: run `make db-upgrade` before the broker restarts on this
+  code, and deploy workers that know `TP` before any producer sends it.
+
+### Changed
+
+- **A broadcast message and its reply notices open with a headline that reads
+  while scrolling.** `[⏳RUNNING]` / `[🎯TP1]` / `[🏁CLOSED]` plus a separate
+  `🟩 LONG XAGUSD (M15)` line told a reader neither the direction nor how a
+  trade ended without opening the message. Both now sit on one line, in a
+  fixed place, and the reply notice carries the same line so a phone's
+  notification names the symbol and the direction too:
+  `🟩⏳ LONG XAGUSD · M15`, `🟥🎯 SHORT BTCUSD · H1 · TP1`,
+  `🟩✅ LONG XAGUSD · M15 · TP2`, `🟥❌ SHORT EURUSD · M5 · SL`.
+  - The first glyph is the direction (🟩 / 🟥, 📡 for a cycle with no recorded
+    entry); the second is how far the trade got. The outcome never reuses the
+    direction's colours, so a green square means "long", not "won".
+  - A stop-out after a `TP1` fill reads `⚖️ … · TP1 → SL` instead of a bare ❌:
+    part of the trade was banked. ⚖️ is its own glyph, so it is not mistaken for
+    the strategy's `R_SL` (🛡️).
+  - `TP` / `TP2` are drawn ✅ (was 🚀) and `SL` ❌ (was ⭕, which sat next to the
+    🟥 of a short) in the Actions list, the bot's trade card and every notice.
+    QTE keeps its own copy of the glyph table and still sends the old ones.
+  - The three-line closed body loses its `[CLOSED]` line and its `—` placeholders
+    for levels the producer never sent.
+  - **A closed trade is no longer wrapped in `<pre>`.** Telegram draws that box
+    as a quote with a copy button. The closed body, the closing reply notice and
+    the collapsed `[CLOSED]Signal: <id>` line go out as plain text; a running
+    message, a `TP1` notice and a closed message that still carries its full
+    history keep the box (the worker table needs the monospace). A message
+    already in a chat changes the next time the broker edits it. Outside a box
+    Telegram links anything that looks like a domain, so a symbol such as
+    `US30.cash` is wrapped in `<code>` there; a message with a chart sends each
+    line as its own paragraph block.
+  - The collapsed line itself is unchanged: the bot reads it back as an id and
+    the Telegram probe pins its exact text. The owner's trade card in the bot
+    keeps its own `[STATUS]` bracket.
+
+- **The broadcast's Workers table now says *how* each account left the trade.**
+  Its one `Status` column carried the worker's broker-side status
+  (`OPENED` / `PARTIALLY_CLOSED` / `CLOSED` / `FLAT` / `REJECTED`), so five
+  different ways of ending a position all read as the same word and a reader
+  could see that an account was out but never how it got out. The table is now
+  three columns: `Status` answers only whether the account is still in the
+  trade — `OPENED` (the worker's `OPENED` and `TP1`, since a partial
+  take-profit leaves the rest live), `CLOSED`, or `REJECTED` for a worker that
+  refused the entry and therefore never held the position — and a new `Last`
+  column names the action behind it: `TP1`, `TP2`, `SL`, `R_SL`, `FLAT`
+  (`FLATTED`), `MANUAL` (`FORCED_CLOSED` — the worker force-closed it for an
+  opposing entry, an unplaceable SL or a liquidation) and `TERMINATED`
+  (`TERMINAL_CLOSED` — the broker or exchange closed it first, including a
+  close by hand in the terminal). `Last` is blank for a worker that has only
+  opened and for a rejection, which the `Status` column already names. Both
+  columns are relabelled in `broker/domain/trade_status.py` at render time
+  while `broadcast_message_workers` keeps the worker's own status raw, so rows
+  written before this read the same way as the ones written after and no
+  migration is involved. `trades.last_action` and the owner's trade card are
+  untouched.
+
+- **Every list in the Telegram bot is paginated to fit an iPhone 14 Pro.** The
+  pickers of `/admin_flat` (strategy, market, gateway, account), `/admin_trades`,
+  `/admin_rotate`, `/admin_linkaccount` and `/admin_invite_url` grew one button
+  per item without limit, as did the open positions in `/status` and the
+  existing ids in `/admin_newaccount`. All of them, and the lists that already
+  paged, now go through one `PagedList` pattern whose page size is computed from
+  what a row costs on screen; **All** stays on every `/admin_flat` page. Page
+  sizes change for `/trades` (10 → 11), `/myaccounts` (10 → 23), `/switch`
+  (10 → 6) and `/admin_accounts` (50 → 11).
+
+### Fixed
+
+- **Closed broadcasts verify the pictured action, time and price.** The
+  broker checks `exit_at` and `exit_price` and requests a matching exit PNG
+  over `CHART_REDRAW` when necessary. Telegram media retries continue after
+  a successful caption update without repeating notices.
+- **Exit charts wait for the broadcast to close.** When the engine infers
+  a fill before the worker reports it, the broker keeps the entry picture
+  until `CLOSED`. It also keeps both files when the engine renders them
+  within the same second, so Telegram can replace the original photo.
+
+- **A broadcast cycle now closes when the last worker holding it leaves the
+  trade.** The header went `CLOSED` only on a strategy exit or an operator
+  FLAT, and a strategy does not always send one — when MT5 hits the SL itself,
+  QTE sends nothing — so a closed position kept reading `[⏳RUNNING]` until an
+  admin FLAT swept it; 55 of 214 production cycles ended that way. When a
+  TRADE report takes the last account out of a `RUNNING` / `TP1` cycle that at
+  least one account took, the broker appends a closing event with
+  `"source": "WORKERS"` (`TP2` / `SL` / `R_SL` when every taker left that way,
+  `FLAT` otherwise, priced at the report's `closed_price`), so the header,
+  the Actions box and the reply notice follow in PRIVATE and PUBLIC chats
+  alike. A workers' close is the one close that can be undone: an account that
+  takes the trade afterwards (a worker that reconnects and gets the signal
+  replayed, a late OPENED) reopens it with a `"reopen": true` event that takes
+  the header back to `RUNNING` / `TP1`, while a strategy exit or an operator
+  FLAT stays final. See `docs/telegram.md`, "What closes a cycle".
+- **A Telegram rate limit can no longer drop a cycle's last event.** Every
+  notification and every 30-second sweep spent a delivery attempt, with no
+  backoff and no regard for a 429's `retry_after`, so a burst of rate limits —
+  an admin FLAT over 55 cycles produced one — used up an entry's five attempts
+  in about two minutes and left its message showing the trade as live for
+  good. `BroadcastNotifier` now honours `retry_after` per chat (every call to
+  that chat inside the window answers `FAILED` without reaching Telegram; the
+  other chats, and other owners' trade cards, carry on), the dispatcher hands
+  a pass back without counting the attempt when every chat it missed was
+  rate limited, failed entries back off (30 s doubling, capped at 30 min) and
+  get ten attempts instead of five. A chat inside its window logs its refused
+  calls at `debug` rather than one `WARNING` per call and per pass. The log
+  line for an `editMessageMedia` / `editMessageCaption` exception now names
+  the exception type, which a timeout's empty message used to hide.
+- **A reply notice refused after its edit landed is no longer lost.** The edit
+  moved the chat's `delivered_seq` forward and the entry was finished, so a
+  429 between the edit and its reply left that notice unsent until the cycle's
+  next event — and a close is usually its last. A notice held back by a 429
+  now keeps the entry pending (a rate-limited pass spends no attempt), and a
+  chat already showing the body gets only the missing reply on the next pass.
+  A reply refused for any other reason still lets the entry finish, so a chat
+  that never accepts replies cannot mark a delivered body `FAILED`, and waits
+  for the cycle's next event rather than being retried on every pass. The
+  chat row's `last_error` tells the two apart (`notice rate limited` /
+  `notice refused`).
+- **A failed write to the Workers table now retries the TRADE report instead
+  of losing it.** `record_worker_execution` logged and swallowed every database
+  error, and the TRADE consumer acked the report anyway, so one connection
+  blip on a closing report left the account reading `OPENED` for the life of
+  the cycle. The error now propagates as `BroadcastRecordError` and the report
+  is NAK-ed for redelivery, like a failed trade persist; the signal lookup
+  behind it (`get_by_id(..., raise_on_error=True)`) no longer turns a database
+  error into "no such signal" either.
+- **A redelivered worker report could advertise a closed position as live
+  again.** `record_worker_execution` overwrote `broadcast_message_workers`
+  with whatever TRADE event arrived last, with none of the forward-only
+  guards its neighbours have — `merge_status` on the cycle header,
+  `TradeStatusPolicy.is_downgrade` on the trade row. A report NAK-ed and
+  redelivered after a later one landed (a `TP1` write that failed, retried
+  once the `SL` was already stored) took the row back to
+  `PARTIALLY_CLOSED` / `TP1`, so the Workers table read `OPENED` for an
+  account that was out while the header above it said `CLOSED`. A rejection
+  arriving after the account had taken the cycle did worse: it denied the
+  account ever held the position and dropped it out of an operator FLAT's
+  scope (`close_open_cycles` skips a `REJECTED` row). The row now ignores any
+  report that would move it backwards, logged at `debug`; a worker whose
+  *first* report is a refusal is still recorded as `REJECTED`.
+
+- **An operator FLAT now closes the broadcast message.** `POST /admin/flat`,
+  the bot's `/flat` and a trade card's Exit only published the directive to the
+  workers, so the cycle's Telegram message kept reading `[⏳RUNNING]` until the
+  strategy sent its own exit — which never comes for a position the operator
+  closed. After publishing, the broker now appends a `FLAT` event
+  (`"source": "ADMIN"`) to every `RUNNING` / `TP1` cycle in the FLAT's scope —
+  for an account-scoped FLAT, the cycles that account took (not just
+  `REJECTED`, matched on account id, market and gateway) and no other account
+  still holds; for a trade card's Exit, only when exactly one cycle matches —
+  through the
+  same write path a strategy `FLAT` takes: the header goes `[🏁CLOSED]` in
+  PRIVATE and PUBLIC chats, the Actions box gets a `FLAT` line and a reply
+  notice is posted. Worker reports (`TERMINAL_CLOSED` and the like) close it
+  too now, once no account holds the cycle — see the first entry above. No
+  schema or payload change. Cycles already stuck before
+  this release are not backfilled.
+
+## [1.3.0] - 2026-12-06
+
+### Added
+
+- **Position charts inside the broadcast message.** QTE now publishes a
+  candlestick picture of each cycle on core NATS `CHARTS.<strategy>` — the
+  setup with entry, stop and targets at the entry, the whole trade at the
+  close. `PositionChartConsumer` validates the envelope and writes the PNG to
+  `CHART_DIR` (`<symbol>_<timeframe>_<signal_uxid>_<timestamp>.png`, git-ignored,
+  a volume in Docker; nothing goes into Postgres). `BroadcastDispatcher`, the
+  only writer of a broadcast message, then puts the picture into the cycle's
+  message in every PRIVATE and PUBLIC chat: posted as a photo when the chart
+  came first, turned from text into a photo (`editMessageMedia`) when the text
+  went out first, its picture swapped for the exit chart at the close, and its
+  later bodies edited with `editMessageCaption`. A caption holds 1024
+  characters, so a photo's body sheds the raw dump, the worker table, the
+  settings line and then the oldest actions to fit (`CHART_CAPTION_LIMIT`).
+  Reply notices are unchanged. The consumer holds no publisher. New settings
+  `CHART_ENABLED`, `CHART_DIR`, `CHART_REPLY_RETRY_SECONDS`,
+  `CHART_MAX_IMAGE_BYTES`, `CHART_CAPTION_LIMIT`; samples in
+  `examples/nats/chart_*.json`.
+
+### Fixed
+
+- **Three statements about the signal contract corrected in the docs.** No
+  behaviour changed; what was written did not match the code. (1) The JetStream
+  pipeline note said `_fanout` publishes a `FLAT` on `ADMIN`. It publishes it on
+  the `{strategy}` subject like every other signal — `publish_flat` names that
+  subject, and the subject table above it already said so, so the page
+  contradicted itself. `ADMIN` carries the operator's own close and the
+  signal-block toggles. (2) `signal_uxid` was documented as lowercase hex, and
+  as required with a `422` when omitted. The validator upper-cases before it
+  matches, so the stored, published and printed form is **uppercase**, and an
+  omitted, `null` or blank value mints a fresh id instead of being rejected —
+  only a value present and malformed is a `422`. The database tables said
+  lowercase for stored columns too. (3) The accepted alphabet is now stated:
+  `[0-9A-F]{16}`, a letter past `F` rejected, which matters to a producer
+  publishing straight onto `SIGNALS.<strategy>` because it sees no `422`, only a
+  terminated envelope.
+- **One alert can no longer open two positions.** Every de-duplication guard
+  on the signal path was about *transport*: `Nats-Msg-Id` covered one publish
+  inside the stream's 120s duplicate window, and `delivery_key` covered one
+  stored JetStream message however often it was redelivered. Neither
+  recognised one alert arriving as two separate stored messages — a producer
+  re-publishing to `SIGNALS.<strategy>`, a replayed request — so each minted
+  its own `signal_id`, which is exactly what a worker de-duplicates on. The
+  broadcast layer's own content check meanwhile kept the Telegram message
+  showing a single line, so nothing about it was visible. Alerts now carry
+  `signals.idempotency_key`, a SHA-256 over the payload (`token` excluded,
+  keys sorted) under a unique constraint and looked up on every delivery, and
+  the HTTP path sends that same digest as `Nats-Msg-Id`. Re-publishing a
+  byte-identical payload is safe; changing any field makes it a new alert.
+  Migration `60b00ea13191`.
+- **The deferred webhook enqueue reports a spent duplicate window instead of
+  dropping the alert.** Its retry loop sleeps inline and re-queues failures at
+  the back of a 500-slot queue, so one envelope can wait well past the
+  window — after which a first publish that had landed with a slow ack is
+  stored again. The envelope is still published and the age logged at
+  `warning`: `signals.idempotency_key` resolves both stored messages to one
+  signal, so the copy reaches no worker, whereas dropping the envelope would
+  lose an alert that may never have been stored at all.
+- **A replayed signal no longer doubles a line in its Telegram message.** The
+  cycle's duplicate check only compared the last recorded event, so an entry
+  re-fired by the retry job *after* its own TP had been recorded was appended
+  a second time, along with a notice announcing the entry after the trade had
+  taken profit. Events now carry their `signal_id` and are matched against the
+  whole list.
+- **A trade card whose send timed out is no longer posted once per event.**
+  `TradeCardService` collapsed `SendOutcome.UNKNOWN` into "failed", so the DM
+  sat in the chat with nothing recorded and every subsequent TRADE event
+  posted another copy. The card is now recorded with a NULL `message_id`
+  (migration `f0ce07c22a2d`), which suppresses the re-post; the next status
+  change replaces it, leaving at most one orphan.
+- **A broadcast reply notice whose send timed out is no longer repeated.**
+  `reply_message` returned a bool, so a timeout counted as a failure and the
+  next dispatcher pass posted the same notice again. It now reports a
+  `SendOutcome`, and an unanswered reply counts as announced.
+- **The `accounts` upserts converge under concurrency.** `upsert_gateway`
+  (SYSTEM subscription) and the trade path's account upsert (TRADES consumer)
+  both read-then-inserted with no lock, so a worker that connected and
+  reported a trade at once could make one of them fail on the unique key; and
+  with both an exact-gateway row and a legacy NULL-gateway one present, an
+  unordered `.first()` could pick either and write the gateway onto the wrong
+  row. Both now order the exact-gateway row first and retry once on an
+  integrity error.
+- **`broker_settings` writes are a single upsert.** The read-then-write lost a
+  concurrent writer: two admin calls on one key both read "missing" and both
+  inserted, so one reported the setting as not applied. The statement sets
+  `updatedAt` itself, since the column's ORM `onupdate` hook does not run for
+  a conflict Postgres resolves.
+- **A cycle change that fails to persist is retried instead of lost — and
+  retried without publishing the signal again.** The write is the durable
+  record the Telegram body is re-rendered from, but a failure was logged and
+  swallowed while the fan-out marked the signal PUBLISHED, so the line was
+  missing for the rest of the trade with nothing to replay it from. It now
+  raises. The row records the fan-out's two halves separately, because only
+  one of them can be taken back: `status=PUBLISHED` once the workers have the
+  signal, `signals.broadcast_at` once the cycle write lands (migration
+  `125875cbf61f`, which backfills rows already PUBLISHED). A redelivery that
+  finds a published row with no `broadcast_at` retries **the cycle write
+  alone** — nothing goes to a worker twice. Attempts are deliberately not
+  spent either, so a database problem cannot mark FAILED a signal the workers
+  already executed.
+- **A `SIGNALS` envelope is no longer redelivered for ever.** One whose
+  handling keeps failing the same way is terminated at `error` after 720
+  deliveries — about an hour at the 5 s NAK delay, the same bound `TRADE`
+  reports already had. By then the failure is not transient and the alert is
+  far too stale to hand a worker.
+
+- **A database blip no longer hands a worker an empty configuration.** The
+  `WORKER_CONNECTED` handshake read the crypto settings and the strategy magic
+  map through calls that turn a failed read into "not set", then cached that
+  answer for 30s. A worker connecting during the blip got an empty
+  `strategy_magic_map` (which it keeps until it reconnects), and a crypto
+  worker was told its settings were not configured. Both reads now fail
+  loudly, are never cached when they fail, and the worker gets
+  `WORKER_CONNECTED_ERROR` with `reason: "broker settings unavailable"` so it
+  retries. Workers of either market may now receive that error.
+- **The reconnect replay no longer resends `FAILED` signals.** `retry_signals`
+  replayed every recent row regardless of status, including a redelivery the
+  block gate had marked `FAILED` — so a reconnecting worker could execute a
+  signal the gate stopped. Only `PUBLISHED` and `QUEUED` rows are replayed now,
+  and the query reads two columns instead of whole rows.
+- **The webhook secret is no longer stored in `signals.raw`.** Every persisted
+  payload kept its `token`, i.e. `WEBHOOK_SECRET`. New rows are written without
+  it, the retry job and the replay rebuild the payload without it, and the
+  migration `b7b5db860df2` strips it from existing rows (its downgrade is a
+  no-op: the secret is not restored). No wire contract changes.
+- **Startup and shutdown no longer wait on a throttled Telegram.** The
+  start/stop notices are capped at 3s. Unbounded, the startup notice kept the
+  webhook from serving and the shutdown notice could exhaust Docker's 10s stop
+  grace period, SIGKILLing the broker with deferred enqueues still in memory.
+  The broker service also gets `stop_grace_period: 30s`.
+
 ## [1.2.1] - 2026-11-07
 
 ### Fixed
@@ -1690,7 +2121,9 @@ First stable release of **Algo Trading Broker** — a high-performance, decentra
 - NATS token-based authentication shared between broker and workers.
 - `DOCS_ENABLED` toggle to hide Swagger UI / ReDoc / OpenAPI schema in production (default `false`).
 
-[Unreleased]: https://github.com/rockingrow/algo-trading-broker/compare/v1.1.2...HEAD
+[Unreleased]: https://github.com/rockingrow/algo-trading-broker/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/rockingrow/algo-trading-broker/compare/v1.4.0...v1.3.0
+[1.3.0]: https://github.com/rockingrow/algo-trading-broker/compare/v1.3.0...v1.2.1
 [1.1.2]: https://github.com/rockingrow/algo-trading-broker/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/rockingrow/algo-trading-broker/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/rockingrow/algo-trading-broker/compare/v1.0.7...v1.1.0

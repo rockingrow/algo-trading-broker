@@ -2,6 +2,7 @@
 app/handlers/account.py — /status and /unlink (protected router).
 
 Callback-data scheme:
+- stpos:{offset}   /status open-positions pagination
 - myacc:{offset}   /myaccounts pagination
 - swpg:{offset}    /switch pagination (table + picker move together)
 - swacc:{uuid}     /switch picker → make that account active
@@ -16,10 +17,9 @@ from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
-from app import emojis
-from app.constants import ACCOUNTS_PER_PAGE
+from app import emojis, paged_lists
 from app.presenters import messages
-from app.utils.pagination import paginate
+from app.utils.pagination import PagedList
 from app.utils.telegram import safe_edit_text
 from app.utils.timezone import offset_hours_from_payload
 from app.keyboards import inline
@@ -29,11 +29,28 @@ from app.services.menu import CommandMenu
 router = Router(name="account")
 
 
-def _offset_from(data: str) -> Optional[int]:
-  """Parse the ``{prefix}:{offset}`` tail of callback data, or None if it isn't
-  a number — a malformed callback is ignored rather than raising."""
-  raw = data.split(":", 1)[1] if ":" in data else ""
-  return int(raw) if raw.isdigit() else None
+def _offset_from(paged: PagedList, data: str) -> Optional[int]:
+  """The offset a nav button of *paged* asks for, or None if it is malformed."""
+  parsed = paged.parse(data)
+  return parsed[1] if parsed else None
+
+
+# ── /status ───────────────────────────────────────────────────────────
+
+
+async def _status_view(
+  account: dict[str, Any],
+  positions: Optional[dict[str, Any]],
+  broker_admin: BrokerClientAdmin,
+  offset: int,
+) -> tuple[str, Optional[InlineKeyboardMarkup]]:
+  tz_offset = offset_hours_from_payload(await broker_admin.get_notification_timezone())
+  paged = paged_lists.STATUS_POSITIONS
+  page = paged.page((positions or {}).get("data") or [], offset)
+  return (
+    messages.UserMessages.format_status(account, positions, tz_offset, page),
+    paged.keyboard(page),
+  )
 
 
 @router.message(Command("status"))
@@ -44,13 +61,34 @@ async def cmd_status(
   broker_admin: BrokerClientAdmin,
 ) -> None:
   positions = await broker.list_open_positions(message.from_user.id)
-  tz_offset = offset_hours_from_payload(await broker_admin.get_notification_timezone())
-  await message.answer(messages.UserMessages.format_status(account, positions, tz_offset))
+  text, kb = await _status_view(account, positions, broker_admin, 0)
+  await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("stpos:"))
+async def cb_status_page(
+  call: CallbackQuery,
+  account: dict[str, Any],
+  broker: BrokerClientUser,
+  broker_admin: BrokerClientAdmin,
+) -> None:
+  offset = _offset_from(paged_lists.STATUS_POSITIONS, call.data)
+  if offset is None:
+    await call.answer()
+    return
+  positions = await broker.list_open_positions(call.from_user.id)
+  if positions is None:
+    # Keep the page on screen, with its buttons, rather than overwrite it.
+    await call.answer("Failed to load data", show_alert=True)
+    return
+  text, kb = await _status_view(account, positions, broker_admin, offset)
+  await safe_edit_text(call.message, text, kb)
+  await call.answer()
 
 
 # ── /myaccounts — list all accounts linked to this Telegram user ──────
 # The broker returns every linked account in one response, so the page is
-# sliced here rather than requested — see utils.pagination.paginate.
+# sliced here rather than requested.
 
 
 async def _myaccounts_view(
@@ -59,10 +97,10 @@ async def _myaccounts_view(
   accounts = await broker.list_accounts(telegram_user_id)
   if accounts is None:
     return None, None
-  rows, page = paginate(accounts, ACCOUNTS_PER_PAGE, offset)
+  page = paged_lists.MY_ACCOUNTS.page(accounts, offset)
   return (
-    messages.UserMessages.format_accounts_list(rows, page, with_switch_hint=False),
-    inline.accounts_pagination(page),
+    messages.UserMessages.format_accounts_list(page, with_switch_hint=False),
+    paged_lists.MY_ACCOUNTS.keyboard(page),
   )
 
 
@@ -79,7 +117,7 @@ async def cmd_myaccounts(message: Message, broker: BrokerClientUser) -> None:
 
 @router.callback_query(F.data.startswith("myacc:"))
 async def cb_myaccounts_page(call: CallbackQuery, broker: BrokerClientUser) -> None:
-  offset = _offset_from(call.data)
+  offset = _offset_from(paged_lists.MY_ACCOUNTS, call.data)
   if offset is None:
     await call.answer()
     return
@@ -104,10 +142,10 @@ async def _switch_view(
   accounts = await broker.list_accounts(telegram_user_id)
   if accounts is None:
     return None, None
-  rows, page = paginate(accounts, ACCOUNTS_PER_PAGE, offset)
+  page = paged_lists.SWITCH_ACCOUNTS.page(accounts, offset)
   return (
-    messages.UserMessages.format_accounts_list(rows, page),
-    inline.linked_accounts_picker(rows, page),
+    messages.UserMessages.format_accounts_list(page),
+    inline.linked_accounts_picker(page),
   )
 
 
@@ -135,7 +173,7 @@ async def cmd_switch(message: Message, broker: BrokerClientUser) -> None:
 
 @router.callback_query(F.data.startswith("swpg:"))
 async def cb_switch_page(call: CallbackQuery, broker: BrokerClientUser) -> None:
-  offset = _offset_from(call.data)
+  offset = _offset_from(paged_lists.SWITCH_ACCOUNTS, call.data)
   if offset is None:
     await call.answer()
     return

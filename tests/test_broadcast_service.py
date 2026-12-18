@@ -33,13 +33,16 @@ from broker.constants import (
 )
 from broker.domain.broadcast_status import merge_status, status_for_action
 from broker.helpers import emoji_constants as em
+from broker.helpers.closed_body import is_closed_body
 from broker.interfaces import BroadcastCycleView
+from broker.interfaces.db_protocol import TelegramMessageCount
 from broker.schemas.account_schema import MarketTypeEnum
 from broker.schemas.core import (
   BroadcastAudienceEnum,
   BroadcastLogKindEnum,
   BroadcastLogStatusEnum,
   BroadcastStatusEnum,
+  BroadcastTelegramStateEnum,
   SignalActionEnum,
 )
 from broker.schemas.trade_event_schema import PositionEvent
@@ -53,10 +56,11 @@ from broker.schemas.webhook_schema import (
 from broker.services import broadcast_service as bs
 from broker.services.broadcast_service import (
   BroadcastDispatcher,
+  BroadcastRecordError,
   SignalBroadcastService,
   build_broadcast_event,
 )
-from broker.services.notification_service import EditOutcome
+from broker.services.notification_service import EditOutcome, SendOutcome
 
 
 @pytest.fixture(autouse=True)
@@ -79,6 +83,10 @@ class FakeBroadcastRepository:
     self.logs: list[SimpleNamespace] = []
     self.marked: list[uuid.UUID] = []
     self.fail_record = False
+    self.fail_close = False
+    self.fail_worker = False
+    self.closed_prices: list = []
+    self.close_calls: list[dict] = []
 
   # -- writers --
   def _append_log(self, cycle, kind, payload) -> None:
@@ -116,6 +124,8 @@ class FakeBroadcastRepository:
         status=incoming,
         events=[event],
         last_seq=0,
+        createdAt=datetime.now(timezone.utc),
+        cleaned_at=None,
       )
       self.cycles[key] = cycle
       self.by_id[cycle.id] = cycle
@@ -152,7 +162,11 @@ class FakeBroadcastRepository:
     latest_action=None,
     reject_reason=None,
     event_at=None,
+    closed_price=None,
   ):
+    if self.fail_worker:
+      raise RuntimeError("db down")
+    self.closed_prices.append(closed_price)
     cycle = self.cycles.get((symbol, strategy, signal_uxid))
     if cycle is None:
       return None
@@ -181,6 +195,73 @@ class FakeBroadcastRepository:
       },
     )
     return cycle
+
+  async def close_open_cycles(
+    self,
+    *,
+    event,
+    strategy=None,
+    symbol=None,
+    account_id=None,
+    market=None,
+    gateway=None,
+    single_cycle=False,
+  ):
+    self.close_calls.append(
+      dict(
+        event=event,
+        strategy=strategy,
+        symbol=symbol,
+        account_id=account_id,
+        market=market,
+        gateway=gateway,
+        single_cycle=single_cycle,
+      )
+    )
+    if self.fail_close:
+      raise RuntimeError("db down")
+
+    def same_account(worker):
+      return (
+        worker.account_id == account_id
+        and (market is None or worker.market == market)
+        and (not gateway or worker.gateway == gateway)
+      )
+
+    matched = []
+    for cycle in self.cycles.values():
+      if cycle.status not in (BroadcastStatusEnum.RUNNING, BroadcastStatusEnum.TP1):
+        continue
+      if strategy and cycle.strategy != strategy:
+        continue
+      if symbol and cycle.symbol != symbol:
+        continue
+      if account_id:
+        workers = list(self.workers.get(cycle.id, {}).values())
+        took_it = any(
+          same_account(w) and w.latest_status != TradeStatusEnum.REJECTED
+          for w in workers
+        )
+        held_by_other = any(
+          not same_account(w)
+          and w.latest_status
+          in (TradeStatusEnum.OPENED, TradeStatusEnum.PARTIALLY_CLOSED)
+          for w in workers
+        )
+        if not took_it or held_by_other:
+          continue
+      matched.append(cycle)
+    if single_cycle and len(matched) > 1:
+      return []
+    for cycle in matched:
+      cycle.events = list(cycle.events) + [dict(event)]
+      cycle.actions = f"{cycle.actions},FLAT"
+      cycle.latest_action = SignalActionEnum.FLAT
+      cycle.status = merge_status(
+        cycle.status, status_for_action(SignalActionEnum.FLAT)
+      )
+      self._append_log(cycle, BroadcastLogKindEnum.SIGNAL, event)
+    return matched
 
   # -- dispatcher side --
   async def claim_pending_logs(self, broadcast_message_id, *, max_attempts):
@@ -255,6 +336,7 @@ class FakeBroadcastRepository:
     delivered_seq=None,
     notified_event_count=None,
     last_error=None,
+    notice_message_ids=None,
   ):
     rows = self.chats.setdefault(broadcast_message_id, {})
     row = rows.get(chat_id)
@@ -266,12 +348,28 @@ class FakeBroadcastRepository:
         message=message,
         delivered_seq=delivered_seq or 0,
         notified_event_count=notified_event_count,
+        notice_message_ids=list(notice_message_ids or []),
+        telegram_state=(
+          BroadcastTelegramStateEnum.ON_TELEGRAM
+          if message_id
+          else BroadcastTelegramStateEnum.UNCONFIRMED
+          if delivered_seq
+          else BroadcastTelegramStateEnum.NOT_SENT
+        ),
+        collapsed_at=None,
         last_error=last_error,
       )
       return True
     row.audience = audience
     if message_id is not None:
       row.message_id = message_id
+      row.telegram_state = BroadcastTelegramStateEnum.ON_TELEGRAM
+    elif delivered_seq is not None and row.message_id is None:
+      row.telegram_state = BroadcastTelegramStateEnum.UNCONFIRMED
+    if message_id is not None or delivered_seq is not None:
+      row.collapsed_at = None
+    if notice_message_ids:
+      row.notice_message_ids = [*row.notice_message_ids, *notice_message_ids]
     if message is not None:
       row.message = message
     if delivered_seq is not None and delivered_seq > row.delivered_seq:
@@ -287,6 +385,106 @@ class FakeBroadcastRepository:
     self.marked.append(broadcast_message_id)
     return True
 
+  # -- expiry --
+  async def mark_chat_collapsed(
+    self,
+    broadcast_message_id,
+    *,
+    chat_id,
+    collapsed_at,
+    state,
+    message,
+    event_count,
+    delivered_seq,
+  ):
+    row = self.chats.get(broadcast_message_id, {}).get(chat_id)
+    if row is None:
+      return False
+    row.message = message
+    row.collapsed_at = collapsed_at
+    row.notified_event_count = max(row.notified_event_count or 0, event_count)
+    row.delivered_seq = max(row.delivered_seq or 0, delivered_seq)
+    if row.telegram_state != BroadcastTelegramStateEnum.CLEANED:
+      row.telegram_state = state
+    row.last_error = None
+    return True
+
+  async def mark_chat_message_gone(self, broadcast_message_id, *, chat_id):
+    row = self.chats.get(broadcast_message_id, {}).get(chat_id)
+    if row is None:
+      return False
+    row.message_id = None
+    if row.telegram_state != BroadcastTelegramStateEnum.CLEANED:
+      row.telegram_state = BroadcastTelegramStateEnum.GONE
+    return True
+
+  # -- clean runs --
+  async def mark_cycle_cleaning(self, broadcast_message_id, *, cleaned_at):
+    cycle = self.by_id.get(broadcast_message_id)
+    if cycle is None:
+      return False
+    if getattr(cycle, "cleaned_at", None) is None:
+      cycle.cleaned_at = cleaned_at
+    return True
+
+  async def list_expired_cycle_ids(self, *, now):
+    return [
+      cycle.id
+      for cycle in self.by_id.values()
+      if cycle.status == BroadcastStatusEnum.CLOSED
+      and getattr(cycle, "expires_at", None) is not None
+      and cycle.expires_at <= now
+      and any(_shows_in_full(row) for row in self.chats.get(cycle.id, {}).values())
+    ]
+
+  async def list_cycle_ids_to_collapse(
+    self, *, statuses, created_before=None, limit=None
+  ):
+    found = [
+      cycle.id
+      for cycle in self.by_id.values()
+      if cycle.status in statuses
+      and (created_before is None or cycle.createdAt <= created_before)
+      and any(_shows_in_full(row) for row in self.chats.get(cycle.id, {}).values())
+    ]
+    return found if limit is None else found[:limit]
+
+  async def count_full_messages(self):
+    counts = {}
+    for cycle in self.by_id.values():
+      rows = list(self.chats.get(cycle.id, {}).values())
+      messages = sum(_shows_in_full(row) for row in rows)
+      unconfirmed = sum(
+        row.telegram_state == BroadcastTelegramStateEnum.UNCONFIRMED for row in rows
+      )
+      if not messages and not unconfirmed:
+        continue
+      before = counts.get(cycle.status, TelegramMessageCount())
+      counts[cycle.status] = TelegramMessageCount(
+        trades=before.trades + bool(messages),
+        messages=before.messages + messages,
+        unconfirmed=before.unconfirmed + unconfirmed,
+      )
+    return counts
+
+
+def _shows_in_full(row) -> bool:
+  """A chat row a collapse may still cut down: public, posted, not collapsed.
+
+  Mirrors ``_chat_has_full_message`` in the repository (and
+  ``is_collapsible_chat`` in the domain): a private chat keeps the whole trade
+  for ever, so it is never listed and never counted.
+  """
+  return (
+    row.audience == BroadcastAudienceEnum.PUBLIC
+    and bool(row.message_id)
+    and row.telegram_state
+    not in (
+      BroadcastTelegramStateEnum.EXPIRED,
+      BroadcastTelegramStateEnum.CLEANED,
+    )
+  )
+
 
 class FakeTelegram:
   """Records sends and edits; ``edit_outcome`` drives the edit result."""
@@ -296,7 +494,7 @@ class FakeTelegram:
     edit_outcome: EditOutcome = EditOutcome.OK,
     send_ok: bool = True,
     enabled: bool = True,
-    reply_ok: bool = True,
+    reply_outcome: SendOutcome = SendOutcome.OK,
   ):
     self.sent: list[tuple[str, str]] = []
     self.edited: list[tuple[str, str, str]] = []
@@ -305,7 +503,7 @@ class FakeTelegram:
     self.edit_outcome = edit_outcome
     self.send_ok = send_ok
     self.enabled = enabled
-    self.reply_ok = reply_ok
+    self.reply_outcome = reply_outcome
     self._next_id = 100
 
   async def send_and_get_message_id(self, chat, text):
@@ -324,7 +522,7 @@ class FakeTelegram:
 
   async def reply_message(self, chat, reply_to_message_id, text):
     self.replied.append((chat.chat_id, reply_to_message_id, text))
-    return self.reply_ok
+    return self.reply_outcome
 
 
 class FakeListener:
@@ -359,12 +557,17 @@ class FakeSettingRepository:
 class FakeSignalRepository:
   """Only ``get_by_id`` matters here: it is how a TRADE event finds its cycle."""
 
-  def __init__(self, rows: dict | None = None):
+  def __init__(self, rows: dict | None = None, *, fail: bool = False):
     self.rows = rows if rows is not None else {}
     self.lookups: list[str] = []
+    self.raise_on_error: list[bool] = []
+    self.fail = fail
 
-  async def get_by_id(self, signal_id):
+  async def get_by_id(self, signal_id, *, raise_on_error=False):
     self.lookups.append(signal_id)
+    self.raise_on_error.append(raise_on_error)
+    if self.fail:
+      raise RuntimeError("db down")
     return self.rows.get(signal_id)
 
 
@@ -723,8 +926,8 @@ async def test_a_follow_up_replies_to_the_edited_message_in_every_audience():
   private_message_id = repo.chats[cycle.id]["-100"].message_id
   public_message_id = repo.chats[cycle.id]["-300"].message_id
   assert channel.replied == [
-    ("-100", private_message_id, f"[{em.TP1}TP1]\n{em.TP1} TP1"),
-    ("-300", public_message_id, f"[{em.TP1}TP1]\n{em.TP1} TP1"),
+    ("-100", private_message_id, f"{em.LONG}{em.TP1} LONG XAUUSD · H1 · TP1"),
+    ("-300", public_message_id, f"{em.LONG}{em.TP1} LONG XAUUSD · H1 · TP1"),
   ]
 
 
@@ -738,7 +941,7 @@ async def test_a_closing_action_is_announced_as_closed():
   await writer.broadcast(_payload(action=SignalActionEnum.TP2))
   await dispatcher.dispatch(cycle.id)
 
-  assert channel.replied[-1][2] == f"[{em.CYCLE_CLOSED}CLOSED]\n{em.TP2} TP2"
+  assert channel.replied[-1][2] == f"{em.LONG}{em.TP2} LONG XAUUSD · H1 · TP2"
 
 
 async def test_events_delivered_together_get_one_notice_each():
@@ -755,8 +958,8 @@ async def test_events_delivered_together_get_one_notice_each():
   await dispatcher.dispatch(cycle.id)
 
   assert [text for _, _, text in channel.replied] == [
-    f"[{em.TP1}TP1]\n{em.TP1} TP1",
-    f"[{em.CYCLE_CLOSED}CLOSED]\n{em.TP2} TP2",
+    f"{em.LONG}{em.TP1} LONG XAUUSD · H1 · TP1",
+    f"{em.LONG}{em.TP2} LONG XAUUSD · H1 · TP2",
   ]
 
 
@@ -793,7 +996,7 @@ async def test_a_redelivery_does_not_repeat_a_notice():
 
 async def test_a_failed_notice_is_retried_on_the_next_pass():
   writer, repo = _notice_writer()
-  channel = FakeTelegram(reply_ok=False)
+  channel = FakeTelegram(reply_outcome=SendOutcome.FAILED)
   dispatcher, _ = _dispatcher(repo, telegram=channel)
 
   await writer.broadcast(_payload())
@@ -803,11 +1006,161 @@ async def test_a_failed_notice_is_retried_on_the_next_pass():
   await dispatcher.dispatch(cycle.id)
 
   assert repo.chats[cycle.id]["-100"].notified_event_count == 1
-  channel.reply_ok = True
+  channel.reply_outcome = SendOutcome.OK
   await writer.record_execution(_trade_event())
   await dispatcher.dispatch(cycle.id)
-  assert [text for _, _, text in channel.replied][-1].endswith(f"{em.TP1} TP1")
+  assert [text for _, _, text in channel.replied][-1].endswith(" · TP1")
   assert repo.chats[cycle.id]["-100"].notified_event_count == 2
+
+
+class ReplyLimitedTelegram(FakeTelegram):
+  """Edits land; while ``limit_replies`` is on, a reply hits a 429 and opens
+  that chat's window, the way ``BroadcastNotifier`` does."""
+
+  def __init__(self):
+    super().__init__()
+    self.limit_replies = True
+    self.cooling: set[str] = set()
+
+  def cooldown_remaining(self, chat):
+    return 15.0 if chat.chat_id in self.cooling else 0.0
+
+  async def reply_message(self, chat, reply_to_message_id, text):
+    if self.limit_replies:
+      self.cooling.add(chat.chat_id)
+      return SendOutcome.FAILED
+    return await super().reply_message(chat, reply_to_message_id, text)
+
+  def window_closes(self):
+    self.limit_replies = False
+    self.cooling.clear()
+
+
+async def _cycle_with_a_rate_limited_notice(channel):
+  """TP1 edited into the message, its reply refused by a 429."""
+  writer, repo = _notice_writer()
+  dispatcher, _ = _dispatcher(repo, telegram=channel)
+  channel.limit_replies = False
+  await writer.broadcast(_payload())
+  cycle = _only_cycle(repo)
+  await dispatcher.dispatch(cycle.id)
+  channel.limit_replies = True
+  await writer.broadcast(_payload(action=SignalActionEnum.TP1))
+  await dispatcher.dispatch(cycle.id)
+  return repo, cycle
+
+
+async def test_a_notice_rate_limited_after_its_edit_is_retried_without_a_new_event():
+  """The edit landed and moved ``delivered_seq`` on, then the reply hit a 429.
+  The chat used to count as up to date from then on, so the notice waited for
+  an event that, after a close, never comes."""
+  channel = ReplyLimitedTelegram()
+  repo, cycle = await _cycle_with_a_rate_limited_notice(channel)
+
+  held = _latest_log(repo)
+  assert held.status == BroadcastLogStatusEnum.PENDING
+  assert held.attempts == 0
+  edits = len(channel.edited)
+  channel.window_closes()
+  dispatcher, _ = _dispatcher(repo, telegram=channel)
+  await dispatcher.dispatch(cycle.id)
+
+  assert [text for _, _, text in channel.replied][-1].endswith(" · TP1")
+  assert repo.chats[cycle.id]["-100"].notified_event_count == 2
+  # Only the notice is owed: the body already on screen is not edited again.
+  assert len(channel.edited) == edits
+  assert _latest_log(repo).status == BroadcastLogStatusEnum.DELIVERED
+
+
+async def test_a_chat_that_refuses_replies_does_not_fail_a_delivered_body():
+  """A refusal that is not a 429 (a closed topic, a bot without the right to
+  reply) does not hold the entry: it would run every event out of attempts
+  and mark a body that reached the chat as FAILED."""
+  writer, repo = _notice_writer()
+  channel = FakeTelegram(reply_outcome=SendOutcome.FAILED)
+  dispatcher, _ = _dispatcher(repo, telegram=channel)
+
+  await writer.broadcast(_payload())
+  cycle = _only_cycle(repo)
+  await dispatcher.dispatch(cycle.id)
+  await writer.broadcast(_payload(action=SignalActionEnum.TP1))
+  await dispatcher.dispatch(cycle.id)
+
+  assert _latest_log(repo).status == BroadcastLogStatusEnum.DELIVERED
+  assert repo.chats[cycle.id]["-100"].notified_event_count == 1
+
+
+async def test_a_refused_notice_is_not_retried_on_every_pass():
+  """A chat that refused a reply for a reason other than a 429 is not asked
+  again by passes that only retry *another* chat's rate-limited delivery."""
+  writer, repo = _notice_writer()
+  channel = CoolingTelegram()
+  dispatcher, _ = _dispatcher(repo, private=("-100", "-200"), telegram=channel)
+  await writer.broadcast(_payload())
+  cycle = _only_cycle(repo)
+  await dispatcher.dispatch(cycle.id)
+
+  channel.reply_outcome = SendOutcome.FAILED
+  await writer.broadcast(_payload(action=SignalActionEnum.TP1))
+  await dispatcher.dispatch(cycle.id)
+  assert repo.chats[cycle.id]["-100"].last_error == bs.NOTICE_REFUSED
+
+  # -200's next delivery hits a 429 and keeps the cycle's entry pending.
+  await writer.broadcast(_payload(action=SignalActionEnum.TP2))
+  repo.chats[cycle.id]["-100"].delivered_seq = cycle.last_seq
+  channel.cooling.add("-200")
+  replies = len(channel.replied)
+  await dispatcher.dispatch(cycle.id)
+  await dispatcher.dispatch(cycle.id)
+
+  assert len(channel.replied) == replies
+  assert _latest_log(repo).status == BroadcastLogStatusEnum.PENDING
+
+
+async def test_a_rate_limited_notice_is_marked_on_the_chat_row():
+  channel = ReplyLimitedTelegram()
+  repo, cycle = await _cycle_with_a_rate_limited_notice(channel)
+  assert repo.chats[cycle.id]["-100"].last_error == bs.NOTICE_RATE_LIMITED
+
+  channel.window_closes()
+  dispatcher, _ = _dispatcher(repo, telegram=channel)
+  await dispatcher.dispatch(cycle.id)
+  assert repo.chats[cycle.id]["-100"].last_error is None
+
+
+async def test_turning_notices_off_settles_an_owed_notice():
+  channel = ReplyLimitedTelegram()
+  repo, cycle = await _cycle_with_a_rate_limited_notice(channel)
+  replies = len(channel.replied)
+
+  channel.cooling.clear()
+  quiet, _ = _dispatcher(
+    repo, telegram=channel, settings_values={PRIVATE_REPLY_NOTIFY_KEY: "0"}
+  )
+  await quiet.dispatch(cycle.id)
+
+  assert len(channel.replied) == replies
+  assert repo.chats[cycle.id]["-100"].notified_event_count == 2
+  assert _latest_log(repo).status == BroadcastLogStatusEnum.DELIVERED
+
+
+async def test_a_notice_that_timed_out_is_not_posted_again():
+  """The request broke on the wire, so the notice is probably in the chat.
+  Counting it as announced is what stops the next pass posting a second copy —
+  the same trade-off a new send's UNKNOWN already takes."""
+  writer, repo = _notice_writer()
+  channel = FakeTelegram(reply_outcome=SendOutcome.UNKNOWN)
+  dispatcher, _ = _dispatcher(repo, telegram=channel)
+
+  await writer.broadcast(_payload())
+  cycle = _only_cycle(repo)
+  await dispatcher.dispatch(cycle.id)
+  await writer.broadcast(_payload(action=SignalActionEnum.TP1))
+  await dispatcher.dispatch(cycle.id)
+
+  # Both events counted as announced, and each notice was attempted once.
+  assert repo.chats[cycle.id]["-100"].notified_event_count == 2
+  assert len(channel.replied) == 1
 
 
 async def test_a_chat_from_before_notices_existed_is_caught_up_silently():
@@ -913,7 +1266,7 @@ async def test_closing_action_flips_the_cycle_to_closed():
   await dispatcher.dispatch(cycle.id)
 
   assert cycle.status == BroadcastStatusEnum.CLOSED
-  assert channel.edited[-1][2].startswith(f"[{em.CYCLE_CLOSED}CLOSED]")
+  assert channel.edited[-1][2].startswith(f"{em.LONG}{em.TP2} LONG XAUUSD · H1 · TP2")
 
 
 async def test_tp1_gives_the_cycle_its_own_status():
@@ -1071,11 +1424,18 @@ async def test_a_missing_cycle_clears_its_log_entries():
   assert repo.logs[0].status == BroadcastLogStatusEnum.DELIVERED
 
 
-async def test_unpersisted_cycle_records_nothing():
+async def test_a_write_that_does_not_land_raises_instead_of_being_swallowed():
+  """This write is the durable record: the Telegram body is re-rendered from
+  the stored events on every later edit, so a lost write left the message
+  wrong for the rest of the trade with nothing to replay it from. The signal
+  path lets it propagate and leans on JetStream redelivery."""
   repo = FakeBroadcastRepository()
   repo.fail_record = True
   writer, _ = _writer(repo)
-  await writer.broadcast(_payload())
+
+  with pytest.raises(BroadcastRecordError):
+    await writer.broadcast(_payload())
+
   assert repo.logs == []
 
 
@@ -1420,3 +1780,414 @@ def test_an_unrecognised_stored_status_is_read_as_running():
   """A bare string from a fake or a partially loaded row still merges."""
   assert merge_status("MYSTERY", BroadcastStatusEnum.TP1) == BroadcastStatusEnum.TP1
   assert merge_status("TP1", BroadcastStatusEnum.RUNNING) == BroadcastStatusEnum.TP1
+
+
+# ── Writer: operator FLAT ───────────────────────────────────────────
+
+_FLATTED_AT = datetime(2026, 1, 2, 3, 4, tzinfo=timezone.utc)
+
+
+async def _two_cycles_one_executed(writer):
+  """Two open cycles; only the first was executed by account ``12345678``."""
+  await writer.broadcast(_payload(uxid="AAAA000000000001"))
+  await writer.broadcast(_payload(uxid="BBBB000000000002", symbol="US30"))
+  await writer.record_execution(_trade_event())
+
+
+async def test_admin_flat_closes_every_open_cycle_in_scope():
+  writer, repo = _writer(
+    signals=FakeSignalRepository({"sig-1": _signal_row(uxid="AAAA000000000001")})
+  )
+  await _two_cycles_one_executed(writer)
+
+  closed = await writer.record_admin_flat(timestamp=_FLATTED_AT)
+
+  assert closed == 2
+  for cycle in repo.cycles.values():
+    assert cycle.status == BroadcastStatusEnum.CLOSED
+    flat = cycle.events[-1]
+    assert flat["action"] == "FLAT"
+    assert flat["source"] == bs.ADMIN_FLAT_SOURCE
+    assert flat["timestamp"] == _FLATTED_AT.isoformat()
+    assert flat["signal_id"] is None
+
+
+async def test_admin_flat_for_an_account_closes_only_cycles_it_executed():
+  writer, repo = _writer(
+    signals=FakeSignalRepository({"sig-1": _signal_row(uxid="AAAA000000000001")})
+  )
+  await _two_cycles_one_executed(writer)
+
+  closed = await writer.record_admin_flat(timestamp=_FLATTED_AT, account_id="12345678")
+
+  assert closed == 1
+  assert _cycle_of(repo, uxid="AAAA000000000001").status == BroadcastStatusEnum.CLOSED
+  untouched = _cycle_of(repo, uxid="BBBB000000000002", symbol="US30")
+  assert untouched.status == BroadcastStatusEnum.RUNNING
+  assert [e["action"] for e in untouched.events] == ["LONG"]
+
+
+async def test_admin_flat_narrows_by_strategy_and_symbol():
+  writer, repo = _writer()
+  await writer.broadcast(_payload(uxid="AAAA000000000001"))
+  await writer.broadcast(_payload(uxid="BBBB000000000002", symbol="US30"))
+
+  closed = await writer.record_admin_flat(
+    timestamp=_FLATTED_AT, strategy="strat", symbol="US30"
+  )
+
+  assert closed == 1
+  assert repo.close_calls[-1]["strategy"] == "strat"
+  assert repo.close_calls[-1]["symbol"] == "US30"
+  assert _cycle_of(repo, uxid="AAAA000000000001").status == BroadcastStatusEnum.RUNNING
+
+
+async def test_admin_flat_leaves_a_closed_cycle_alone():
+  """A second FLAT, or one after the strategy's own exit, adds no line."""
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  await writer.broadcast(_payload(action=SignalActionEnum.SL))
+  cycle = _cycle_of(repo)
+  events_before = list(cycle.events)
+
+  assert await writer.record_admin_flat(timestamp=_FLATTED_AT) == 0
+  assert cycle.events == events_before
+
+
+async def test_admin_flat_closes_a_cycle_past_tp1():
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  await writer.broadcast(_payload(action=SignalActionEnum.TP1))
+
+  assert await writer.record_admin_flat(timestamp=_FLATTED_AT) == 1
+  assert _cycle_of(repo).status == BroadcastStatusEnum.CLOSED
+
+
+async def test_admin_flat_records_nothing_while_telegram_is_off(monkeypatch):
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  monkeypatch.setattr(bs.settings.telegram, "ENABLED", False)
+
+  assert await writer.record_admin_flat(timestamp=_FLATTED_AT) == 0
+  assert repo.close_calls == []
+
+
+async def test_admin_flat_swallows_a_repository_failure():
+  """The FLAT already reached the workers; the operator must not see a 500."""
+  writer, repo = _writer()
+  repo.fail_close = True
+
+  assert await writer.record_admin_flat(timestamp=_FLATTED_AT) == 0
+
+
+async def test_admin_flat_edits_the_header_and_announces_the_close():
+  writer, repo = _notice_writer()
+  dispatcher, channel = _dispatcher(repo, private=("-100",), public="-300")
+  await writer.broadcast(_payload())
+  cycle = _only_cycle(repo)
+  await dispatcher.dispatch(cycle.id)
+
+  await writer.record_admin_flat(timestamp=_FLATTED_AT)
+  await dispatcher.dispatch(cycle.id)
+
+  # Both audiences: the public header is the same cycle status.
+  assert {chat_id for chat_id, _, _ in channel.edited} == {"-100", "-300"}
+  for _, _, body in channel.edited:
+    assert is_closed_body(body)
+    assert em.CYCLE_RUNNING not in body.splitlines()[0]
+  assert sorted(chat_id for chat_id, _, _ in channel.replied) == ["-100", "-300"]
+  assert all("FLAT" in body for _, _, body in channel.replied)
+
+
+def _uxid_signals(**uxid_by_signal_id):
+  """Signal rows resolving each ``signal_id`` to its own cycle."""
+  return FakeSignalRepository(
+    {
+      signal_id: _signal_row(uxid=uxid, symbol=symbol)
+      for signal_id, (uxid, symbol) in uxid_by_signal_id.items()
+    }
+  )
+
+
+async def test_admin_flat_skips_a_cycle_the_account_only_rejected():
+  """A REJECTED worker never held the position, so its FLAT closes nothing."""
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  await writer.record_execution(_trade_event(status="REJECTED"))
+
+  assert (
+    await writer.record_admin_flat(timestamp=_FLATTED_AT, account_id="12345678") == 0
+  )
+  assert _cycle_of(repo).status == BroadcastStatusEnum.RUNNING
+
+
+async def test_admin_flat_skips_a_cycle_another_account_still_holds():
+  """One subscriber's /flat must not close a header everyone reads."""
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  await writer.record_execution(_trade_event())
+  await writer.record_execution(_trade_event(account_id="87654321", ref_id="r2"))
+
+  assert (
+    await writer.record_admin_flat(timestamp=_FLATTED_AT, account_id="12345678") == 0
+  )
+  assert _cycle_of(repo).status == BroadcastStatusEnum.RUNNING
+
+  # Once the other account is out too, the same FLAT closes it.
+  await writer.record_execution(
+    _trade_event(account_id="87654321", ref_id="r2", status="TERMINAL_CLOSED")
+  )
+  assert (
+    await writer.record_admin_flat(timestamp=_FLATTED_AT, account_id="12345678") == 1
+  )
+
+
+async def test_admin_flat_matches_the_account_on_its_gateway():
+  """An account id reused on another gateway is a different account."""
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  await writer.record_execution(_trade_event())  # FOREX / MT5
+
+  assert (
+    await writer.record_admin_flat(
+      timestamp=_FLATTED_AT,
+      account_id="12345678",
+      market=MarketTypeEnum.CRYPTO,
+      gateway="BINANCE",
+    )
+    == 0
+  )
+  assert (
+    await writer.record_admin_flat(
+      timestamp=_FLATTED_AT,
+      account_id="12345678",
+      market=MarketTypeEnum.FOREX,
+      gateway="MT5",
+    )
+    == 1
+  )
+
+
+async def test_single_cycle_flat_closes_nothing_when_the_cycle_is_ambiguous():
+  """Exit closes one position; with two live cycles it cannot tell which."""
+  writer, repo = _writer(
+    signals=_uxid_signals(
+      **{
+        "sig-1": ("AAAA000000000001", "XAUUSD"),
+        "sig-2": ("BBBB000000000002", "XAUUSD"),
+      }
+    )
+  )
+  await writer.broadcast(_payload(uxid="AAAA000000000001"))
+  await writer.broadcast(_payload(uxid="BBBB000000000002"))
+  await writer.record_execution(_trade_event())
+  await writer.record_execution(_trade_event(signal_id="sig-2", ref_id="r2"))
+
+  closed = await writer.record_admin_flat(
+    timestamp=_FLATTED_AT,
+    strategy="strat",
+    symbol="XAUUSD",
+    account_id="12345678",
+    single_cycle=True,
+  )
+
+  assert closed == 0
+  assert all(c.status == BroadcastStatusEnum.RUNNING for c in repo.cycles.values())
+
+
+async def test_single_cycle_flat_closes_the_only_matching_cycle():
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  await writer.record_execution(_trade_event())
+
+  closed = await writer.record_admin_flat(
+    timestamp=_FLATTED_AT,
+    strategy="strat",
+    symbol="XAUUSD",
+    account_id="12345678",
+    single_cycle=True,
+  )
+
+  assert closed == 1
+  assert repo.close_calls[-1]["single_cycle"] is True
+
+
+# ── Writer: a lost worker write is a retry, not an ack ─────────────
+
+
+async def test_record_execution_reads_the_signal_strictly():
+  signals = FakeSignalRepository({"sig-1": _signal_row()})
+  writer, repo = _writer(signals=signals)
+  await writer.broadcast(_payload())
+
+  await writer.record_execution(_trade_event())
+
+  # "Could not look" must not read as "no such signal": that is how a closing
+  # report used to be dropped with the account left showing OPENED.
+  assert signals.raise_on_error == [True]
+
+
+async def test_record_execution_raises_when_the_signal_lookup_fails():
+  writer, _ = _writer(signals=FakeSignalRepository(fail=True))
+
+  with pytest.raises(BroadcastRecordError):
+    await writer.record_execution(_trade_event())
+
+
+async def test_record_execution_raises_when_the_worker_write_fails():
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  repo.fail_worker = True
+
+  with pytest.raises(BroadcastRecordError):
+    await writer.record_execution(_trade_event(status="TERMINAL_CLOSED"))
+
+
+async def test_record_execution_passes_the_close_price_through():
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+
+  await writer.record_execution(
+    _trade_event(status="SL", event="UPDATED", closed_price=95.5)
+  )
+
+  assert repo.closed_prices == [95.5]
+
+
+# ── Dispatcher: Telegram rate limits ───────────────────────────────
+
+
+class CoolingTelegram(FakeTelegram):
+  """A notifier with per-chat 429 windows, like the real one.
+
+  ``rate_limit_on_edit`` names the chats whose first edit opens a window;
+  inside a window every edit is refused without being recorded as sent.
+  """
+
+  def __init__(
+    self,
+    *,
+    rate_limit_on_edit=(),
+    cooling=(),
+    edit_outcome: EditOutcome = EditOutcome.OK,
+  ):
+    super().__init__(edit_outcome=edit_outcome)
+    self.rate_limit_on_edit = set(rate_limit_on_edit)
+    self.cooling = set(cooling)
+    self.calls: list[str] = []
+
+  def cooldown_remaining(self, chat):
+    return 15.0 if chat.chat_id in self.cooling else 0.0
+
+  async def edit_message(self, chat, message_id, text):
+    self.calls.append(chat.chat_id)
+    if chat.chat_id in self.cooling:
+      return EditOutcome.FAILED
+    if chat.chat_id in self.rate_limit_on_edit:
+      self.cooling.add(chat.chat_id)
+      return EditOutcome.FAILED
+    return await super().edit_message(chat, message_id, text)
+
+
+async def _cycle_with_messages(chats=("-100", "-200")):
+  """A recorded cycle already posted to *chats*, with one pending change."""
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  cycle = _only_cycle(repo)
+  dispatcher, _ = _dispatcher(repo, private=chats)
+  await dispatcher.dispatch(cycle.id)
+  await writer.broadcast(_payload(action=SignalActionEnum.TP1))
+  return repo, cycle
+
+
+def _latest_log(repo):
+  return max(repo.logs, key=lambda entry: entry.seq)
+
+
+async def test_a_rate_limited_pass_spends_no_attempt():
+  repo, cycle = await _cycle_with_messages()
+  telegram = CoolingTelegram(rate_limit_on_edit={"-100"})
+  dispatcher, _ = _dispatcher(repo, private=("-100", "-200"), telegram=telegram)
+
+  await dispatcher.dispatch(cycle.id)
+
+  # The 429 on -100 is Telegram saying "later": the entry goes back to
+  # PENDING with its attempt rolled back, while -200 was delivered.
+  latest = _latest_log(repo)
+  assert latest.status == BroadcastLogStatusEnum.PENDING
+  assert latest.attempts == 0
+  assert latest.last_error == "rate limited"
+  assert [chat for chat, _, _ in telegram.edited] == ["-200"]
+
+
+async def test_a_429_in_one_chat_does_not_hold_back_the_others():
+  repo, cycle = await _cycle_with_messages()
+  telegram = CoolingTelegram(cooling={"-100"})
+  dispatcher, _ = _dispatcher(repo, private=("-100", "-200"), telegram=telegram)
+
+  await dispatcher.dispatch(cycle.id)
+
+  assert [chat for chat, _, _ in telegram.edited] == ["-200"]
+  assert repo.chats[cycle.id]["-200"].delivered_seq == cycle.last_seq
+  assert repo.chats[cycle.id]["-100"].delivered_seq < cycle.last_seq
+
+
+async def test_a_rate_limit_does_not_hide_a_real_failure():
+  """A chat that fails for another reason (the bot was removed from it) must
+  still spend the attempt, or the entry is retried for ever and never FAILED."""
+  repo, cycle = await _cycle_with_messages()
+  telegram = CoolingTelegram(cooling={"-100"}, edit_outcome=EditOutcome.FAILED)
+  dispatcher, _ = _dispatcher(repo, private=("-100", "-200"), telegram=telegram)
+
+  await dispatcher.dispatch(cycle.id)
+
+  latest = _latest_log(repo)
+  assert latest.attempts == 1
+  assert latest.last_error == "delivery failed"
+
+
+async def test_a_failure_without_a_rate_limit_still_spends_the_attempt():
+  repo, cycle = await _cycle_with_messages()
+  telegram = CoolingTelegram(edit_outcome=EditOutcome.FAILED)
+  dispatcher, _ = _dispatcher(repo, private=("-100", "-200"), telegram=telegram)
+
+  await dispatcher.dispatch(cycle.id)
+
+  latest = _latest_log(repo)
+  assert latest.status == BroadcastLogStatusEnum.PENDING
+  assert latest.attempts == 1
+  assert latest.last_error == "delivery failed"
+
+
+async def test_a_chat_inside_its_window_logs_its_misses_at_debug(monkeypatch):
+  """The notifier refuses a cooling chat without reaching Telegram, so each
+  refused call is expected: a WARNING per call and per pass buried the real
+  failures in production."""
+  repo, cycle = await _cycle_with_messages()
+  telegram = CoolingTelegram(cooling={"-100"})
+  dispatcher, _ = _dispatcher(repo, private=("-100", "-200"), telegram=telegram)
+  levels: list[tuple[int, str]] = []
+  monkeypatch.setattr(
+    bs.log, "log", lambda level, message, *args: levels.append((level, message))
+  )
+
+  await dispatcher.dispatch(cycle.id)
+
+  assert levels and all(level == bs.logging.DEBUG for level, _ in levels)
+
+
+async def test_a_real_miss_is_still_a_warning(monkeypatch):
+  repo, cycle = await _cycle_with_messages()
+  telegram = CoolingTelegram(edit_outcome=EditOutcome.FAILED)
+  dispatcher, _ = _dispatcher(repo, private=("-100",), telegram=telegram)
+  levels: list[int] = []
+  monkeypatch.setattr(bs.log, "log", lambda level, *args: levels.append(level))
+
+  await dispatcher.dispatch(cycle.id)
+
+  assert levels == [bs.logging.WARNING]
+
+
+def test_the_dispatcher_gives_an_event_ten_attempts():
+  dispatcher, _ = _dispatcher(FakeBroadcastRepository())
+  assert dispatcher._max_attempts == 10
