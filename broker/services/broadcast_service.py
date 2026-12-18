@@ -55,7 +55,7 @@ their 1024-character captions and use media edits for replacement charts.
 
 **A closed cycle's message does not keep the whole trade.** The transaction
 that closes a cycle stamps it with ``expires_at`` (unless the feature is
-switched off) and the body is cut down to four lines; once the deadline has
+switched off) and the body is cut down to three lines; once the deadline has
 passed the dispatcher posts nothing new for the cycle — no message, no reply
 notice, though a message still there is edited, so it cannot keep showing the
 trade as live — and ``BroadcastExpiryJob`` has it **collapse** the message in

@@ -148,6 +148,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A broadcast message and its reply notices open with a headline that reads
+  while scrolling.** `[⏳RUNNING]` / `[🎯TP1]` / `[🏁CLOSED]` plus a separate
+  `🟩 LONG XAGUSD (M15)` line told a reader neither the direction nor how a
+  trade ended without opening the message. Both now sit on one line, in a
+  fixed place, and the reply notice carries the same line so a phone's
+  notification names the symbol and the direction too:
+  `🟩⏳ LONG XAGUSD · M15`, `🟥🎯 SHORT BTCUSD · H1 · TP1`,
+  `🟩✅ LONG XAGUSD · M15 · TP2`, `🟥❌ SHORT EURUSD · M5 · SL`.
+  - The first glyph is the direction (🟩 / 🟥, 📡 for a cycle with no recorded
+    entry); the second is how far the trade got. The outcome never reuses the
+    direction's colours, so a green square means "long", not "won".
+  - A stop-out after a `TP1` fill reads `⚖️ … · TP1 → SL` instead of a bare ❌:
+    part of the trade was banked. ⚖️ is its own glyph, so it is not mistaken for
+    the strategy's `R_SL` (🛡️).
+  - `TP` / `TP2` are drawn ✅ (was 🚀) and `SL` ❌ (was ⭕, which sat next to the
+    🟥 of a short) in the Actions list, the bot's trade card and every notice.
+    QTE keeps its own copy of the glyph table and still sends the old ones.
+  - The three-line closed body loses its `[CLOSED]` line and its `—` placeholders
+    for levels the producer never sent.
+  - **A closed trade is no longer wrapped in `<pre>`.** Telegram draws that box
+    as a quote with a copy button. The closed body, the closing reply notice and
+    the collapsed `[CLOSED]Signal: <id>` line go out as plain text; a running
+    message, a `TP1` notice and a closed message that still carries its full
+    history keep the box (the worker table needs the monospace). A message
+    already in a chat changes the next time the broker edits it. Outside a box
+    Telegram links anything that looks like a domain, so a symbol such as
+    `US30.cash` is wrapped in `<code>` there; a message with a chart sends each
+    line as its own paragraph block.
+  - The collapsed line itself is unchanged: the bot reads it back as an id and
+    the Telegram probe pins its exact text. The owner's trade card in the bot
+    keeps its own `[STATUS]` bracket.
+
 - **The broadcast's Workers table now says *how* each account left the trade.**
   Its one `Status` column carried the worker's broker-side status
   (`OPENED` / `PARTIALLY_CLOSED` / `CLOSED` / `FLAT` / `REJECTED`), so five

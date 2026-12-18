@@ -39,6 +39,7 @@ from broker.domain.broadcast_expiry import (
   is_expiry_enabled,
   resolve_ttl_seconds,
 )
+from broker.helpers import emoji_constants as em
 from broker.helpers.message_formatter import (
   format_broadcast_caption,
   format_broadcast_message,
@@ -185,13 +186,12 @@ _ENTRY = {
 }
 
 
-def test_closed_body_is_the_four_compact_lines():
+def test_closed_body_is_the_three_compact_lines():
   record = _record([_ENTRY, {"action": "TP2", "price": 44.233}])
 
   assert format_broadcast_message(record) == (
-    "[CLOSED] TP2\n"
-    "XAGUSD · M15 · LONG\n"
-    "Entry 42.407 | SL 41.488 | TP — | TP1 — | TP2 44.233\n"
+    f"{em.LONG}{em.TP2} LONG XAGUSD · M15 · TP2\n"
+    "Entry 42.407 | SL 41.488 | TP2 44.233\n"
     "Signal: 9F2C4B7E18A3D605"
   )
 
@@ -223,7 +223,7 @@ def test_the_compact_body_can_be_turned_off_for_a_lookup():
   body = format_broadcast_message(record, compact_closed=False)
 
   assert body != format_broadcast_message(record)
-  assert "LONG XAGUSD (M15)" in body
+  assert "LONG XAGUSD · M15 · TP2" in body
   assert "Quantity: 0.5" in body
   assert "Actions:" in body
   assert "Signal: 9F2C4B7E18A3D605" in body
@@ -233,21 +233,24 @@ def test_a_single_target_trade_shows_its_tp():
   entry = {**_ENTRY, "action": "SHORT", "tp2": None, "tp": 40.1, "sl": 43.0}
   body = format_broadcast_message(_record([entry, {"action": "TP"}]))
 
-  assert body.splitlines()[:3] == [
-    "[CLOSED] TP",
-    "XAGUSD · M15 · SHORT",
-    "Entry 42.407 | SL 43 | TP 40.1 | TP1 — | TP2 —",
+  assert body.splitlines()[:2] == [
+    f"{em.SHORT}{em.TP} SHORT XAGUSD · M15 · TP",
+    "Entry 42.407 | SL 43 | TP 40.1",
   ]
 
 
 def test_the_last_closing_action_names_the_close():
   events = [_ENTRY, {"action": "TP1"}, {"action": "FLAT"}, {"action": "R_SL"}]
-  assert format_broadcast_message(_record(events)).startswith("[CLOSED] R_SL\n")
+  assert format_broadcast_message(_record(events)).startswith(
+    f"{em.LONG}{em.R_SL} LONG XAGUSD · M15 · R_SL\n"
+  )
 
 
 def test_a_late_partial_does_not_rename_the_close():
   events = [_ENTRY, {"action": "SL"}, {"action": "TP1"}]
-  assert format_broadcast_message(_record(events)).startswith("[CLOSED] SL\n")
+  assert format_broadcast_message(_record(events)).startswith(
+    f"{em.LONG}{em.SL} LONG XAGUSD · M15 · SL\n"
+  )
 
 
 def test_levels_come_from_the_entry_not_from_the_close():
@@ -270,7 +273,7 @@ def test_producer_text_is_escaped():
   body = format_broadcast_message(
     _record([_ENTRY, {"action": "TP2"}], symbol="A<B", signal_uxid="x&y")
   )
-  assert "A&lt;B · M15 · LONG" in body
+  assert "LONG A&lt;B · M15 · TP2" in body
   assert "Signal: x&amp;y" in body
 
 
@@ -288,14 +291,16 @@ def test_a_record_without_the_column_keeps_the_full_body():
 def test_an_open_cycle_keeps_the_full_body_whatever_its_deadline():
   record = _record([_ENTRY], status=BroadcastStatusEnum.RUNNING)
   body = format_broadcast_message(record)
-  assert "RUNNING" in body
+  assert body.startswith(f"{em.LONG}{em.CYCLE_RUNNING} LONG XAGUSD · M15\n")
   assert "Entry 42.407 |" not in body
 
 
 def test_a_cycle_whose_events_closed_it_renders_compact():
   """The body folds the status from the events, like the reply notices do."""
   record = _record([_ENTRY, {"action": "SL"}], status=BroadcastStatusEnum.RUNNING)
-  assert format_broadcast_message(record).startswith("[CLOSED] SL\n")
+  assert format_broadcast_message(record).startswith(
+    f"{em.LONG}{em.SL} LONG XAGUSD · M15 · SL\n"
+  )
 
 
 def test_the_caption_of_a_photo_message_is_the_same_body():
@@ -896,9 +901,8 @@ async def test_the_close_edits_the_message_to_the_compact_body(repo):
     (
       "-100",
       "101",
-      "[CLOSED] TP2\n"
-      "XAGUSD · M15 · LONG\n"
-      "Entry 42.407 | SL 41.488 | TP — | TP1 — | TP2 44.233\n"
+      f"{em.LONG}{em.TP2} LONG XAGUSD · M15 · TP2\n"
+      "Entry 42.407 | SL 41.488 | TP2 44.233\n"
       "Signal: 9F2C4B7E18A3D605",
     )
   ]
@@ -946,7 +950,7 @@ async def test_a_close_that_had_not_landed_by_the_deadline_is_still_edited_in(re
   """Or the message would keep saying RUNNING, for good.
 
   In the channel the detail has expired by then, so what lands there is the
-  collapsed line rather than the four-line closed body: the next midnight would
+  collapsed line rather than the three-line closed body: the next midnight would
   cut it down to that anyway, and either way the message stops showing the
   trade as live. The private chat gets the close itself — it is never
   collapsed, by this delivery or by the nightly job.
@@ -1074,7 +1078,9 @@ async def test_a_chat_that_never_had_the_message_still_gets_the_closed_body(repo
   await dispatcher.dispatch(cycle.id)
 
   assert [chat for chat, _ in telegram.sent] == ["-100", "-200"]
-  assert telegram.sent[-1][1].startswith("[CLOSED] FLAT\n")
+  assert telegram.sent[-1][1].startswith(
+    f"{em.LONG}{em.FLAT} LONG XAGUSD · M15 · FLAT\n"
+  )
 
 
 async def test_a_reopened_cycle_gets_a_new_message(repo):
@@ -1086,7 +1092,7 @@ async def test_a_reopened_cycle_gets_a_new_message(repo):
   await dispatcher.dispatch(cycle.id)
 
   assert len(telegram.sent) == 2
-  assert "RUNNING" in telegram.sent[-1][1]
+  assert telegram.sent[-1][1].startswith(f"{em.LONG}{em.CYCLE_RUNNING} LONG")
   chat = repo.chats[cycle.id]["-100"]
   assert chat.message_id == "102"
   assert chat.collapsed_at is None
@@ -1103,7 +1109,7 @@ async def test_a_trade_reopened_and_closed_again_before_delivery_is_posted(repo)
   await dispatcher.dispatch(cycle.id)
 
   assert len(telegram.sent) == 2
-  assert telegram.sent[-1][1].startswith("[CLOSED] SL\n")
+  assert telegram.sent[-1][1].startswith(f"{em.LONG}{em.SL} LONG XAGUSD · M15 · SL\n")
   assert repo.chats[cycle.id]["-100"].message_id == "102"
 
 
@@ -1128,7 +1134,7 @@ async def test_the_close_is_posted_after_a_repost_telegram_never_answered(repo):
   await dispatcher.dispatch(cycle.id)
 
   assert len(telegram.sent) == 3
-  assert telegram.sent[-1][1].startswith("[CLOSED] SL\n")
+  assert telegram.sent[-1][1].startswith(f"{em.LONG}{em.SL} LONG XAGUSD · M15 · SL\n")
 
 
 async def test_a_reopen_the_chat_has_already_seen_does_not_bring_it_back(repo):
@@ -1164,7 +1170,7 @@ async def test_a_trade_reopened_while_silenced_is_posted_once_unsilenced(repo):
   await dispatcher.sweep()
 
   assert len(telegram.sent) == 2
-  assert "RUNNING" in telegram.sent[-1][1]
+  assert telegram.sent[-1][1].startswith(f"{em.LONG}{em.CYCLE_RUNNING} LONG")
 
 
 async def test_a_deleted_chat_owes_nothing_while_silenced(repo):
@@ -1450,7 +1456,7 @@ async def test_a_reopened_cycle_has_its_full_body_edited_back_in(repo):
 
   assert telegram.sent == [("-100", telegram.sent[0][1])]
   assert len(telegram.edited) == 1
-  assert "RUNNING" in telegram.edited[-1][2]
+  assert telegram.edited[-1][2].startswith(f"{em.LONG}{em.CYCLE_RUNNING} LONG")
   chat = repo.chats[cycle.id]["-100"]
   assert chat.message_id == "101"
   assert chat.collapsed_at is None

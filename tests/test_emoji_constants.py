@@ -40,5 +40,10 @@ def test_a_win_and_a_stop_out_are_told_apart_without_reading_the_label():
   assert em.SL == "\u274c"
 
 
+def test_a_stop_after_a_partial_take_profit_has_its_own_glyph():
+  """It is not the bare cross of a lost trade, and not the R_SL shield."""
+  assert em.PARTIAL_STOP not in (em.SL, em.R_SL, em.TP, em.TP2, em.TP1, em.FLAT)
+
+
 def test_the_two_entry_icons_are_told_apart():
   assert em.LONG != em.SHORT

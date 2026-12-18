@@ -18,6 +18,9 @@ TP2: str = emoji.emojize(":check_mark_button:")  # ✅
 # A single-target trade's one target: the same full exit as TP2, the same glyph.
 TP: str = emoji.emojize(":check_mark_button:")  # ✅
 R_SL: str = emoji.emojize(":shield:")  # 🛡️
+# A stop-out that followed a TP1 fill: part of the trade was banked, so it is
+# neither a clean win nor the bare cross of a trade that gave nothing back.
+PARTIAL_STOP: str = emoji.emojize(":balance_scale:")  # ⚖️
 SL: str = emoji.emojize(":cross_mark:")  # ❌
 FLAT: str = emoji.emojize(":white_flag:")  # 🏳️
 DEFAULT_SIGNAL: str = emoji.emojize(":satellite_antenna:")  # 📡

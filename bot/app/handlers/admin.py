@@ -1418,7 +1418,7 @@ async def cmd_public_reply_notify(
 
 
 # ── /admin_closed_expiry, /admin_closed_ttl ─────────────────────────
-# A trade that closes has its broadcast message cut down to four lines and, once
+# A trade that closes has its broadcast message cut down to three lines and, once
 # its time to live has passed, edited down to a single line by a nightly job
 # (see broker/services/broadcast_expiry_job.py). One command switches that on or
 # off (default on), the other sets the time to live in seconds (3 days by
