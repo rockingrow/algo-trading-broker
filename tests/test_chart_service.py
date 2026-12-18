@@ -31,6 +31,8 @@ from broker.constants import (
   PUBLIC_BROADCAST_CHAT_IDS_KEY,
   SILENT_SIGNAL,
 )
+from broker.helpers import emoji_constants as em
+from broker.helpers.closed_body import is_closed_body
 from broker.helpers.message_formatter import (
   TELEGRAM_CAPTION_LIMIT,
   format_broadcast_caption,
@@ -473,7 +475,7 @@ async def test_an_early_exit_waits_for_closed_in_private_and_public_chats(tmp_pa
   for chat, message_id, picture, caption in channel.rich_edits:
     assert message_id == original_ids[chat]
     assert picture == EXIT_IMAGE
-    assert "CLOSED" in caption and "R_SL" in caption
+    assert is_closed_body(caption) and "R_SL" in caption
   assert len(channel.rich_sent) == 2
 
 
@@ -491,7 +493,7 @@ async def test_exit_before_first_message_does_not_advertise_an_open_trade_as_clo
   await writer.broadcast(_payload(action=SignalActionEnum.TP2))
   await dispatcher.dispatch(cycle.id)
   [(_, _, image, caption)] = channel.rich_edits
-  assert image == EXIT_IMAGE and "CLOSED" in caption
+  assert image == EXIT_IMAGE and is_closed_body(caption)
 
 
 @pytest.mark.parametrize("early", [True, False])
@@ -553,7 +555,7 @@ async def test_worker_close_uses_its_own_action_time_and_price(
   assert [edit[2] for edit in channel.rich_edits] == [ENTRY_IMAGE] * 2 + [corrected] * 2
   for _, _, image, caption in channel.rich_edits[-2:]:
     assert image == corrected
-    assert "CLOSED" in caption and actual in caption
+    assert is_closed_body(caption) and actual in caption
   await consumer.stop()
 
 
@@ -593,7 +595,7 @@ async def test_refuse_incorrect_redraw_and_keep_closed_caption(tmp_path, mismatc
   await _drain(consumer)
   assert len(replies) == 1
   assert [edit[2] for edit in channel.rich_edits] == [ENTRY_IMAGE]
-  assert "CLOSED" in channel.rich_edits[-1][-1]
+  assert is_closed_body(channel.rich_edits[-1][-1])
   assert len(list(tmp_path.glob("*.png"))) == 2
   await consumer.stop()
 
@@ -610,7 +612,7 @@ async def test_missing_worker_price_never_substitutes_an_inferred_result(tmp_pat
   await dispatcher.dispatch(cycle.id)
   assert await _attach(dispatcher) is True
   assert [edit[2] for edit in channel.rich_edits] == [ENTRY_IMAGE]
-  assert "CLOSED" in channel.rich_edits[-1][-1]
+  assert is_closed_body(channel.rich_edits[-1][-1])
 
 
 async def test_timed_out_redraw_rechecks_the_close_before_retry(tmp_path):
@@ -1052,7 +1054,10 @@ async def test_rich_blocks_preserve_boxes_and_show_literal_data(telegram_request
   text = "A &amp; B\n</pre>\n<pre>Worker  &lt;one&gt;\n" + "x" * 1050
   await notifier.send_rich_message(target, ENTRY_IMAGE, text)
   await notifier.edit_message(
-    target, "901", "[CLOSED] TP2\nA &amp; B", image_png=EXIT_IMAGE
+    target,
+    "901",
+    f"{em.LONG}{em.TP2} LONG <code>A.b</code> &amp; B · M15 · TP2\nEntry 42.407\nSignal: 9F2C",
+    image_png=EXIT_IMAGE,
   )
   sent, edited = requests
   assert sent.url.path.endswith("/sendRichMessage")
@@ -1062,8 +1067,12 @@ async def test_rich_blocks_preserve_boxes_and_show_literal_data(telegram_request
     {"type": "pre", "text": "Worker  <one>\n" + "x" * 1050},
   ]
   assert edited.url.path.endswith("/editMessageText")
+  # One block per line, and the <code> that guards a domain-like symbol from
+  # link detection is gone: the text is literal here.
   assert _uploaded_blocks(edited, EXIT_IMAGE) == [
-    {"type": "paragraph", "text": "[CLOSED] TP2\nA & B"}
+    {"type": "paragraph", "text": f"{em.LONG}{em.TP2} LONG A.b & B · M15 · TP2"},
+    {"type": "paragraph", "text": "Entry 42.407"},
+    {"type": "paragraph", "text": "Signal: 9F2C"},
   ]
 
 

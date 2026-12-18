@@ -103,7 +103,7 @@ async def test_a_closed_trade_is_shown_whole_not_as_its_compact_body():
   assert found is not None
   for audience in BroadcastAudienceEnum:
     body = found.body(audience)
-    assert "LONG XAGUSD (M15)" in body
+    assert "LONG XAGUSD · M15 · TP2" in body
     assert "Quantity: 0.5" in body
     assert "Actions:" in body
 

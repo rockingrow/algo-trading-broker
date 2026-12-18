@@ -112,17 +112,18 @@ and public):
 
 1. the cycle's message is rewritten with the full body (levels, timeline,
    worker table);
-2. a two-line notice is posted as a **reply** to that same message:
+2. a one-line notice is posted as a **reply** to that same message:
 
 ```
-[🏁CLOSED]
-🚀 TP2
+🟩✅ LONG XAGUSD · M15 · TP2
 ```
 
-That is the whole notice — the cycle's status at that point (`RUNNING` /
-`TP1` / `CLOSED`, see below) and the action that produced it (`TP1`, `TP2`,
-`SL`, `R_SL`, `FLAT`, …). It notifies, and being a reply it points straight
-back at the full body, so nothing is duplicated.
+That is the whole notice — the same [headline](#the-headline-direction-then-outcome)
+as the message, as of that point, ending with the action that produced it
+(`TP1`, `TP2`, `SL`, `R_SL`, `FLAT`, …). It carries the symbol and the
+direction because it is the line a phone shows as the notification. It
+notifies, and being a reply it points straight back at the full body, so
+nothing is duplicated.
 
 Notes:
 
@@ -130,8 +131,8 @@ Notes:
   arrived is the news.
 - One notice per *action*, not per delivery: a dispatch that coalesces two
   actions posts one reply each, and the intermediate one keeps the status it
-  had at the time (a TP1 announced before the close is not back-dated to
-  `CLOSED`).
+  had at the time (a TP1 announced before the close is not back-dated to a
+  close).
 - A worker execution updates the body (the execution table) but announces
   nothing — no new action happened.
 - `broadcast_message_chats.notified_event_count` records how many actions each
@@ -161,18 +162,20 @@ A trade that is over does not keep its body in the channel. When a cycle moves
 to `CLOSED` — by any of the three [sources below](#what-closes-a-cycle) — two
 things happen:
 
-1. **The message is cut down to four lines**, in PRIVATE and PUBLIC chats alike
+1. **The message is cut down to three lines**, in PRIVATE and PUBLIC chats alike
    (in the caption for legacy photo messages):
 
    ```
-   [CLOSED] TP2
-   XAGUSD · M15 · LONG
-   Entry 42.407 | SL 41.488 | TP — | TP1 — | TP2 44.233
+   🟩✅ LONG XAGUSD · M15 · TP2
+   Entry 42.407 | SL 41.488 | TP2 44.233
    Signal: 9F2C4B7E18A3D605
    ```
 
-   The first line names the last closing action. The levels are the entry's
-   own; a level the producer did not send shows as `—`.
+   The first line is the [headline](#the-headline-direction-then-outcome): it
+   names the direction and the last closing action. The levels are the entry's
+   own, and only those the producer sent. This body is sent as plain text, not
+   inside the `<pre>` box the running message uses — Telegram draws that box
+   as a quote with a copy button, which a finished trade has no use for.
 2. **It is given a deadline**: `broadcast_messages.expires_at`, the close plus
    the time to live. A job wakes every day at **00:00 in the
    `notification_timezone`** and edits the **public** message of every cycle
@@ -226,7 +229,7 @@ Notes:
   back (silence, a rate limit) does not leave the trade showing as running. One
   already down to its line is left alone entirely.
 - A trade whose entry was never recorded keeps its full message until it is
-  collapsed: the four lines would have no price to show.
+  collapsed: the three lines would have no price to show.
 - When an expired cycle [reopens](#what-closes-a-cycle), the broker restores
   its body in the same message. If it closes again before delivery, the new
   closing summary replaces the old line. An admin clean remains final.
@@ -288,7 +291,7 @@ before the first message is edited.
 
 A collapsed message leaves one thing behind, and it is a handle: the
 `signal_uxid`. Two commands turn it back into the trade, and the
-[`Signal: <id>`](#the-three-header-states) line is read leniently — paste the
+[`Signal: <id>`](#closed-messages-collapse-to-one-line) line is read leniently — paste the
 whole `[CLOSED]Signal: 4330216F2E02A8B9` line, or just the id, in either case.
 
 | Command | Who | What comes back |
@@ -312,33 +315,66 @@ and
 Sent without an id, either command asks for one and takes the next message
 (`/cancel` to stop).
 
-## The three header states
+## The headline: direction, then outcome
 
-The `[STATUS]` bracket at the top of a cycle's message — and of the owner's
-trade card — carries one of three states, so a glance at the header says where
-the trade stands:
+A cycle's message opens with one line, and so does every reply notice under it:
 
-| Header | When | Why not the next one |
+```
+🟩⏳ LONG XAGUSD · M15
+🟥🎯 SHORT BTCUSD · H1 · TP1
+🟩✅ LONG XAGUSD · M15 · TP2
+🟥❌ SHORT EURUSD · M5 · SL
+🟩⚖️ LONG US30 · M15 · TP1 → SL
+```
+
+Two glyphs lead it, in a fixed place, so a channel can be read by colour and
+shape alone while scrolling. The first is the **direction** — 🟩 `LONG`, 🟥
+`SHORT`, or 📡 when the cycle never recorded an entry — and it never changes
+over the trade's life. The second is the **outcome**, one of three states
+while the trade is live or when it closes:
+
+| Outcome | When | Why not the next one |
 | --- | --- | --- |
-| `[⏳RUNNING]` | the entry (`LONG` / `SHORT`) is live and nothing has come off it | — |
-| `[🎯TP1]` | `TP1` filled: part of the position is booked, the rest is still open | not `CLOSED`, because the trade is still in the market |
-| `[🏁CLOSED]` | a closing action arrived — `TP2`, `TP`, `SL`, `R_SL` or `FLAT` | `TP2` takes the rest of the position off, so it closes the cycle rather than getting a header of its own |
+| `⏳` | the entry (`LONG` / `SHORT`) is live and nothing has come off it | — |
+| `🎯 TP1` | `TP1` filled: part of the position is booked, the rest is still open | not a close, because the trade is still in the market |
+| a close | a closing action arrived — `TP2`, `TP`, `SL`, `R_SL` or `FLAT` | `TP2` takes the rest of the position off, so it closes the cycle rather than getting a state of its own |
+
+A close is drawn by how it ended: ✅ `TP2` / `TP`, ❌ `SL`, 🛡️ `R_SL`, 🏳️
+`FLAT`. The two colours of the direction square are never reused for the
+outcome, so a green square always means "long", never "won". A stop that comes
+after a `TP1` fill is drawn ⚖️ and reads `TP1 → SL`: part of the trade was
+banked, so a bare ❌ would read as a loss, and it is not 🛡️ either, which is
+the strategy's own `R_SL`. `FLAT` stays neutral: it says nothing about the price
+the trade ended at.
+
+**A closed trade's short bodies are sent as plain text**, not inside the `<pre>`
+box a running message uses — the compact body above, the reply notice that
+closes the trade, and the collapsed line. Outside a box Telegram's link
+detection is on, so a symbol that reads as a domain (`US30.cash`) is wrapped in
+`<code>`, which it skips. A closed message that still carries its full history
+(expiry switched off, or the `/signal` lookup) keeps the box, as its worker
+table needs the monospace. For a message with a chart, each line is sent as its
+own paragraph block, so the three lines stay three.
+
+The owner's trade card in the bot keeps its own `[STATUS]` bracket (`[⏳RUNNING]`,
+`[🎯TP1]`, `[🏁CLOSED]`) — it is a different message, and its header was not
+changed.
 
 The status only ever moves forward. `CLOSED` is terminal, so a replayed or
 late `TP1` cannot advertise the position as live again; `TP1` is sticky the
 same way, so a scale-in entry arriving after the partial fill does not take
-the header back to `RUNNING`. The owner-facing trade card renders the same
-three words from the *trade's* own status instead (`PARTIALLY_CLOSED`, or a
+the header back to running. The owner-facing trade card renders the same
+three states from the *trade's* own status instead (`PARTIALLY_CLOSED`, or a
 `TP1` last action, reads as `[🎯TP1]`).
 
 The body's header is folded from the cycle's stored events as well as read off
 `broadcast_messages.status`, the way the reply notices are, so a cycle recorded
-before `TP1` was a status still renders `[🎯TP1]` instead of contradicting the
+before `TP1` was a status still reads `TP1` instead of contradicting the
 notice posted under it.
 
 ### What closes a cycle
 
-Three sources move a cycle to `[🏁CLOSED]`:
+Three sources move a cycle to closed:
 
 1. **A closing signal from the strategy** — TradingView or QTE sending `TP2`,
    `TP`, `SL`, `R_SL` or `FLAT` for the cycle's `signal_uxid`.

@@ -3,6 +3,7 @@ import asyncio
 import httpx
 import pytest
 
+from broker.helpers import emoji_constants as em
 from broker.services import notification_service as ns
 from broker.services.notification_service import (
   BroadcastNotifier,
@@ -437,15 +438,27 @@ async def test_broadcast_reply_threads_under_the_cycle_message(monkeypatch):
   assert payload["text"] == "[CLOSED]\nTP2"
 
 
+_HEAD = "XAGUSD · M15"
+
+
 @pytest.mark.parametrize(
   "body",
   [
-    "[CLOSED] TP2\nXAGUSD · M15 · LONG\nSignal: 9F2C4B7E18A3D605",
+    f"{em.LONG}{em.TP2} LONG {_HEAD} · TP2\nEntry 42.407 | SL 41.488\nSignal: 9F2C",
+    f"{em.SHORT}{em.SL} SHORT {_HEAD} · SL",
+    f"{em.LONG}{em.PARTIAL_STOP} LONG {_HEAD} · TP1 → SL",
+    f"{em.LONG}{em.FLAT} LONG {_HEAD} · FLAT",
     "[CLOSED]Signal: 9F2C4B7E18A3D605",
     "[CLOSED]",
-    "[\U0001f3c1CLOSED]\n❌ SL",
   ],
-  ids=["compact-body", "collapsed-line", "collapsed-without-id", "reply-notice"],
+  ids=[
+    "compact-body",
+    "stop-notice",
+    "stop-after-tp1",
+    "flat",
+    "collapsed-line",
+    "collapsed-without-id",
+  ],
 )
 def test_a_closed_trade_s_short_body_is_not_boxed(body):
   assert BroadcastNotifier.format_text(body) == body
@@ -454,12 +467,19 @@ def test_a_closed_trade_s_short_body_is_not_boxed(body):
 @pytest.mark.parametrize(
   "body",
   [
-    "[⏳RUNNING]\nLONG XAUUSD",
-    "[\U0001f3afTP1]\n\U0001f3af TP1",
-    "[\U0001f3c1CLOSED]\nLONG XAUUSD\n</pre>\n<pre>Actions:\nSL",
-    "LONG XAUUSD\nSignal: [CLOSED]",
+    f"{em.LONG}{em.CYCLE_RUNNING} LONG {_HEAD}\n-----------\nPrice: 100",
+    f"{em.LONG}{em.TP1} LONG {_HEAD} · TP1",
+    f"{em.LONG}{em.TP2} LONG {_HEAD} · TP2\n</pre>\n<pre>Actions:\nTP2",
+    "LONG XAGUSD\nSignal: [CLOSED]",
+    f"{em.LONG}{em.TP2} LONG {_HEAD} · TP2\n-----------\nPrice: 100\n-----------",
   ],
-  ids=["running", "tp1-notice", "closed-with-history", "closed-not-leading"],
+  ids=[
+    "running",
+    "tp1-notice",
+    "closed-with-history",
+    "closed-not-leading",
+    "closed-without-actions",
+  ],
 )
 def test_every_other_broadcast_body_keeps_its_box(body):
   assert BroadcastNotifier.format_text(body) == f"<pre>{body}</pre>"

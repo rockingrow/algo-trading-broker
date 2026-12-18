@@ -33,6 +33,7 @@ from broker.constants import (
 )
 from broker.domain.broadcast_status import merge_status, status_for_action
 from broker.helpers import emoji_constants as em
+from broker.helpers.closed_body import is_closed_body
 from broker.interfaces import BroadcastCycleView
 from broker.interfaces.db_protocol import TelegramMessageCount
 from broker.schemas.account_schema import MarketTypeEnum
@@ -925,8 +926,8 @@ async def test_a_follow_up_replies_to_the_edited_message_in_every_audience():
   private_message_id = repo.chats[cycle.id]["-100"].message_id
   public_message_id = repo.chats[cycle.id]["-300"].message_id
   assert channel.replied == [
-    ("-100", private_message_id, f"[{em.TP1}TP1]\n{em.TP1} TP1"),
-    ("-300", public_message_id, f"[{em.TP1}TP1]\n{em.TP1} TP1"),
+    ("-100", private_message_id, f"{em.LONG}{em.TP1} LONG XAUUSD · H1 · TP1"),
+    ("-300", public_message_id, f"{em.LONG}{em.TP1} LONG XAUUSD · H1 · TP1"),
   ]
 
 
@@ -940,7 +941,7 @@ async def test_a_closing_action_is_announced_as_closed():
   await writer.broadcast(_payload(action=SignalActionEnum.TP2))
   await dispatcher.dispatch(cycle.id)
 
-  assert channel.replied[-1][2] == f"[{em.CYCLE_CLOSED}CLOSED]\n{em.TP2} TP2"
+  assert channel.replied[-1][2] == f"{em.LONG}{em.TP2} LONG XAUUSD · H1 · TP2"
 
 
 async def test_events_delivered_together_get_one_notice_each():
@@ -957,8 +958,8 @@ async def test_events_delivered_together_get_one_notice_each():
   await dispatcher.dispatch(cycle.id)
 
   assert [text for _, _, text in channel.replied] == [
-    f"[{em.TP1}TP1]\n{em.TP1} TP1",
-    f"[{em.CYCLE_CLOSED}CLOSED]\n{em.TP2} TP2",
+    f"{em.LONG}{em.TP1} LONG XAUUSD · H1 · TP1",
+    f"{em.LONG}{em.TP2} LONG XAUUSD · H1 · TP2",
   ]
 
 
@@ -1008,7 +1009,7 @@ async def test_a_failed_notice_is_retried_on_the_next_pass():
   channel.reply_outcome = SendOutcome.OK
   await writer.record_execution(_trade_event())
   await dispatcher.dispatch(cycle.id)
-  assert [text for _, _, text in channel.replied][-1].endswith(f"{em.TP1} TP1")
+  assert [text for _, _, text in channel.replied][-1].endswith(" · TP1")
   assert repo.chats[cycle.id]["-100"].notified_event_count == 2
 
 
@@ -1064,7 +1065,7 @@ async def test_a_notice_rate_limited_after_its_edit_is_retried_without_a_new_eve
   dispatcher, _ = _dispatcher(repo, telegram=channel)
   await dispatcher.dispatch(cycle.id)
 
-  assert [text for _, _, text in channel.replied][-1].endswith(f"{em.TP1} TP1")
+  assert [text for _, _, text in channel.replied][-1].endswith(" · TP1")
   assert repo.chats[cycle.id]["-100"].notified_event_count == 2
   # Only the notice is owed: the body already on screen is not edited again.
   assert len(channel.edited) == edits
@@ -1265,7 +1266,7 @@ async def test_closing_action_flips_the_cycle_to_closed():
   await dispatcher.dispatch(cycle.id)
 
   assert cycle.status == BroadcastStatusEnum.CLOSED
-  assert channel.edited[-1][2].startswith(f"[{em.CYCLE_CLOSED}CLOSED]")
+  assert channel.edited[-1][2].startswith(f"{em.LONG}{em.TP2} LONG XAUUSD · H1 · TP2")
 
 
 async def test_tp1_gives_the_cycle_its_own_status():
@@ -1892,8 +1893,8 @@ async def test_admin_flat_edits_the_header_and_announces_the_close():
   # Both audiences: the public header is the same cycle status.
   assert {chat_id for chat_id, _, _ in channel.edited} == {"-100", "-300"}
   for _, _, body in channel.edited:
-    assert "CLOSED" in body
-    assert "RUNNING" not in body
+    assert is_closed_body(body)
+    assert em.CYCLE_RUNNING not in body.splitlines()[0]
   assert sorted(chat_id for chat_id, _, _ in channel.replied) == ["-100", "-300"]
   assert all("FLAT" in body for _, _, body in channel.replied)
 

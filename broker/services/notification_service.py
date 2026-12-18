@@ -55,6 +55,7 @@ import httpx
 
 from broker.constants import SILENT_SIGNAL
 from broker.helpers import emoji_constants as em
+from broker.helpers.closed_body import is_short_closed_body
 from broker.interfaces.db_protocol import SettingRepository
 from broker.interfaces.notifier_protocol import Notifier
 from broker.logger import get_logger
@@ -67,9 +68,8 @@ def _box(text: str) -> str:
   return f"<pre>{text.strip()}</pre>"
 
 
-#: How a closed trade's short bodies open: the compact body and the collapsed
-#: line write the bare word, the reply notice puts the cycle's icon in front.
-_CLOSED_HEADERS = ("[CLOSED]", f"[{em.CYCLE_CLOSED}CLOSED]")
+#: The ``<code>`` pair a closed body wraps a domain-like symbol in.
+_CODE_TAG = re.compile(r"</?code>")
 
 
 def _box_broadcast(text: str) -> str:
@@ -81,7 +81,7 @@ def _box_broadcast(text: str) -> str:
   pair to be valid HTML, and its worker table needs the monospace.
   """
   body = text.strip()
-  if body.startswith(_CLOSED_HEADERS) and "<pre>" not in body:
+  if is_short_closed_body(body):
     return body
   return _box(body)
 
@@ -710,7 +710,15 @@ class BroadcastNotifier:
         {"type": "pre", "text": html.unescape(box.rstrip("\n"))} for box in boxes
       )
     else:
-      blocks.append({"type": "paragraph", "text": html.unescape(body)})
+      # One block per line: nothing says a paragraph keeps its newlines, and a
+      # closed body is three lines that must stay three. The ``<code>`` that
+      # keeps a ``US30.cash`` from becoming a link is markup here, where
+      # entity detection is off and the text is literal, so it goes.
+      literal = _CODE_TAG.sub("", body)
+      lines = [line for line in literal.split("\n") if line.strip()] or [""]
+      blocks.extend(
+        {"type": "paragraph", "text": html.unescape(line)} for line in lines
+      )
     fields["rich_message"] = json.dumps(
       {"blocks": blocks, "skip_entity_detection": True}
     )

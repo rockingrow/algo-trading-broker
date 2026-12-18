@@ -565,7 +565,7 @@ Returns the default `"7"` when the setting is unset or holds an unparseable valu
 
 ## GET / POST `/admin/settings/closed-message-expiry`
 
-Reads or sets whether the broadcast message of a closed trade expires: cut down to four lines when the trade closes, then edited down to the single line `[CLOSED]Signal: <id>` by a nightly job (see [Closed messages collapse to one line](telegram.md#closed-messages-collapse-to-one-line)). Requires the `X-API-KEY` header.
+Reads or sets whether the broadcast message of a closed trade expires: cut down to three lines when the trade closes, then edited down to the single line `[CLOSED]Signal: <id>` by a nightly job (see [Closed messages collapse to one line](telegram.md#closed-messages-collapse-to-one-line)). Requires the `X-API-KEY` header.
 
 **Request Body** (`POST`):
 
@@ -719,7 +719,7 @@ The id is matched case-insensitively. Nothing is posted and nothing is changed.
   "created_at": "2026-12-14T08:15:00Z",
   "expires_at": "2026-12-17T08:15:00Z",
   "cleaned_at": null,
-  "body": "[CLOSED]\n🟩 LONG XAGUSD (M15)\n-----------\n…",
+  "body": "🟩✅ LONG XAGUSD · M15 · TP2\n-----------\n…",
   "chats": [
     {
       "audience": "PRIVATE",
@@ -767,7 +767,7 @@ The same trade, for an end user: what `/signal` in the bot answers with. Require
   "timeframe": "15",
   "status": "CLOSED",
   "latest_action": "TP2",
-  "body": "[CLOSED]\n🟩 LONG XAGUSD (M15)\n-----------\n…"
+  "body": "🟩✅ LONG XAGUSD · M15 · TP2\n-----------\n…"
 }
 ```
 
