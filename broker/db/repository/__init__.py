@@ -13,6 +13,7 @@ Modules:
 * ``trade`` — trades reported by workers
 * ``trade_notification`` / ``trade_broadcast`` — owner trade cards
 * ``broadcast_message`` — broadcast cycles and their write log
+* ``broadcast_reply`` — the reader-lookup allowance and its mutes
 * ``setting`` — ``broker_settings``
 * ``signal`` — persisted inbound signals
 
@@ -26,6 +27,7 @@ from broker.db.repository import _session
 from broker.db.repository.account import SqlAlchemyAccountRepository
 from broker.db.repository.trade_broadcast import SqlAlchemyTradeBroadcastRepository
 from broker.db.repository.broadcast_message import SqlAlchemyBroadcastMessageRepository
+from broker.db.repository.broadcast_reply import SqlAlchemyBroadcastReplyRepository
 from broker.db.repository.trade_notification import (
   SqlAlchemyTradeNotificationRepository,
 )
@@ -38,6 +40,7 @@ __all__ = [
   "SqlAlchemyAccountRepository",
   "SqlAlchemyTradeBroadcastRepository",
   "SqlAlchemyBroadcastMessageRepository",
+  "SqlAlchemyBroadcastReplyRepository",
   "SqlAlchemyTradeNotificationRepository",
   "SqlAlchemySettingRepository",
   "SqlAlchemySignalRepository",

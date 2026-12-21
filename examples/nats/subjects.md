@@ -334,3 +334,35 @@ the cycle and close again before touching Telegram. If the close has no
 usable price or QTE cannot verify the entry, the broadcast keeps its
 caption and any entry picture. A refused media edit retries independently
 of the caption. Neither a redraw nor a retry sends another notice.
+
+## `BROADCAST_QUERY.<broadcast_chat_id>` — reader lookups (core NATS)
+
+A reader who mentions the bot under a broadcast — `@bot signal <id>` for one
+trade, `@bot signals [SYMBOL]` for the list — has the question queued here
+rather than answered on the request that carried it. One consumer drains the
+subject and posts the answer into the chat itself.
+
+The broker is both producer and consumer: the bot reaches it over HTTP
+(`POST /v1/telegram/broadcast/queries`), which is where the two gates run — the
+operator's allow-list of chats, and the per-asker allowance. No worker publishes
+or subscribes here, and the consumer holds neither a publisher nor a signal
+repository, so a question commands nothing.
+
+- [`broadcast_query.signal.json`](broadcast_query.signal.json) — one trade back
+  by its `signal_uxid`, answered with the chart and the public body.
+- [`broadcast_query.signals.json`](broadcast_query.signals.json) — one page of
+  the chat's trades. `edit_message_id` is set when a page is being turned, so
+  the answer rewrites the message the buttons are on instead of posting another.
+
+`broadcast_chat_id` is the whole authorisation: the answer is read through it
+and nothing else. It is resolved by the broker from its allow-list, never from
+anything the reader typed. `reply_chat_id` is where the answer is posted, and
+differs whenever the broadcast is a **channel** — nobody can post in a channel,
+so the mention arrives in its linked discussion group.
+
+**Backed by no stream, deliberately.** A lookup is interactive and its answer is
+deleted from the chat after fifteen minutes, so a question that could not be
+served while it was being asked is dropped rather than stored: a durable backlog
+would keep answering a burst long after it ended, each answer landing in front
+of somebody who stopped waiting. `asked_at` is the deadline that enforces it —
+the consumer sheds anything older than `BROADCAST_QUERY_TTL_SECONDS`.

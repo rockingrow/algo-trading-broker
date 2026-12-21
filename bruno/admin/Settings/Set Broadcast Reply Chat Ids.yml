@@ -1,0 +1,24 @@
+info:
+  name: Set Broadcast Reply Chat Ids
+  type: http
+  seq: 18
+
+http:
+  method: POST
+  url: "{{url}}/admin/settings/broadcast-reply-chat-ids"
+  body:
+    type: json
+    data: |-
+      {
+        "chat_ids": [
+          "-1001111111111",
+          "-1002222222222=-1001111111111"
+        ]
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

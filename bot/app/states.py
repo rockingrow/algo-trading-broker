@@ -76,6 +76,14 @@ class AdminFindSignal(StatesGroup):
   waiting_for_id = State()
 
 
+class AdminBroadcastReplyChats(StatesGroup):
+  """Admin flow: after seeing which chats may read the broadcast back by
+  mentioning the bot, type a new comma-separated list (or ``-`` to turn the
+  reader lookups off)."""
+
+  waiting_for_chat_ids = State()
+
+
 class AdminPublicBroadcastChats(StatesGroup):
   """Admin flow: after seeing the chats the public signal broadcast goes to,
   type a new comma-separated list (or ``-`` to turn the public flow off)."""

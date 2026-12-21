@@ -88,3 +88,60 @@ ACCOUNT_SETTING_SIGNAL_BLOCKED = "signal_blocked"
 # resolves the worker's value from MAX_OPEN_ORDERS_KEY instead, which is why
 # the field is nullable where every other account setting has a plain default.
 ACCOUNT_SETTING_MAX_OPEN_ORDERS = "max_open_orders"
+
+
+# ── Broadcast reply lookups ───────────────────────────────────────────────
+# broker_settings key holding the chats whose members may query the broadcast
+# by mentioning the bot (``@bot signal <id>`` / ``@bot signals [SYMBOL]``), as a
+# comma-separated list. Each entry is either a bare chat id — the chat the
+# question is asked in is also the chat whose broadcast may be read — or
+# ``<reply_chat_id>=<broadcast_chat_id>``, which is what a channel needs: people
+# cannot post in a channel, so the question arrives in its linked discussion
+# group while the broadcast lives in the channel, and the two carry different
+# ids. Empty = nobody may query, which is the default.
+#
+# This list is the whole authorisation: a lookup answers for the broadcast chat
+# it maps to and nothing else. It is never "every chat the broker broadcasts
+# to", because being broadcast to is not the same as being allowed to ask.
+BROADCAST_REPLY_CHAT_IDS_KEY = "broadcast_reply_chat_ids"
+
+# How long one of the bot's own answers stays in the chat before it deletes it.
+# Deleting an *outgoing* message needs no admin right in a group, which is why
+# the bot only ever removes its own replies and never the question: taking the
+# question down would need ``can_delete_messages``, and the point of this
+# feature is that it costs the channel no permissions at all. Telegram stops
+# allowing the delete 48 hours after the send, far past this.
+BROADCAST_REPLY_TTL_SECONDS = 15 * 60
+
+# How long a queued question stays worth answering. A lookup is interactive:
+# past this the asker has moved on, and an answer that arrives later is noise
+# that will be deleted before it is read. The consumer drops a question older
+# than this instead of working on it, which is what keeps a burst from being
+# paid for long after it ended.
+BROADCAST_QUERY_TTL_SECONDS = 60
+
+# Anti-spam, per (broadcast chat, Telegram user). A question is cheap but not
+# free — it reads the cycle and re-renders its body — and the bot may only send
+# about twenty messages a minute into one group, so a burst from one person
+# pushes everybody else behind them. The allowance below is what a reader
+# genuinely needs: enough to open a trade, page the list a few times and look at
+# one more, inside a minute.
+BROADCAST_REPLY_ALLOWANCE = 6
+BROADCAST_REPLY_ALLOWANCE_WINDOW_SECONDS = 60
+
+# Going over the allowance mutes the asker, for longer each time they do it
+# again. Three levels, because the first is almost always a double-tap or
+# somebody finding out what the commands do, and the last has to be long enough
+# to outlast somebody being deliberate about it. The strike count is what
+# escalates, and it is never reset by a mute expiring — only by
+# BROADCAST_REPLY_STRIKE_DECAY_SECONDS of asking nothing, so a day's silence
+# forgives rather than a day's waiting out of the clock.
+BROADCAST_REPLY_MUTE_SECONDS = (60, 3600, 86400)
+BROADCAST_REPLY_STRIKE_DECAY_SECONDS = 86400
+
+# Rows in one page of the ``@bot signals`` table. Sized the way the bot sizes
+# every other list (``bot/app/utils/pagination.py``): the table is six columns
+# wide, so each row wraps to two lines on the reference phone, and the heading,
+# the hint and the button rows take the rest of the screen. It lives here, not
+# in the bot, because the broker is what renders this answer.
+BROADCAST_QUERY_PAGE_SIZE = 8

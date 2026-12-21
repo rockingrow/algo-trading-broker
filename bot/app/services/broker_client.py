@@ -37,6 +37,22 @@ class Endpoint(StrEnum):
   """Marker base for per-client endpoint enums (values are path templates)."""
 
 
+class QueuedQuery(NamedTuple):
+  """What became of one reader's question on its way to the queue.
+
+  ``permitted`` false is the quiet case — the chat is not in the allow-list, and
+  the bot says nothing at all. ``reachable`` false is the only one worth an
+  apology.
+  """
+
+  reachable: bool
+  permitted: bool = True
+  queued: bool = False
+  allowed: bool = True
+  level: int = 0
+  notify: bool = False
+
+
 class CleanStart(NamedTuple):
   """What came of asking the broker to start a clean run."""
 
@@ -141,6 +157,7 @@ class BrokerClientUser(BrokerClient):
     BROADCAST_SUBSCRIBE_ALL = "{telegram_id}/broadcast/subscribe-all"
     BROADCAST_UNSUBSCRIBE_ALL = "{telegram_id}/broadcast/unsubscribe-all"
     SIGNAL = "{telegram_id}/signals/{signal_uxid}"
+    BROADCAST_QUERY = "broadcast/queries"
 
   async def link(self, token: str, telegram_user_id: int) -> Optional[dict[str, Any]]:
     """Bind a Telegram user to an account via its link token (None if invalid)."""
@@ -200,6 +217,47 @@ class BrokerClientUser(BrokerClient):
     if resp.status_code == 404:
       return True, None
     return True, resp.json()
+
+  async def queue_broadcast_query(self, payload: dict[str, Any]) -> QueuedQuery:
+    """Hand one reader's question to the broker, which queues it on NATS.
+
+    Does not use :meth:`_request`, because the three outcomes have to stay
+    apart and that helper collapses two of them into ``None``:
+
+    * **403** — this chat is not in the operator's allow-list. The ordinary
+      answer for a mention in a chat the feature is not on in, so it is neither
+      logged as an error nor answered in the chat: a bot that said "you may not
+      ask here" to every mention would be noise in somebody else's group.
+    * **200** — the broker's own gate ran. ``allowed`` false means the asker is
+      muted, and ``notify`` whether this is the refusal to tell them about.
+    * **anything else** — the broker could not take it; the reader is told to
+      try again.
+    """
+    try:
+      response = await self._client.request(
+        "POST",
+        self._url(self._path(self.ENDPOINTS.BROADCAST_QUERY)),
+        json=payload,
+      )
+    except httpx.HTTPError as exc:
+      log.error("Broker broadcast query failed: %s", exc)
+      return QueuedQuery(reachable=False)
+    if response.status_code == 403:
+      return QueuedQuery(reachable=True, permitted=False)
+    if response.status_code >= 400:
+      log.error(
+        "Broker broadcast query returned %s: %s", response.status_code, response.text
+      )
+      return QueuedQuery(reachable=False)
+    body = response.json()
+    return QueuedQuery(
+      reachable=True,
+      permitted=True,
+      queued=bool(body.get("queued")),
+      allowed=bool(body.get("allowed")),
+      level=int(body.get("level") or 0),
+      notify=bool(body.get("notify")),
+    )
 
   async def list_accounts(
     self, telegram_user_id: int
@@ -435,6 +493,9 @@ class BrokerClientAdmin(BrokerClient):
     CRYPTO_MAX_LEVERAGE = "settings/crypto-max-leverage"
     MAX_OPEN_ORDERS = "settings/max-open-orders"
     PUBLIC_BROADCAST_CHAT_IDS = "settings/public-broadcast-chat-ids"
+    BROADCAST_REPLY_CHAT_IDS = "settings/broadcast-reply-chat-ids"
+    BROADCAST_REPLY_MUTES = "settings/broadcast-reply-mutes"
+    BROADCAST_REPLY_UNMUTE = "settings/broadcast-reply-mutes/lift"
     PRIVATE_REPLY_NOTIFY = "settings/private-reply-notify"
     PUBLIC_REPLY_NOTIFY = "settings/public-reply-notify"
     CLOSED_MESSAGE_EXPIRY = "settings/closed-message-expiry"
@@ -654,6 +715,48 @@ class BrokerClientAdmin(BrokerClient):
         "POST",
         self._path(self.ENDPOINTS.PUBLIC_BROADCAST_CHAT_IDS),
         json={"chat_ids": chat_ids},
+      )
+    )
+
+  async def get_broadcast_reply_chat_ids(self) -> Optional[dict[str, Any]]:
+    """Current chats allowed to query the broadcast by mentioning the bot."""
+    return self._json_or_none(
+      await self._request("GET", self._path(self.ENDPOINTS.BROADCAST_REPLY_CHAT_IDS))
+    )
+
+  async def set_broadcast_reply_chat_ids(
+    self, chat_ids: list[str]
+  ) -> Optional[dict[str, Any]]:
+    """Replace them. An empty list turns the reader lookups off."""
+    return self._json_or_none(
+      await self._request(
+        "POST",
+        self._path(self.ENDPOINTS.BROADCAST_REPLY_CHAT_IDS),
+        json={"chat_ids": chat_ids},
+      )
+    )
+
+  async def get_broadcast_reply_mutes(
+    self, broadcast_chat_id: Optional[str] = None
+  ) -> Optional[dict[str, Any]]:
+    """Readers currently barred from the lookups, optionally for one broadcast."""
+    path = self._path(self.ENDPOINTS.BROADCAST_REPLY_MUTES)
+    if broadcast_chat_id:
+      path = f"{path}?broadcast_chat_id={broadcast_chat_id}"
+    return self._json_or_none(await self._request("GET", path))
+
+  async def lift_broadcast_reply_mute(
+    self, broadcast_chat_id: str, telegram_user_id: int
+  ) -> Optional[dict[str, Any]]:
+    """Clear one reader's mute, and the strikes behind it. None when unknown."""
+    return self._json_or_none(
+      await self._request(
+        "POST",
+        self._path(self.ENDPOINTS.BROADCAST_REPLY_UNMUTE),
+        json={
+          "broadcast_chat_id": broadcast_chat_id,
+          "telegram_user_id": telegram_user_id,
+        },
       )
     )
 

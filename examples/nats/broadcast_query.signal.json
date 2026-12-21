@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "kind": "signal",
+  "broadcast_chat_id": "-1001111111111",
+  "reply_chat_id": "-1002222222222",
+  "reply_thread_id": 924584,
+  "reply_to_message_id": 48211,
+  "telegram_user_id": 123456789,
+  "signal_uxid": "9F2C4B7E18A3D605",
+  "offset": 0,
+  "limit": 8,
+  "asked_at": "2026-12-18T10:15:00+00:00"
+}

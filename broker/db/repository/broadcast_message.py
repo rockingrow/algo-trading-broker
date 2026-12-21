@@ -866,6 +866,92 @@ class SqlAlchemyBroadcastMessageRepository:
       workers = list(result.scalars().all())
       return BroadcastCycleView(message=message, chats=chats, workers=workers)
 
+  async def list_cycles_for_chat(
+    self,
+    chat_id: str,
+    *,
+    symbol: str | None = None,
+    limit: int = 10,
+    offset: int = 0,
+  ) -> tuple[list[BroadcastMessage], int]:
+    """The cycles **this chat was actually sent**, newest first, and how many.
+
+    Every reader-facing lookup goes through here, and the join is the
+    authorisation: a cycle is in the answer only when
+    ``broadcast_message_chats`` holds a row pairing it with ``chat_id`` and that
+    row is past ``NOT_SENT``. There is deliberately no unscoped form of this
+    query — a chat is shown what it was shown, never what the broker
+    broadcast elsewhere, and a trade the operator channel alone received is not
+    a subscriber's to read back.
+
+    ``NOT_SENT`` is excluded because that row is written when the chat is
+    configured, not when a message reaches it: a chat added mid-trade would
+    otherwise list trades it was never given. Every other state means the
+    message was posted — collapsed, cleaned or deleted by hand included, which
+    is the point, since those are exactly the trades whose detail is gone from
+    the chat and has to be read back from the events.
+    """
+    async with _session.get_session() as session:
+      joined = (
+        select(BroadcastMessage)
+        .join(
+          BroadcastMessageChat,
+          BroadcastMessageChat.broadcast_message_id == BroadcastMessage.id,
+        )
+        .where(
+          BroadcastMessageChat.chat_id == chat_id,
+          BroadcastMessageChat.telegram_state != BroadcastTelegramStateEnum.NOT_SENT,
+        )
+      )
+      if symbol:
+        joined = joined.where(BroadcastMessage.symbol == symbol.strip().upper())
+
+      total = await session.scalar(select(func.count()).select_from(joined.subquery()))
+      result = await session.execute(
+        joined.order_by(BroadcastMessage.createdAt.desc()).limit(limit).offset(offset)
+      )
+      return list(result.scalars().all()), int(total or 0)
+
+  async def find_cycle_for_chat(
+    self, chat_id: str, signal_uxid: str
+  ) -> BroadcastCycleView | None:
+    """One cycle by uxid, but only if *chat_id* was sent it.
+
+    The scoped form of :meth:`find_cycle_by_uxid`. A reader quoting an id in a
+    channel may be shown the trade that channel holds and no other, so the same
+    join as :meth:`list_cycles_for_chat` decides it — knowing an id is not an
+    authorisation, and a uxid read off one chat's message must not open a trade
+    that went somewhere else.
+    """
+    async with _session.get_session() as session:
+      result = await session.execute(
+        select(BroadcastMessage)
+        .join(
+          BroadcastMessageChat,
+          BroadcastMessageChat.broadcast_message_id == BroadcastMessage.id,
+        )
+        .where(
+          BroadcastMessage.signal_uxid == signal_uxid.strip().upper(),
+          BroadcastMessageChat.chat_id == chat_id,
+          BroadcastMessageChat.telegram_state != BroadcastTelegramStateEnum.NOT_SENT,
+        )
+        .order_by(BroadcastMessage.createdAt.desc())
+        .limit(1)
+      )
+      message: Optional[BroadcastMessage] = result.scalars().first()
+      if message is None:
+        return None
+
+      result = await session.execute(
+        select(BroadcastMessageChat)
+        .where(BroadcastMessageChat.broadcast_message_id == message.id)
+        .order_by(BroadcastMessageChat.createdAt.asc())
+      )
+      chats = list(result.scalars().all())
+      # No worker rows: the public body never renders the worker table, and a
+      # reader-facing lookup should not be able to load one at all.
+      return BroadcastCycleView(message=message, chats=chats, workers=[])
+
   async def find_cycle_id(
     self, *, symbol: str, strategy: str, signal_uxid: str
   ) -> uuid.UUID | None:

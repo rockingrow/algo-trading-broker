@@ -782,6 +782,112 @@ The trade itself is not scoped to the caller's account, because a broadcast is n
 
 ---
 
+## POST `/v1/telegram/broadcast/queries`
+
+Queues one reader's question asked by mentioning the bot in a broadcast chat. Requires the `X-API-KEY` header. The caller is the bot service; no linked account is involved, because the people in a broadcast channel are readers rather than account owners.
+
+**Nothing is answered on this request.** The broker verifies the question, publishes it on core NATS `BROADCAST_QUERY.<broadcast_chat_id>` and returns; one consumer drains the subject and posts the answer into the chat itself with the bot-service token. That is what keeps a burst of mentions away from the connection pool the webhook path and the broadcast dispatcher share — see `broker/services/broadcast_query_service.py`.
+
+**Request Body:**
+
+```json
+{
+  "kind": "signals",
+  "telegram_user_id": 123456789,
+  "reply_chat_id": "-1002222222222",
+  "reply_thread_id": 924584,
+  "reply_to_message_id": 48213,
+  "symbol": "XAUUSD",
+  "offset": 8,
+  "edit_message_id": 48214
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | `signal` — one trade back by `signal_uxid`. `signals` — the chat's trades, as a table |
+| `reply_chat_id` | The chat the mention arrived in, and where the answer is posted |
+| `reply_thread_id` | Forum topic it was posted in, so the answer lands in the same thread |
+| `reply_to_message_id` | The mention itself, so the answer threads under it |
+| `signal_uxid` | `signal` only: the trade asked for |
+| `symbol` | `signals` only: narrow the list to one symbol |
+| `offset` | `signals` only: which page. The page size is the broker's, not the caller's |
+| `edit_message_id` | Set when a page is being turned: the answer rewrites that message instead of posting another |
+
+**Response:**
+
+```json
+{ "queued": true, "allowed": true, "level": 0, "muted_until": null, "notify": false }
+```
+
+**Two gates, in order.** First, the chat must be in `broadcast_reply_chat_ids` — which also decides *which* broadcast it may be asked about, so `broadcast_chat_id` is never taken from the request. Then the asker must be inside their allowance; over it they are muted for minutes, then an hour, then a day.
+
+A refused question answers `200` with `allowed=false` rather than `429`, so the bot can tell a muted reader apart from a broker that is itself rate-limiting it. `notify` says whether this is the first refusal under the current mute, which is the only one the bot answers out loud — repeating it would hand whoever is spamming a bot that keeps posting.
+
+| Status | When |
+| --- | --- |
+| `200`, `queued=true` | Accepted and published. The answer arrives in the chat, not here |
+| `200`, `allowed=false` | The asker is muted; nothing was queued |
+| `403` | This chat may not query the broadcast |
+| `422` | Unknown `kind`; a `signal_uxid` that is not 16 hex characters; or `kind=signal` with no `signal_uxid` — refused at the body rather than accepted and silently dropped by the consumer |
+| `503` | The allow-list or the allowance could not be read, or NATS would not take the question |
+
+---
+
+## GET / POST `/admin/settings/broadcast-reply-mutes`
+
+Who is currently barred from the reader lookups, and the way back out. Also driven from the bot's `/admin_broadcast_reply_mutes`.
+
+`GET` takes an optional `broadcast_chat_id` query parameter to narrow it to one broadcast. Only mutes still in force are listed — a row whose clock has run out is history, and the strikes it left behind are not something an operator acts on directly.
+
+```json
+{
+  "mutes": [
+    {
+      "broadcast_chat_id": "-1001111111111",
+      "telegram_user_id": 123456789,
+      "level": 3,
+      "strikes": 3,
+      "muted_until": "2026-12-19T10:00:00Z"
+    }
+  ]
+}
+```
+
+`POST /admin/settings/broadcast-reply-mutes/lift` clears one reader's mute and **forgives the strikes with it**: an operator lifting a mute is saying the person is fine, not that they have served enough of it, so their next slip starts from a minute again rather than another day. It answers with the mutes still in force for that broadcast, so a caller sees the list it was reading update instead of having to ask again.
+
+```json
+{ "broadcast_chat_id": "-1001111111111", "telegram_user_id": 123456789 }
+```
+
+| Status | When |
+| --- | --- |
+| `200` | Lifted. The body is the remaining mutes for that broadcast |
+| `404` | No broadcast-reply record for that reader |
+
+The escalation tops out at a day, which is why this exists at all: a reader who tripped the allowance pasting a list of ids, or who was caught by a burst that was not theirs, has no way back on their own.
+
+---
+
+## GET / POST `/admin/settings/broadcast-reply-chat-ids`
+
+The chats whose members may read the broadcast back by mentioning the bot. Comma-separated; empty turns the lookups off, which is the default. Also edited from the bot's `/admin_broadcast_reply_chats`.
+
+```json
+{ "chat_ids": ["-1001111111111", "-1002222222222=-1001111111111"] }
+```
+
+A bare id means the chat a question is asked in is also the chat whose broadcast may be read — a supergroup the broker broadcasts into. The `=` form is what a **channel** needs: nobody can post in a channel, so the mention arrives in its linked discussion group, and the two carry different ids.
+
+This list is the whole authorisation of the feature. It is deliberately not derived from the chats the broker broadcasts to: being broadcast to is not permission to interrogate, and a chat answers questions only once it is named here.
+
+| Status | When |
+| --- | --- |
+| `200` | Current (GET) or new (POST) value |
+| `500` | The setting could not be persisted |
+
+---
+
 ## POST `/admin/flat`
 
 Publishes a `FLAT` directive to workers over NATS. Scope can be narrowed by passing optional fields in the JSON body. An account-scoped FLAT (see below) goes to a private per-account subject; an unscoped FLAT is broadcast on the shared `ADMIN` subject.

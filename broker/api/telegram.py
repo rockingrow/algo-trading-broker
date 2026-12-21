@@ -17,10 +17,11 @@ import uuid
 from datetime import datetime, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from broker.constants import (
   ACCOUNT_SETTING_MAX_OPEN_ORDERS,
+  BROADCAST_QUERY_PAGE_SIZE,
   ACCOUNT_SETTING_SIGNAL_BLOCKED,
   MAX_OPEN_ORDERS_KEY,
 )
@@ -28,6 +29,7 @@ from broker.db.models import Account, Trade
 from broker.helpers.trade_card import is_terminal
 from broker.interfaces import (
   AccountRepository,
+  BroadcastReplyRepository,
   SettingRepository,
   SignalBroadcaster,
   SignalPublisher,
@@ -38,6 +40,8 @@ from broker.logger import get_logger
 from broker.openapi import AUTH_RESPONSES
 from broker.providers import (
   get_account_repository,
+  get_broadcast_reply_policy,
+  get_broadcast_reply_repository,
   get_publisher,
   get_setting_repository,
   get_signal_broadcaster,
@@ -47,6 +51,8 @@ from broker.providers import (
 )
 from broker.schemas.core import BroadcastAudienceEnum
 from broker.schemas.publisher_schema import AdminActionEnum
+from broker.schemas.broadcast_query_schema import BroadcastQuery
+from broker.services.broadcast_reply_policy import BroadcastReplyPolicy
 from broker.services.signal_lookup_service import SignalLookupService
 from broker.services.account_settings_service import (
   parse_account_settings,
@@ -56,6 +62,8 @@ from broker.services.account_settings_service import (
 )
 from broker.schemas.telegram_schema import (
   BroadcastBulkSubscriptionResponse,
+  BroadcastQueryRequest,
+  BroadcastQueryResponse,
   BroadcastSubscriptionResponse,
   CommandResultResponse,
   FlatCommandRequest,
@@ -289,6 +297,115 @@ def get_telegram_router() -> APIRouter:
       latest_action=str(getattr(cycle.latest_action, "value", cycle.latest_action)),
       body=found.body(BroadcastAudienceEnum.PUBLIC),
     )
+
+  @router.post(
+    "/broadcast/queries",
+    summary="Queue a reader's question asked by mentioning the bot",
+    description=(
+      "A reader who mentions the bot under a broadcast (`@bot signal <id>`, "
+      "`@bot signals [SYMBOL]`) has their question **queued**, not answered on "
+      "this request. The broker verifies it, publishes it on core NATS "
+      "`BROADCAST_QUERY.<broadcast_chat_id>` and answers `200` with "
+      "`queued=true`; one consumer "
+      "drains the subject and posts the answer into the chat itself, using the "
+      "bot-service token.\n\n"
+      "Nothing here touches the database beyond the allow-list and the "
+      "anti-spam row, which is the point: a burst of mentions must not compete "
+      "for the connection pool the webhook path and the broadcast dispatcher "
+      "share.\n\n"
+      "**Two gates, in order.** The chat the mention arrived in must be in "
+      "`broadcast_reply_chat_ids`, which also decides *which* broadcast it may "
+      "be asked about — a reader cannot influence that. Then the asker must be "
+      "inside their allowance; over it they are muted for minutes, then hours, "
+      "then a day.\n\n"
+      "A refused question answers `200` with `allowed=false` rather than `429`, "
+      "so the bot can tell a muted reader apart from a broker that is itself "
+      "rate-limiting it, and `notify` says whether to tell them."
+    ),
+    response_model=BroadcastQueryResponse,
+    responses={
+      **AUTH_RESPONSES,
+      403: {"description": "This chat may not query the broadcast."},
+      503: {"description": "The question could not be queued."},
+    },
+  )
+  async def queue_broadcast_query(
+    body: BroadcastQueryRequest,
+    request: Request,
+    policy: BroadcastReplyPolicy = Depends(get_broadcast_reply_policy),
+    reply_repo: BroadcastReplyRepository = Depends(get_broadcast_reply_repository),
+  ) -> BroadcastQueryResponse:
+    try:
+      scope = await policy.resolve(body.reply_chat_id)
+    except Exception as exc:
+      log.exception(
+        "Failed to read the broadcast-reply allow-list for chat_id=%s: %s",
+        body.reply_chat_id,
+        exc,
+      )
+      raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Could not check whether this chat may query the broadcast",
+      ) from exc
+    if scope is None:
+      raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="This chat may not query the broadcast",
+      )
+
+    try:
+      quota = await reply_repo.consume(
+        broadcast_chat_id=scope.broadcast_chat_id,
+        telegram_user_id=body.telegram_user_id,
+      )
+    except Exception as exc:
+      # A gate that opens when it cannot be read is not a gate.
+      log.exception(
+        "Failed to apply the broadcast-reply allowance for telegram_user_id=%s: %s",
+        body.telegram_user_id,
+        exc,
+      )
+      raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Could not check the reply allowance",
+      ) from exc
+
+    if not quota.allowed:
+      log.info(
+        "broadcast query refused chat_id=%s telegram_user_id=%s level=%d",
+        scope.broadcast_chat_id,
+        body.telegram_user_id,
+        quota.level,
+      )
+      return BroadcastQueryResponse(
+        queued=False,
+        allowed=False,
+        level=quota.level,
+        muted_until=quota.muted_until,
+        notify=quota.notify,
+      )
+
+    query = BroadcastQuery(
+      kind=body.kind,
+      broadcast_chat_id=scope.broadcast_chat_id,
+      reply_chat_id=body.reply_chat_id,
+      reply_thread_id=body.reply_thread_id,
+      reply_to_message_id=body.reply_to_message_id,
+      telegram_user_id=body.telegram_user_id,
+      signal_uxid=body.signal_uxid,
+      symbol=body.symbol,
+      offset=body.offset,
+      limit=BROADCAST_QUERY_PAGE_SIZE,
+      asked_at=datetime.now(timezone.utc),
+      edit_message_id=body.edit_message_id,
+    )
+    publisher = getattr(request.app.state, "broadcast_query_publisher", None)
+    if publisher is None or not await publisher.publish(query):
+      raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Could not queue the question",
+      )
+    return BroadcastQueryResponse(queued=True, allowed=True)
 
   @router.get(
     "/{telegram_user_id}/trades",

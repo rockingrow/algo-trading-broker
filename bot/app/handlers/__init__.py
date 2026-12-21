@@ -12,6 +12,10 @@ app/handlers/__init__.py — Router aggregation.
 - signals: /signal, the lookup of one trade by the id its message carries. On
   the protected router because the broker answers linked users only, though the
   trade itself is not scoped to an account — the id was read off a broadcast.
+- broadcast_reply: NO AuthMiddleware — the people in a broadcast channel are
+  readers, not account owners, so requiring a link would refuse almost all of
+  them. The operator's per-chat allow-list, checked by the broker, is what takes
+  its place. See the router's docstring.
 - trade_card: NO AuthMiddleware — its buttons act on a specific trade, which
   the broker authorises against every account the caller is linked to rather
   than the active one. See the router's docstring.
@@ -24,6 +28,7 @@ from aiogram import Router
 from app.handlers import (
   account,
   admin,
+  broadcast_reply,
   commands,
   link,
   signals,
@@ -50,6 +55,10 @@ def get_routers() -> list[Router]:
   return [
     admin.router,
     start.router,
+    # Before the user routers: its own chat-type filter keeps it to groups, and
+    # a mention there must not fall through to a handler expecting a private
+    # chat with a linked account behind it.
+    broadcast_reply.router,
     start.help_router,
     link.router,
     trade_card.router,

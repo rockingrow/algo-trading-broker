@@ -35,6 +35,10 @@ from broker.security.redaction import redact_secrets
 from broker.services.broadcast_clean_service import BroadcastCleanService
 from broker.services.broadcast_expiry_job import BroadcastExpiryJob
 from broker.services.chart_service import ChartStore, PositionChartConsumer
+from broker.services.broadcast_query_service import (
+  BroadcastQueryConsumer,
+  BroadcastQueryPublisher,
+)
 from broker.services.demo_signal_service import DemoSignalConsumer
 from broker.services.nats_service import (
   NatsPublisher,
@@ -42,6 +46,7 @@ from broker.services.nats_service import (
   TradeEventConsumer,
 )
 from broker.services.notification_service import (
+  BroadcastReplyNotifier,
   QueuedNotifier,
   TelegramNotification,
 )
@@ -203,6 +208,17 @@ async def lifespan(app: FastAPI):
         notifier=demo_notifier,
         connection=nats_client,
       ),
+      # Reader lookups asked by mentioning the bot under a broadcast. Given no
+      # publisher and no signal repository, like the drill above: it answers
+      # questions and can reach no worker. One at a time on purpose — see
+      # broker/services/broadcast_query_service.py.
+      BroadcastQueryConsumer(
+        repository=SqlAlchemyBroadcastMessageRepository(),
+        setting_repository=setting_repo,
+        notifier=BroadcastReplyNotifier(),
+        charts=chart_store,
+        connection=nats_client,
+      ),
       SignalWorker(service=signal_service, connection=nats_client),
       SignalRetryJob(
         service=signal_service,
@@ -214,6 +230,10 @@ async def lifespan(app: FastAPI):
       await _start(stack, producer)
 
     app.state.publisher = publisher
+    # The endpoint the bot posts a reader's question to publishes on core NATS
+    # and nothing else; it holds no database handle, so a burst of mentions
+    # never reaches the pool the webhook path shares.
+    app.state.broadcast_query_publisher = BroadcastQueryPublisher(nats_client)
     app.state.broadcast_cleaner = broadcast_cleaner
     # The webhook route builds its own request-scoped service, but the deferred
     # queue must outlive the request that filled it.

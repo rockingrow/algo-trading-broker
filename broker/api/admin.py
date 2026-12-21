@@ -13,6 +13,8 @@ from broker.constants import (
   NOTIFICATION_INCLUDE_SIGNAL_RAW,
   NOTIFICATION_TIMEZONE_KEY,
   PRIVATE_REPLY_NOTIFY_KEY,
+  BROADCAST_REPLY_CHAT_IDS_KEY,
+  BROADCAST_REPLY_MUTE_SECONDS,
   PUBLIC_BROADCAST_CHAT_IDS_KEY,
   PUBLIC_REPLY_NOTIFY_KEY,
   SIGNAL_BLOCKED,
@@ -30,6 +32,7 @@ from broker.providers import (
   get_account_repository,
   get_admin_notifier,
   get_broadcast_cleaner,
+  get_broadcast_reply_repository,
   get_publisher,
   get_setting_repository,
   get_signal_lookup,
@@ -38,6 +41,7 @@ from broker.providers import (
 )
 from broker.interfaces import (
   AccountRepository,
+  BroadcastReplyRepository,
   Notifier,
   SettingRepository,
   SignalBroadcaster,
@@ -65,6 +69,10 @@ from broker.schemas.admin_schema import (
   CryptoMaxLeverageRequest,
   MaxOpenOrdersRequest,
   NotificationTimezoneRequest,
+  BroadcastReplyChatIdsRequest,
+  BroadcastReplyMuteEntry,
+  BroadcastReplyMutesResponse,
+  BroadcastReplyUnmuteRequest,
   PublicBroadcastChatIdsRequest,
   ReplyNotifyRequest,
   RotateTokenResponse,
@@ -524,6 +532,160 @@ def get_admin_router() -> APIRouter:
     )
 
     return SettingValueResponse(setting=PUBLIC_BROADCAST_CHAT_IDS_KEY, value=value)
+
+  @router.get(
+    "/settings/broadcast-reply-chat-ids",
+    tags=["settings"],
+    summary="Get the chats allowed to query the broadcast",
+    response_model=SettingValueResponse,
+    responses=AUTH_RESPONSES,
+  )
+  async def get_broadcast_reply_chat_ids(
+    setting_repo: SettingRepository = Depends(get_setting_repository),
+  ) -> SettingValueResponse:
+    """Current BROADCAST_REPLY_CHAT_IDS_KEY value (comma-separated, empty when
+    the reader lookups are off)."""
+    value = await setting_repo.get(BROADCAST_REPLY_CHAT_IDS_KEY) or ""
+    return SettingValueResponse(setting=BROADCAST_REPLY_CHAT_IDS_KEY, value=value)
+
+  @router.post(
+    "/settings/broadcast-reply-chat-ids",
+    tags=["settings"],
+    summary="Set the chats allowed to query the broadcast",
+    responses={
+      **AUTH_RESPONSES,
+      500: {"description": "Failed to persist the setting."},
+    },
+  )
+  async def set_broadcast_reply_chat_ids(
+    body: BroadcastReplyChatIdsRequest,
+    setting_repo: SettingRepository = Depends(get_setting_repository),
+    notifier: Notifier = Depends(get_admin_notifier),
+  ) -> SettingValueResponse:
+    """Replace the chats whose members may read the broadcast back by mentioning
+    the bot.
+
+    This list is the whole authorisation of the reader lookups. It is
+    deliberately not derived from the chats the broker broadcasts to: being
+    broadcast to is not permission to interrogate, and a chat answers questions
+    only once it is named here. Each entry also decides *which* broadcast its
+    questions are answered about, which is what lets a channel's discussion
+    group ask about the channel (``<reply_chat_id>=<broadcast_chat_id>``).
+
+    An empty list is accepted on purpose: it is how the lookups are turned off.
+    Nothing already posted is affected — the answers already in a chat are
+    deleted on their own timers.
+    """
+    value = ",".join(_normalise_chat_ids(",".join(body.chat_ids)))
+
+    ok = await setting_repo.set(BROADCAST_REPLY_CHAT_IDS_KEY, value)
+    if not ok:
+      raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Failed to update broker setting",
+      )
+
+    log.info("%s updated -> %s", BROADCAST_REPLY_CHAT_IDS_KEY, value)
+    await notifier.send_message(
+      f"{em.GEAR} <b>Broker setting changed</b>\n"
+      f"Setting: <code>{BROADCAST_REPLY_CHAT_IDS_KEY}</code>\n"
+      f"Chats: <b>{value or '(none — broadcast replies off)'}</b>\n"
+    )
+
+    return SettingValueResponse(setting=BROADCAST_REPLY_CHAT_IDS_KEY, value=value)
+
+  @router.get(
+    "/settings/broadcast-reply-mutes",
+    tags=["settings"],
+    summary="List the readers currently barred from the lookups",
+    response_model=BroadcastReplyMutesResponse,
+    responses=AUTH_RESPONSES,
+  )
+  async def get_broadcast_reply_mutes(
+    broadcast_chat_id: str | None = None,
+    reply_repo: BroadcastReplyRepository = Depends(get_broadcast_reply_repository),
+  ) -> BroadcastReplyMutesResponse:
+    """Who is muted right now, optionally for one broadcast only.
+
+    Only mutes still in force: a row whose ``muted_until`` has passed is history,
+    and the strikes it left behind are not something an operator acts on.
+    """
+    rows = await reply_repo.list_muted(broadcast_chat_id=broadcast_chat_id)
+    return BroadcastReplyMutesResponse(
+      mutes=[
+        BroadcastReplyMuteEntry(
+          broadcast_chat_id=row.broadcast_chat_id,
+          telegram_user_id=row.telegram_user_id,
+          level=min(row.strikes, len(BROADCAST_REPLY_MUTE_SECONDS)),
+          strikes=row.strikes,
+          muted_until=row.muted_until,
+        )
+        for row in rows
+        if row.muted_until is not None
+      ]
+    )
+
+  @router.post(
+    "/settings/broadcast-reply-mutes/lift",
+    tags=["settings"],
+    summary="Lift one reader's mute",
+    responses={
+      **AUTH_RESPONSES,
+      404: {"description": "That reader is not on record for this broadcast."},
+    },
+  )
+  async def lift_broadcast_reply_mute(
+    body: BroadcastReplyUnmuteRequest,
+    reply_repo: BroadcastReplyRepository = Depends(get_broadcast_reply_repository),
+    notifier: Notifier = Depends(get_admin_notifier),
+  ) -> BroadcastReplyMutesResponse:
+    """Clear a mute by hand, and the strikes behind it.
+
+    The escalation tops out at a day, which is a long time to be wrong about
+    somebody — a reader who tripped the allowance by pasting a list of ids, or
+    one muted by a burst that was not theirs, has no way back on their own. This
+    is that way back, and it is deliberately the operator's to use rather than
+    anything automatic.
+
+    Answers with the mutes still in force for that broadcast, so the caller sees
+    the list it was reading update rather than having to ask again.
+    """
+    lifted = await reply_repo.unmute(
+      broadcast_chat_id=body.broadcast_chat_id,
+      telegram_user_id=body.telegram_user_id,
+    )
+    if not lifted:
+      raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="No broadcast-reply record for that reader",
+      )
+
+    log.info(
+      "broadcast reply mute lifted chat_id=%s telegram_user_id=%s",
+      body.broadcast_chat_id,
+      body.telegram_user_id,
+    )
+    await notifier.send_message(
+      f"{em.GEAR} <b>Broadcast reply mute lifted</b>\n"
+      f"Broadcast: <code>{body.broadcast_chat_id}</code>\n"
+      f"Reader: <code>{body.telegram_user_id}</code>\n"
+      "Their strikes were forgiven with it."
+    )
+
+    rows = await reply_repo.list_muted(broadcast_chat_id=body.broadcast_chat_id)
+    return BroadcastReplyMutesResponse(
+      mutes=[
+        BroadcastReplyMuteEntry(
+          broadcast_chat_id=row.broadcast_chat_id,
+          telegram_user_id=row.telegram_user_id,
+          level=min(row.strikes, len(BROADCAST_REPLY_MUTE_SECONDS)),
+          strikes=row.strikes,
+          muted_until=row.muted_until,
+        )
+        for row in rows
+        if row.muted_until is not None
+      ]
+    )
 
   @router.get(
     "/settings/private-reply-notify",

@@ -13,6 +13,7 @@ from fastapi import Depends, HTTPException, Request, status
 from broker.db.repository import (
   SqlAlchemyAccountRepository,
   SqlAlchemyBroadcastMessageRepository,
+  SqlAlchemyBroadcastReplyRepository,
   SqlAlchemySettingRepository,
   SqlAlchemySignalRepository,
   SqlAlchemyTradeBroadcastRepository,
@@ -22,6 +23,7 @@ from broker.db.repository import (
 from broker.interfaces import (
   AccountRepository,
   BroadcastMessageRepository,
+  BroadcastReplyRepository,
   Notifier,
   SettingRepository,
   SignalBroadcaster,
@@ -37,6 +39,7 @@ from broker.services.broadcast_service import (
   SignalBroadcastService,
 )
 from broker.services.chart_service import ChartStore
+from broker.services.broadcast_reply_policy import BroadcastReplyPolicy
 from broker.services.notification_service import TelegramNotification
 from broker.services.signal_lookup_service import SignalLookupService
 from broker.services.signal_processing_service import (
@@ -72,6 +75,22 @@ def get_trade_notification_repository() -> TradeNotificationRepository:
 
 def get_broadcast_message_repository() -> BroadcastMessageRepository:
   return SqlAlchemyBroadcastMessageRepository()
+
+
+def get_broadcast_reply_repository() -> BroadcastReplyRepository:
+  return SqlAlchemyBroadcastReplyRepository()
+
+
+def get_broadcast_reply_policy(
+  setting_repository: SettingRepository = Depends(get_setting_repository),
+) -> BroadcastReplyPolicy:
+  """Resolves which broadcast a chat's mentions may be answered about.
+
+  Request-scoped and stateless: it reads one setting. The pairing it returns is
+  the whole authorisation of a reader lookup, which is why it is resolved here,
+  in the request, and never carried in anything the bot sends.
+  """
+  return BroadcastReplyPolicy(setting_repository)
 
 
 def get_signal_lookup(

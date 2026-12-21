@@ -1,0 +1,25 @@
+info:
+  name: Broadcast Query - Signal
+  type: http
+  seq: 15
+
+http:
+  method: POST
+  url: "{{url}}/v1/telegram/broadcast/queries"
+  body:
+    type: json
+    data: |-
+      {
+        "kind": "signal",
+        "telegram_user_id": 123456789,
+        "reply_chat_id": "-1002222222222",
+        "reply_to_message_id": 48211,
+        "signal_uxid": "9F2C4B7E18A3D605"
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

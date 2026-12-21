@@ -12,9 +12,11 @@ from broker.db.models import (
   BroadcastMessageChat,
   BroadcastMessageLog,
   BroadcastMessageWorker,
+  BroadcastReplyMute,
   Signal,
   Trade,
 )
+from broker.domain.broadcast_reply import ReplyQuota
 from broker.schemas.account_schema import AccountLinkSummary, MarketTypeEnum
 from broker.schemas.core import (
   BotPlatformTypeEnum,
@@ -323,6 +325,19 @@ class BroadcastMessageRepository(Protocol):
 
   async def find_cycle_by_uxid(self, signal_uxid: str) -> BroadcastCycleView | None: ...
 
+  async def list_cycles_for_chat(
+    self,
+    chat_id: str,
+    *,
+    symbol: str | None = None,
+    limit: int = 10,
+    offset: int = 0,
+  ) -> tuple[list[BroadcastMessage], int]: ...
+
+  async def find_cycle_for_chat(
+    self, chat_id: str, signal_uxid: str
+  ) -> BroadcastCycleView | None: ...
+
   async def find_cycle_id(
     self, *, symbol: str, strategy: str, signal_uxid: str
   ) -> uuid.UUID | None: ...
@@ -429,3 +444,27 @@ class TradeRepository(Protocol):
   async def list_open_by_account(self, account_id: str) -> list[Trade]: ...
 
   async def list_distinct_strategies(self) -> list[str]: ...
+
+
+@runtime_checkable
+class BroadcastReplyRepository(Protocol):
+  """The broadcast-reply allowance and its escalating mutes.
+
+  One method does the work: :meth:`consume` counts a question against its
+  asker's allowance and says whether it may be served, mutating the row for
+  both halves of that decision in one locked statement.
+  """
+
+  async def consume(
+    self,
+    *,
+    broadcast_chat_id: str,
+    telegram_user_id: int,
+    now: datetime | None = None,
+  ) -> ReplyQuota: ...
+
+  async def list_muted(
+    self, *, broadcast_chat_id: str | None = None, now: datetime | None = None
+  ) -> list[BroadcastReplyMute]: ...
+
+  async def unmute(self, *, broadcast_chat_id: str, telegram_user_id: int) -> bool: ...

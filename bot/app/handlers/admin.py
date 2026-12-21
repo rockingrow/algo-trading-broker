@@ -67,6 +67,7 @@ from app.states import (
   AdminCryptoMaxLeverage,
   AdminMaxOpenOrders,
   AdminLinkAccount,
+  AdminBroadcastReplyChats,
   AdminPublicBroadcastChats,
   CreateAccount,
   SetStrategyMagicMap,
@@ -1331,6 +1332,177 @@ async def prompt_admin_public_chats_text(message: Message) -> None:
   await message.answer(
     f"{emojis.WARNING} Please send the chat ids as text, comma-separated."
   )
+
+
+# ── /admin_broadcast_reply_chats ────────────────────────────────────
+# Which chats may read the broadcast back by mentioning the bot
+# (``@bot signal <id>`` / ``@bot signals [SYMBOL]``). This list is the whole
+# authorisation of that feature — it is deliberately not derived from the chats
+# the broker broadcasts to, because being broadcast to is not permission to
+# interrogate. Sending "-" clears it, which turns the lookups off.
+#
+# An entry may also map one chat to another (``<reply_chat>=<broadcast_chat>``),
+# which is what a channel needs: nobody can post in a channel, so a reader's
+# mention arrives in its linked discussion group instead, under a different id.
+
+
+@router.message(Command("admin_broadcast_reply_chats", "broadcast_reply_chats"))
+async def cmd_admin_broadcast_reply_chats(
+  message: Message, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  await state.clear()
+  current = await broker_admin.get_broadcast_reply_chat_ids()
+  if current is None:
+    await message.answer(f"{emojis.WARNING} Failed to fetch current chats.")
+    return
+  await state.set_state(AdminBroadcastReplyChats.waiting_for_chat_ids)
+  value = str(current.get("value") or "")
+  shown = html.escape(value) if value else "<i>(none — replies off)</i>"
+  await message.answer(
+    f"{emojis.GEAR} <b>Chats allowed to query signals</b>\n\n"
+    f"Current: <code>{shown}</code>\n\n"
+    "Send the new list, comma-separated. A bare id means the chat asks about "
+    "its own broadcast:\n"
+    "<code>-1001234567890</code>\n\n"
+    "For a channel, map its discussion group to it — people cannot post in a "
+    "channel, so the mention arrives in the group:\n"
+    "<code>-1002222222222=-1001111111111</code>\n\n"
+    "Send <code>-</code> to turn the lookups off, or /cancel to abort."
+  )
+
+
+@router.message(AdminBroadcastReplyChats.waiting_for_chat_ids, Command("cancel"))
+async def cancel_admin_broadcast_reply_chats(
+  message: Message, state: FSMContext
+) -> None:
+  await state.clear()
+  await message.answer("Cancelled.")
+
+
+@router.message(
+  AdminBroadcastReplyChats.waiting_for_chat_ids, F.text & ~F.text.startswith("/")
+)
+async def receive_admin_broadcast_reply_chats(
+  message: Message, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  raw = (message.text or "").strip()
+  chat_ids = [] if raw == "-" else [c.strip() for c in raw.split(",") if c.strip()]
+
+  result = await broker_admin.set_broadcast_reply_chat_ids(chat_ids)
+  await state.clear()
+  if result is None:
+    await message.answer(
+      f"{emojis.CROSS} Failed to update the list. Run "
+      "/admin_broadcast_reply_chats to retry."
+    )
+    return
+  value = str(result.get("value") or "")
+  shown = html.escape(value) if value else "<i>(none — replies off)</i>"
+  await message.answer(
+    f"{emojis.CHECK} <b>Query-allowed chats updated</b>\n"
+    f"New value: <code>{shown}</code>"
+  )
+
+
+@router.message(AdminBroadcastReplyChats.waiting_for_chat_ids, ~F.text)
+async def prompt_admin_broadcast_reply_chats_text(message: Message) -> None:
+  await message.answer(
+    f"{emojis.WARNING} Please send the chat ids as text, comma-separated."
+  )
+
+
+# ── /admin_broadcast_reply_mutes ────────────────────────────────────
+# Who is currently barred from the reader lookups, and the way back.
+#
+# The escalation tops out at a day, which is a long time to be wrong about
+# somebody: a reader who tripped the allowance pasting a list of ids, or who was
+# caught by a burst that was not theirs, cannot undo it from their side. This is
+# the only route back, and it is deliberately the operator's to take rather than
+# anything automatic — lifting also forgives the strikes, so the next slip
+# starts from a minute again instead of a day.
+
+
+async def _show_broadcast_reply_mutes(
+  message: Message, broker_admin: BrokerClientAdmin, offset: int = 0
+) -> None:
+  payload = await broker_admin.get_broadcast_reply_mutes()
+  if payload is None:
+    await message.answer(f"{emojis.CROSS} Couldn't reach the broker.")
+    return
+  tz_offset = offset_hours_from_payload(await broker_admin.get_notification_timezone())
+  page = paged_lists.BROADCAST_REPLY_MUTES.page(payload.get("mutes") or [], offset)
+  await message.answer(
+    messages.AdminMessages.format_broadcast_reply_mutes(page, tz_offset),
+    reply_markup=inline.broadcast_reply_mutes_keyboard(page),
+  )
+
+
+@router.message(Command("admin_broadcast_reply_mutes", "broadcast_reply_mutes"))
+async def cmd_admin_broadcast_reply_mutes(
+  message: Message, state: FSMContext, broker_admin: BrokerClientAdmin
+) -> None:
+  await state.clear()
+  await _show_broadcast_reply_mutes(message, broker_admin)
+
+
+@router.callback_query(F.data.startswith("abrmlift:"))
+async def cb_lift_broadcast_reply_mute(
+  call: CallbackQuery, broker_admin: BrokerClientAdmin
+) -> None:
+  """Lift one mute and redraw the listing in place."""
+  parts = (call.data or "").split(":")
+  if len(parts) != 3 or call.message is None:
+    await call.answer()
+    return
+  broadcast_chat_id = parts[1]
+  try:
+    telegram_user_id = int(parts[2])
+  except ValueError:
+    await call.answer()
+    return
+
+  payload = await broker_admin.lift_broadcast_reply_mute(
+    broadcast_chat_id, telegram_user_id
+  )
+  if payload is None:
+    # Either the broker is unreachable or that reader has no record — both are
+    # "nothing changed", and the operator is looking at a list that may now be
+    # stale either way.
+    await call.answer("Could not lift that mute.", show_alert=True)
+    return
+
+  tz_offset = offset_hours_from_payload(await broker_admin.get_notification_timezone())
+  page = paged_lists.BROADCAST_REPLY_MUTES.page(payload.get("mutes") or [])
+  await safe_edit_text(
+    call.message,
+    messages.AdminMessages.format_broadcast_reply_mutes(page, tz_offset),
+    inline.broadcast_reply_mutes_keyboard(page),
+  )
+  await call.answer("Mute lifted.")
+
+
+@router.callback_query(F.data.startswith("abrm:"))
+async def cb_broadcast_reply_mutes_page(
+  call: CallbackQuery, broker_admin: BrokerClientAdmin
+) -> None:
+  paged = paged_lists.BROADCAST_REPLY_MUTES
+  parsed = paged.parse(call.data)
+  if parsed is None or call.message is None:
+    await call.answer()
+    return
+  _args, offset = parsed
+  payload = await broker_admin.get_broadcast_reply_mutes()
+  if payload is None:
+    await call.answer("Could not load the mutes.", show_alert=True)
+    return
+  tz_offset = offset_hours_from_payload(await broker_admin.get_notification_timezone())
+  page = paged.page(payload.get("mutes") or [], offset)
+  await safe_edit_text(
+    call.message,
+    messages.AdminMessages.format_broadcast_reply_mutes(page, tz_offset),
+    inline.broadcast_reply_mutes_keyboard(page),
+  )
+  await call.answer()
 
 
 # ── /admin_private_reply_notify, /admin_public_reply_notify ─────────
