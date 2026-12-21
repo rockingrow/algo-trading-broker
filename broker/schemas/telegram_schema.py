@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from broker.schemas.account_schema import MarketTypeEnum
 from broker.schemas.trade_schema import TradeResponse
@@ -48,71 +48,6 @@ class SignalResponse(BaseModel):
       "ended — including a trade whose broadcast was cut down to one line"
     ),
   )
-
-
-class BroadcastQueryRequest(BaseModel):
-  """A reader's question about a broadcast, as the bot relays it.
-
-  The bot sends what it read off the Telegram update and nothing it decided for
-  itself. ``reply_chat_id`` is the chat the mention arrived in; which broadcast
-  that chat may be asked about is resolved by the broker from the operator's
-  allow-list, never from this request.
-  """
-
-  kind: Literal["signal", "signals"]
-  telegram_user_id: int
-  reply_chat_id: str = Field(..., min_length=1, max_length=64)
-  reply_thread_id: Optional[int] = Field(
-    default=None, description="Forum topic the mention was posted in, if any"
-  )
-  reply_to_message_id: Optional[int] = Field(
-    default=None, description="The mention itself, so the answer threads under it"
-  )
-  signal_uxid: Optional[str] = Field(
-    default=None, description="`signal` only: the trade asked for"
-  )
-  symbol: Optional[str] = Field(
-    default=None, max_length=50, description="`signals` only: narrow to one symbol"
-  )
-  offset: int = Field(default=0, ge=0)
-  edit_message_id: Optional[int] = Field(
-    default=None,
-    description=(
-      "Set when a page of the list is being turned: the answer rewrites that "
-      "message instead of posting another one"
-    ),
-  )
-
-  @model_validator(mode="after")
-  def _signal_needs_an_id(self) -> "BroadcastQueryRequest":
-    """Refuse ``kind="signal"`` with no trade named, with a 422.
-
-    The same rule guards :class:`BroadcastQuery`, the envelope this becomes. It
-    has to be here too: that one is built inside the handler, after both gates
-    have run, so a question that only failed there would answer 500 having
-    already spent the asker's allowance. Caught at the body, it costs nothing
-    and says what was wrong.
-    """
-    if self.kind == "signal" and not (self.signal_uxid or "").strip():
-      raise ValueError("signal_uxid is required when kind is 'signal'")
-    return self
-
-
-class BroadcastQueryResponse(BaseModel):
-  """What became of the question, and what the asker should be told.
-
-  ``queued`` is the only success. ``allowed`` false means the anti-spam gate
-  refused it; ``notify`` says whether this is the first refusal under the
-  current mute, which is the only one the bot answers — repeating "you are
-  muted" on every further mention would hand whoever is spamming exactly what
-  they are after, a bot that keeps posting.
-  """
-
-  queued: bool
-  allowed: bool
-  level: int = Field(default=0, description="0 not muted; 1 minutes, 2 hours, 3 a day")
-  muted_until: Optional[datetime] = None
-  notify: bool = False
 
 
 class LinkedAccountResponse(BaseModel):

@@ -52,11 +52,6 @@ ADMIN_ACCOUNTS: PagedList[Any] = PagedList(
 SIGNAL_CHATS: PagedList[dict[str, Any]] = PagedList(
   "asig", ScreenLayout(fixed_lines=4, lines_per_item=3, buttons_per_item=1)
 )
-# One muted reader per row: the broadcast, who, the level, and when it lifts —
-# two lines at 38 characters — plus a button to lift it.
-BROADCAST_REPLY_MUTES: PagedList[dict[str, Any]] = PagedList(
-  "abrm", ScreenLayout(fixed_lines=5, lines_per_item=2, buttons_per_item=1)
-)
 SETTINGS: PagedList[Any] = PagedList(
   "asetpg", ScreenLayout(fixed_lines=8, lines_per_item=1, buttons_per_item=1)
 )

@@ -71,26 +71,6 @@ CHART_SUBJECT_PREFIX = "CHARTS"
 CHART_SUBJECT_FILTER = "CHARTS.>"
 CHART_REDRAW_SUBJECT = "CHART_REDRAW"
 
-# Core-NATS namespace the broadcast-reply lookups are queued on — see
-# ``broker/services/broadcast_query_service.py``. A reader who mentions the bot
-# under a broadcast gets their question published here and answered by a single
-# consumer, one at a time, instead of every question racing straight into the
-# database pool the webhook path and the dispatcher share.
-#
-# Its own first token, like the two above, so it is captured by no JetStream
-# stream and no worker subscribes to it: a question commands nothing.
-#
-# Deliberately **not** backed by a stream. A lookup is interactive, and the
-# answer is deleted from the chat after
-# ``BROADCAST_REPLY_TTL_SECONDS`` anyway, so a question that could not be
-# served while it was being asked is worth dropping, not storing: a durable
-# backlog would keep answering a burst for as long after it ended as it took to
-# make, each answer landing in front of somebody who stopped waiting. The
-# envelope carries its own deadline for the same reason — see
-# ``BROADCAST_QUERY_TTL_SECONDS``.
-BROADCAST_QUERY_SUBJECT_PREFIX = "BROADCAST_QUERY"
-BROADCAST_QUERY_SUBJECT_FILTER = "BROADCAST_QUERY.>"
-
 # Window (seconds) in which JetStream rejects a second message carrying a
 # ``Nats-Msg-Id`` it has already stored. The webhook path retries an enqueue whose
 # PubAck did not arrive in time, and that ack may simply have been slow rather

@@ -101,7 +101,6 @@ def recorder(monkeypatch) -> Recorder:
     "TradeEventConsumer",
     "SystemEventConsumer",
     "DemoSignalConsumer",
-    "BroadcastQueryConsumer",
     "PositionChartConsumer",
     "SignalWorker",
     "SignalRetryJob",

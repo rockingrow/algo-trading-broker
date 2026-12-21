@@ -72,13 +72,8 @@ def _box(text: str) -> str:
 _CODE_TAG = re.compile(r"</?code>")
 
 
-def box_broadcast(text: str) -> str:
+def _box_broadcast(text: str) -> str:
   """Box a broadcast body, unless it is one of a closed trade's short bodies.
-
-  Public because the reader lookups post the same body into the same chats and
-  have to box it identically — a trade read back should look like the trade, not
-  like a second rendering of it. See
-  ``broker/services/broadcast_query_service.py``.
 
   Telegram draws ``<pre>`` as a quote with a copy button, which a finished
   trade has no use for. A closed body that still carries its full history is
@@ -386,7 +381,7 @@ class BroadcastNotifier:
   Like :class:`TelegramNotification`, the body is wrapped in the same
   ``<pre>`` box so a cycle reads the same way in the chat as every other
   broker notification — except a closed trade's short bodies, which go out as
-  plain text (see :func:`box_broadcast`).
+  plain text (see :func:`_box_broadcast`).
 
   :class:`TradeCardNotifier` reuses this whole path for the per-owner trade
   card — same HTTP calls, same error classification — and only overrides what
@@ -396,7 +391,7 @@ class BroadcastNotifier:
 
   #: Body formatting applied to every send/edit. Overridable: a trade card
   #: carries its own ``<b>`` markup and must not be boxed.
-  format_text = staticmethod(box_broadcast)
+  format_text = staticmethod(_box_broadcast)
 
   #: Errors that make a message unrecoverable for *this* channel.
   gone_markers: tuple[str, ...] = _MESSAGE_GONE_MARKERS
@@ -566,11 +561,7 @@ class BroadcastNotifier:
     return (await self.send_reply(target, reply_to_message_id, text)).outcome
 
   async def send_reply(
-    self,
-    target: ChatTarget,
-    reply_to_message_id: str,
-    text: str,
-    reply_markup: dict | None = None,
+    self, target: ChatTarget, reply_to_message_id: str, text: str
   ) -> SendResult:
     """Post *text* as a reply to an existing broadcast message.
 
@@ -593,7 +584,7 @@ class BroadcastNotifier:
     """
     if not self._ready(target) or self._cooling_down("reply", target):
       return SendResult(SendOutcome.FAILED, None)
-    payload = self._payload(target, text, reply_markup)
+    payload = self._payload(target, text)
     payload["reply_to_message_id"] = reply_to_message_id
     payload["allow_sending_without_reply"] = True
     try:
@@ -774,100 +765,6 @@ class BroadcastNotifier:
       return SendResult(SendOutcome.UNKNOWN, None)
     return SendResult(SendOutcome.OK, str(message_id))
 
-  async def send_rich_reply(
-    self,
-    target: ChatTarget,
-    reply_to_message_id: str,
-    image_png: bytes,
-    text: str,
-  ) -> SendResult:
-    """:meth:`send_rich_message`, threaded under the message it answers.
-
-    What a reader asking to see a closed trade gets: the chart QTE drew and the
-    body re-rendered from the stored events, in one message, under their own
-    question so the answer is findable in a busy channel.
-
-    ``allow_sending_without_reply`` for the same reason :meth:`send_reply` sets
-    it: the question may be gone by the time its turn comes round, and the
-    answer is still worth posting.
-    """
-    if not self._ready(target) or self._cooling_down("sendRichMessage", target):
-      return SendResult(SendOutcome.FAILED, None)
-    fields = self._media_fields(target)
-    fields["reply_to_message_id"] = str(reply_to_message_id)
-    fields["allow_sending_without_reply"] = "true"
-    request = self._rich_request(fields, text, image_png)
-    try:
-      async with httpx.AsyncClient(timeout=_telegram_timeout()) as client:
-        response = await client.post(self._api_url("sendRichMessage"), **request)
-    except (*_UNKNOWN_SEND_ERRORS, httpx.WriteError) as exc:
-      logger.error(
-        "Telegram rich reply chat_id=%s did not answer (%s)",
-        target.label,
-        type(exc).__name__,
-      )
-      return SendResult(SendOutcome.UNKNOWN, None)
-    except Exception as exc:
-      logger.error(
-        "Exception on Telegram rich reply chat_id=%s: %s",
-        target.label,
-        type(exc).__name__,
-      )
-      return SendResult(SendOutcome.FAILED, None)
-    self._note_rate_limit(response, target)
-    if response.status_code != 200:
-      logger.error(
-        "Telegram rich reply failed chat_id=%s: %s", target.label, response.status_code
-      )
-      return SendResult(
-        SendOutcome.UNKNOWN if response.status_code >= 500 else SendOutcome.FAILED, None
-      )
-    message_id = _safe_json(response).get("message_id")
-    if message_id is None:
-      return SendResult(SendOutcome.UNKNOWN, None)
-    return SendResult(SendOutcome.OK, str(message_id))
-
-  async def delete_message(self, target: ChatTarget, message_id: str) -> bool:
-    """Remove a message this bot sent. True when it is gone.
-
-    Only ever called on the bot's **own** messages, which is what makes the
-    reader lookups cost a channel no permissions: the Bot API lets a bot delete
-    what it sent in a group without any admin right, while deleting somebody
-    else's message needs ``can_delete_messages``. Telegram stops allowing it 48
-    hours after the send.
-
-    A failure is logged and swallowed: the worst case is an answer that
-    outstays its welcome in the chat, which is not worth raising into a caller
-    that has already done its job.
-    """
-    if not self._ready(target):
-      return False
-    try:
-      async with httpx.AsyncClient(timeout=_telegram_timeout()) as client:
-        response = await client.post(
-          self._api_url("deleteMessage"),
-          json={"chat_id": target.chat_id, "message_id": int(message_id)},
-        )
-    except Exception as exc:
-      logger.warning(
-        "Telegram delete chat_id=%s message_id=%s failed (%s)",
-        target.label,
-        message_id,
-        type(exc).__name__,
-      )
-      return False
-    if response.status_code == 200:
-      return True
-    # "message to delete not found" is the ordinary outcome when a reader or an
-    # admin removed it first; nothing to recover.
-    logger.debug(
-      "Telegram delete chat_id=%s message_id=%s refused: %s",
-      target.label,
-      message_id,
-      response.text,
-    )
-    return False
-
   async def edit_caption(
     self, target: ChatTarget, message_id: str, caption: str
   ) -> EditOutcome:
@@ -1022,47 +919,6 @@ class TradeCardNotifier(BroadcastNotifier):
       return False
     if not self.bot_token or not target.chat_id:
       logger.warning("BOT_TELEGRAM_TOKEN and a chat id must be set for trade cards.")
-      return False
-    return True
-
-
-class BroadcastReplyNotifier(BroadcastNotifier):
-  """Answers a reader who asked about a broadcast by mentioning the bot.
-
-  Two differences from :class:`BroadcastNotifier`, both following from who is
-  being answered:
-
-  * **The bot-service token.** The mention was aimed at the bot people actually
-    talk to, and only that bot can delete its own answer later or hand a button
-    press back to the polling loop — a keyboard sent with the broker's
-    send-only token would produce callback queries nobody is listening for.
-  * **No ``<pre>`` box.** The answer composes its own markup: a looked-up trade
-    is boxed exactly as the channel boxes it, while the signal list is a table
-    that brings its own box. Boxing again would nest one inside the other.
-
-  Silently no-ops when Telegram is disabled or the token is unset, like the
-  trade cards do, so a deployment that does not share the bot token simply
-  never answers a mention.
-  """
-
-  format_text = staticmethod(lambda text: text)
-  gone_markers = _DM_GONE_MARKERS
-
-  def __init__(self, bot_token: str | None = None) -> None:
-    super().__init__(
-      bot_token=bot_token
-      if bot_token is not None
-      else settings.telegram.SERVICE_BOT_TOKEN
-    )
-
-  def _ready(self, target: ChatTarget) -> bool:
-    if not self.enabled:
-      logger.debug("Telegram notifications are disabled in settings.")
-      return False
-    if not self.bot_token or not target.chat_id:
-      logger.warning(
-        "BOT_TELEGRAM_TOKEN and a chat id must be set for broadcast replies."
-      )
       return False
     return True
 

@@ -281,51 +281,7 @@ position on the same symbol.
 | `broadcast_closed_message_expiry` | `"1"` (unset = enabled) | `POST` / `GET /admin/settings/closed-message-expiry` | Whether a closed trade's broadcast message is cut down to the compact closed body, and then to a single line once its time to live has passed — see [Closed messages collapse to one line](telegram.md#closed-messages-collapse-to-one-line). Bot: `/admin_closed_expiry [enable\|disable]`. |
 | `broadcast_closed_message_ttl_seconds` | unset (= `BROADCAST_CLOSED_MESSAGE_TTL_SECONDS`, `259200`) | `POST` / `GET /admin/settings/closed-message-ttl` | Seconds between a trade closing and its broadcast message becoming due for deletion. Read when a trade closes. Bot: `/admin_closed_ttl [seconds]`. |
 | `max_retry_timeout` | `"60"` | — (edit directly) | Seconds of history included in the `retry_signals` replay sent to a freshly-connected worker |
-| `broadcast_reply_chat_ids` | `""` | `POST` / `GET /admin/settings/broadcast-reply-chat-ids` | Comma-separated chats whose members may read the broadcast back by mentioning the bot (`@bot signal <id>` / `@bot signals [SYMBOL]`). A bare id means the chat asks about its own broadcast; `<reply_chat_id>=<broadcast_chat_id>` maps a channel's discussion group to the channel, which is what a channel needs since nobody can post in one. This list is the whole authorisation of the lookups — being broadcast to is not permission to interrogate. Empty turns them off. Bot: `/admin_broadcast_reply_chats`. |
 | `max_open_orders` | `"5"` (unset = `5`) | `POST` / `GET /admin/settings/max-open-orders` | Broker-wide cap on concurrently open positions, inherited by every account whose `accounts.settings` carries no `max_open_orders` of its own. `"0"` disables the cap. Resolved per account and sent in the `settings` block of each `WORKER_CONNECTED_ACK`, and pushed live as `SYSTEM.WORKER_SETTINGS_UPDATE`. Bot: `/admin_max_orders`. |
-
-## `broadcast_reply_mutes` table
-
-One row per (broadcast chat, Telegram user) who has asked the bot to read a
-trade back. Holds both halves of the anti-spam decision: the rolling allowance
-that lets a normal reader through, and the escalation that stops somebody being
-deliberate about it.
-
-| Column | Type | Description |
-| ------- | ------------ | --------------------------------------- |
-| `id` | UUID (PK) | Unique record identifier |
-| `broadcast_chat_id` | String(64) | The broadcast this allowance is counted against |
-| `telegram_user_id` | BigInt | Who asked |
-| `request_count` | Integer | Questions counted inside the current window |
-| `window_started_at` | Timestamptz | When that window opened; reset with the count |
-| `strikes` | Integer | Times this user has gone over the allowance. 1 → a minute, 2 → an hour, 3+ → a day |
-| `muted_until` | Timestamptz | When the current mute lifts. `NULL` = not muted |
-| `warned` | Boolean | Whether this mute has already been announced to the asker |
-| `last_request_at` | Timestamptz | Last question seen, served or refused. Used to tell an active asker from a dormant one, **not** to decay the strikes |
-| `last_strike_at` | Timestamptz | When they last went over the allowance. The strikes decay from **here**, not from `last_request_at`: that one is bumped by every question, so measuring from it meant a reader who used the lookups at all never decayed, and carried a strike for months |
-
-**Why a table and not a dictionary in the bot.** The last level is a day and the
-bot is a process that gets redeployed; a mute kept in memory would be lifted by
-the next release, which is exactly the sort of thing whoever is spamming
-notices. It also lets an operator see who is muted, and why, from SQL.
-
-An operator does not have to reach for SQL, though: `/admin_broadcast_reply_mutes`
-lists who is muted and lifts one with a tap, and lifting forgives the strikes
-with it. The escalation tops out at a day, which is a long time to be wrong
-about somebody — a reader who tripped the allowance pasting a list of ids has no
-way back on their own.
-
-**It is not written once per question.** The bot keeps its own in-process
-allowance and stops answering before it asks the broker anything, so a burst of
-several hundred mentions costs this table the few writes where the level
-actually changed — a counter that recorded every question would be a heavier
-load than the lookups it exists to prevent.
-
-`strikes` is **not** reset by a mute running out: waiting out the clock is not
-evidence of anything, so the next offence escalates. It decays only after
-`BROADCAST_REPLY_STRIKE_DECAY_SECONDS` (a day) of asking nothing at all, and an
-operator lifting a mute by hand clears it outright — they are saying the person
-is fine, not that they have served enough.
 
 ## `broadcast_messages` table
 

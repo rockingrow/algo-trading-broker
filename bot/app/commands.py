@@ -82,14 +82,6 @@ ADMIN_EXTRA_COMMANDS = [
     command="admin_public_chats", description="[ADMIN] Public broadcast chats"
   ),
   BotCommand(
-    command="admin_broadcast_reply_chats",
-    description="[ADMIN] Chats allowed to query signals",
-  ),
-  BotCommand(
-    command="admin_broadcast_reply_mutes",
-    description="[ADMIN] Readers muted from signal lookups",
-  ),
-  BotCommand(
     command="admin_private_reply_notify",
     description="[ADMIN] Private broadcast reply notify",
   ),

@@ -262,14 +262,8 @@ def _format_worker_table(workers) -> str:
   return f"Workers ({len(rows)})\n{header}\n{lines}"
 
 
-def recorded_entry(events: list[dict]) -> dict | None:
-  """The event that opened the trade, or None when the cycle never saw one.
-
-  Public because the reader-facing signal list renders an entry column from the
-  same event the body's entry block is built from
-  (``broker/helpers/broadcast_reply_format.py``); a second definition of "which
-  event opened this trade" is how a table and a body start disagreeing.
-  """
+def _recorded_entry(events: list[dict]) -> dict | None:
+  """The event that opened the trade, or None when the cycle never saw one."""
   return next(
     (
       event
@@ -339,7 +333,7 @@ def _headline(
   (``US30.cash``) would turn into a link, so it goes in ``<code>``, which
   detection skips. Inside a box nothing is detected and nothing is wrapped.
   """
-  entry = recorded_entry(events)
+  entry = _recorded_entry(events)
   action = _event_action(entry) if entry is not None else None
   direction = action_to_emoji(action) if action is not None else em.DEFAULT_SIGNAL
   words = [f"{direction}{outcome_icon}"]
@@ -472,7 +466,7 @@ def format_broadcast_message(
     and status == BroadcastStatusEnum.CLOSED
     and getattr(record, "expires_at", None) is not None
   ):
-    entry = recorded_entry(events)
+    entry = _recorded_entry(events)
     if entry is not None:
       return _format_closed_body(record, events, entry)
 
@@ -653,7 +647,7 @@ def format_broadcast_update_notice(record, event_index: int) -> str | None:
   outcome_icon, result = _outcome(events[: event_index + 1], status)
 
   event = events[event_index]
-  if event is recorded_entry(events):
+  if event is _recorded_entry(events):
     # The entry is what the headline already says.
     label = ""
   elif result == _STOPPED_AFTER_TP1 and _event_action(event) is SignalActionEnum.SL:

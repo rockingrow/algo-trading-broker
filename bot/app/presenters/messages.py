@@ -87,11 +87,6 @@ def _trades_table(data: list[dict[str, Any]], tz_offset_hours: float) -> str:
   )
 
 
-#: What each escalation step is called when a reader or an operator is told
-#: about it. Mirrors ``BROADCAST_REPLY_MUTE_SECONDS`` on the broker side.
-_MUTE_LEVEL_LABEL = {1: "a few minutes", 2: "an hour", 3: "a day"}
-
-
 _TELEGRAM_TEXT_LIMIT = 4096
 
 #: What each ``telegram_state`` means to somebody reading ``/admin_signal``.
@@ -598,8 +593,6 @@ class AdminMessages:
     "/admin_crypto_leverage — Set crypto max leverage\n"
     "/admin_max_orders — Set the default max open positions\n"
     "/admin_public_chats — Public broadcast chats\n"
-    "/admin_broadcast_reply_chats — Chats allowed to query signals\n"
-    "/admin_broadcast_reply_mutes — Readers muted from signal lookups\n"
     "/admin_private_reply_notify — Toggle private broadcast reply notify\n"
     "/admin_public_reply_notify — Toggle public broadcast reply notify\n"
     "/admin_closed_expiry — Toggle collapsing closed broadcast messages\n"
@@ -719,35 +712,6 @@ class AdminMessages:
       if link:
         entry += f'\n  <a href="{_esc(link)}">{_esc(link)}</a>'
       lines.append(entry)
-    return "\n".join(lines)
-
-  @staticmethod
-  def format_broadcast_reply_mutes(page: Page, offset_hours: float) -> str:
-    """Who is barred from the reader lookups, and until when.
-
-    Only mutes still in force — a row whose clock has run out is history, and
-    the strikes it left are not something an operator acts on directly.
-    """
-    if not page.total:
-      return (
-        f"{emojis.CHECK} <b>Broadcast reply mutes</b>\n\n"
-        "Nobody is muted. A reader is muted only by going over the allowance; "
-        "it escalates a minute, an hour, a day."
-      )
-    zone = format_utc_label(offset_hours)
-    lines = [
-      f"{emojis.WARNING} <b>Broadcast reply mutes</b> ({page.range_label}) · {zone}"
-    ]
-    for index, mute in enumerate(page.items, page.offset + 1):
-      level = int(mute.get("level") or 0)
-      label = _MUTE_LEVEL_LABEL.get(level, "a while")
-      lines.append(
-        f"{index}. <code>{_esc(mute.get('telegram_user_id'))}</code>"
-        f" in <code>{_esc(mute.get('broadcast_chat_id'))}</code>"
-        f"\n  {_esc(label)} · lifts {_esc(format_local_time(mute.get('muted_until'), offset_hours, SHORT_TIME_FMT, with_label=False))}"
-        f" · {_esc(mute.get('strikes'))} strike(s)"
-      )
-    lines.append("\nLifting a mute forgives the strikes behind it.")
     return "\n".join(lines)
 
   @staticmethod

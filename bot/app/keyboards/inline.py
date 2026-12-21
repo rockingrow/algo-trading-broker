@@ -103,31 +103,6 @@ def signal_links_keyboard(
   return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
-def broadcast_reply_mutes_keyboard(page: Page) -> Optional[InlineKeyboardMarkup]:
-  """One "lift" button per muted reader → callback ``abrmlift:{chat}:{user}``.
-
-  The chat id goes in the callback data rather than being remembered in state:
-  a listing may cover several broadcasts, and the operator may leave it open for
-  a while before tapping. Both ids are short — a chat id is at most 14 digits
-  with its sign, a user id 10 — so the pair stays well inside the 64-byte limit.
-  """
-  rows = [
-    [
-      InlineKeyboardButton(
-        text=f"{emojis.CHECK} Lift {index}",
-        callback_data=(
-          f"abrmlift:{mute.get('broadcast_chat_id')}:{mute.get('telegram_user_id')}"
-        ),
-      )
-    ]
-    for index, mute in enumerate(page.items, page.offset + 1)
-  ]
-  nav = paged_lists.BROADCAST_REPLY_MUTES.nav_row(page)
-  if nav:
-    rows.append(nav)
-  return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
-
-
 def linked_accounts_picker(page: Page) -> Optional[InlineKeyboardMarkup]:
   """One button per account linked to the caller → callback ``swacc:{id}``
   (the account's row id — a UUID, well under the 64-byte callback-data limit,

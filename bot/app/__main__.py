@@ -23,7 +23,6 @@ from app.middlewares.deps import DepsMiddleware
 from app.middlewares.menu import CommandMenuMiddleware
 from app.services.broker_client import BrokerClientAdmin, BrokerClientUser
 from app.services.menu import CommandMenu
-from app.utils.ephemeral import cancel_pending
 
 log = get_logger("bot")
 
@@ -63,10 +62,6 @@ async def main() -> None:
 
   async def on_shutdown() -> None:
     log.info("Bot shutting down — closing resources")
-    # Drop the timers that would have taken the bot's own broadcast-channel
-    # notices back down. Whatever is still in a chat stays there, which is the
-    # mildest thing that can go wrong here.
-    cancel_pending()
     await broker.aclose()
     await broker_admin.aclose()
     await bot.session.close()

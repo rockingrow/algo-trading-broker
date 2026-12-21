@@ -269,27 +269,6 @@ class CryptoAllowedSymbolRequest(BaseModel):
   )
 
 
-class BroadcastReplyChatIdsRequest(BaseModel):
-  """Request body for POST /settings/broadcast-reply-chat-ids.
-
-  The chats whose members may query the broadcast by mentioning the bot. Each
-  entry is either a bare chat id — the chat a question is asked in is also the
-  chat whose broadcast may be read — or ``<reply_chat_id>=<broadcast_chat_id>``,
-  which is what a channel needs: people cannot post in a channel, so the
-  mention lands in its linked discussion group, and the two carry different ids.
-
-  An empty list is allowed and meaningful: it is how the lookups are turned off.
-  """
-
-  chat_ids: list[str] = Field(
-    default_factory=list,
-    description=(
-      "Chats allowed to query, e.g. ['-1001234567890', "
-      "'-1002222222222=-1001111111111']. Empty disables the lookups."
-    ),
-  )
-
-
 class PublicBroadcastChatIdsRequest(BaseModel):
   """Request body for POST /settings/public-broadcast-chat-ids.
 
@@ -403,33 +382,3 @@ class NotificationTimezoneRequest(BaseModel):
     description="UTC offset in hours applied to the 'Time:' line of Telegram "
     "notifications, e.g. 7 for UTC+7.",
   )
-
-
-class BroadcastReplyMuteEntry(BaseModel):
-  """One reader currently barred from the lookups, and until when."""
-
-  broadcast_chat_id: str = Field(description="The broadcast the mute applies to.")
-  telegram_user_id: int = Field(description="Who is muted.")
-  level: int = Field(description="1 minutes, 2 an hour, 3 a day.")
-  strikes: int = Field(description="Offences on record, which decide the level.")
-  muted_until: datetime = Field(description="When the mute lifts on its own.")
-
-
-class BroadcastReplyMutesResponse(BaseModel):
-  """Everyone muted right now, soonest to be freed last."""
-
-  mutes: list[BroadcastReplyMuteEntry] = Field(default_factory=list)
-
-
-class BroadcastReplyUnmuteRequest(BaseModel):
-  """Request body for POST /settings/broadcast-reply-mutes/lift.
-
-  Lifting a mute forgives the strikes with it. An operator who clears a mute is
-  saying the person is fine, not that they have served enough of it — leaving
-  the strikes would send their next double-tap straight back to a day.
-  """
-
-  broadcast_chat_id: str = Field(
-    min_length=1, max_length=64, description="The broadcast the mute is on."
-  )
-  telegram_user_id: int = Field(description="Who to unmute.")

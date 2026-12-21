@@ -94,46 +94,6 @@ worker table, no chat ids — whoever asks. Backed by `GET
 [`/admin_signal`](#admin-commands) for the operator's form, which adds the chats
 and a link into each.
 
-#### Mentions in a broadcast chat — `@bot signal` / `@bot signals`
-
-`/signal` above works in a private chat with the bot. The same two lookups are
-available **inside the broadcast chat**, by mentioning the bot:
-
-| Mention | What comes back |
-| ------- | --------------- |
-| `@bot signal <id>` | That trade in full — chart and public body, re-rendered from the stored events |
-| `@bot signals` | The trades that chat was sent, as a paged table: `#`, signal id, symbol, TF, entry with its `(TP\|TP1\|TP2\|SL)` levels, last action |
-| `@bot signals XAUUSD` | The same, narrowed to one symbol |
-
-The `#` column pairs each row with a `🔍 <n>` button that opens that trade —
-Telegram renders no link inside a monospace block, and a button answers in the
-channel rather than moving the reader to a private chat. Both answers delete
-themselves after 15 minutes.
-
-**This router answers nothing itself.** It parses the mention, applies an
-in-process burst limit (`app/utils/burst.py` — silent, no round trip) and hands
-the question to `POST /v1/telegram/broadcast/queries`. The broker queues it on
-core NATS and posts the answer with this bot's own token, which is what lets the
-buttons work and lets the broker delete its answer later. So the handlers are
-short on purpose: everything expensive happens where a burst cannot reach the
-webhook path.
-
-**No `AuthMiddleware`.** The people in a broadcast channel are readers, not
-account owners. What takes its place is the operator's per-chat allow-list
-(`/admin_broadcast_reply_chats`), checked by the broker, plus an escalating mute
-per asker — a minute, then an hour, then a day.
-
-**It needs no rights in the channel.** A bot receives a message mentioning its
-username even with privacy mode on, and may delete its own messages without any
-admin right. Nothing here deletes a reader's message.
-
-Two things to get right when setting it up: a broadcast **channel** takes no
-replies at all, so the chat to allow-list is its linked discussion group mapped
-to the channel; and the username readers mention is this bot's
-(`BOT_TELEGRAM_TOKEN`), not the broker's send-only notification bot, because
-only this one polls for updates. See
-[`docs/telegram.md`](../docs/telegram.md#asking-from-inside-the-channel-bot-signal-and-bot-signals).
-
 #### `/maxorders` — the account's open-position cap
 
 Shows how many positions the active account may hold at once, says whether that
@@ -233,8 +193,6 @@ The handlers also still accept the old un-prefixed names (`/accounts`, `/rotate`
 | `/admin_max_orders` | View + set the **default** open-position cap every account inherits unless its owner set their own with `/maxorders` (`0` = no cap) | `GET` + `POST /admin/settings/max-open-orders` |
 | `/admin_magicmap [json]` | View + replace the strategy → magic-number map (paste JSON, or pass it inline) | `GET` + `POST /admin/settings/strategy-magic-map` |
 | `/admin_public_chats` | View + replace the chats the **public** signal broadcast goes to (comma-separated; `-` turns it off) | `GET` + `POST /admin/settings/public-broadcast-chat-ids` |
-| `/admin_broadcast_reply_mutes` | List the readers currently barred from the lookups and lift one with a tap. Lifting forgives the strikes behind it, so their next slip starts from a minute again rather than another day | `GET` + `POST /admin/settings/broadcast-reply-mutes` |
-| `/admin_broadcast_reply_chats` | View + replace the chats whose members may read the broadcast back by mentioning the bot (comma-separated; `-` turns it off). A bare id means the chat asks about its own broadcast; `<reply_chat>=<broadcast_chat>` maps a channel's discussion group to the channel | `GET` + `POST /admin/settings/broadcast-reply-chat-ids` |
 | `/admin_private_reply_notify [enable\|disable]` | View, or set whether the **private** broadcast posts a reply notice on each new action (default enabled) | `GET` + `POST /admin/settings/private-reply-notify` |
 | `/admin_public_reply_notify [enable\|disable]` | View, or set whether the **public** broadcast posts a reply notice on each new action (default enabled) | `GET` + `POST /admin/settings/public-reply-notify` |
 | `/admin_closed_expiry [enable\|disable]` | View, or set whether the broadcast message of a closed trade is shortened and later cut down to one line (default enabled) | `GET` + `POST /admin/settings/closed-message-expiry` |
@@ -370,15 +328,13 @@ app/
 │                      # menu.py — applies the link-aware command menu
 ├── middlewares/       # deps.py (DI), auth.py (require-linked guard),
 │                      # menu.py (re-check link status on every update)
-├── handlers/          # start, link, trades, commands, account, signals,
-│                      # broadcast_reply (mentions in a broadcast chat), admin
+├── handlers/          # start, link, trades, commands, account, signals, admin
 ├── keyboards/         # inline keyboards (confirm, pagination, pickers, settings)
 ├── presenters/        # render API payloads → Telegram HTML
 └── utils/             # table (monospace tables), timezone (local time),
                        # telegram (safe_edit_text), pagination,
                        # invite (link code ↔ /start deep-link payload),
-                       # signal_id (the id out of a pasted Signal: line),
-                       # burst (in-process anti-spam), ephemeral (self-deleting replies)
+                       # signal_id (the id out of a pasted Signal: line)
 ```
 
 ## Configuration (env / `.env`)
