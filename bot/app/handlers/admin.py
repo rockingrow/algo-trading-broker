@@ -1513,8 +1513,11 @@ async def cmd_closed_ttl(
 
   result = await broker_admin.set_closed_message_ttl(seconds)
   if result is None:
+    # The broker may have saved the value and failed only to move the trades
+    # already closed, so the retry has to send the number again.
     await message.answer(
-      f"{emojis.CROSS} Failed to update the lifetime. Run /admin_closed_ttl to retry."
+      f"{emojis.CROSS} Failed to update the lifetime, or it was only partly "
+      f"applied. Send <code>/admin_closed_ttl {seconds}</code> again."
     )
     return
   rescheduled = result.get("rescheduled")

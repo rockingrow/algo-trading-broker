@@ -172,4 +172,7 @@ async def test_ttl_claims_nothing_for_closed_trades_on_an_older_broker():
 
 
 async def test_ttl_reports_a_failed_update():
-  assert "Failed" in await _ttl("3600", FakeAdminBroker())
+  reply = await _ttl("3600", FakeAdminBroker())
+
+  assert "Failed" in reply
+  assert "<code>/admin_closed_ttl 3600</code>" in reply

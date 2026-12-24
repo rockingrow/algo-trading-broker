@@ -1557,8 +1557,9 @@ async def _stamp_expiry(session: AsyncSession, rows: list[BroadcastMessage]) -> 
   Written in the same transaction as the close, so a cycle is never seen closed
   without the deadline its body is cut down at. The switch and the TTL
   are read here rather than cached: an operator's change applies to the next
-  trade that closes (``reschedule_expiry`` moves the ones already waiting). With the feature off nothing is stamped, and the cycle's
-  messages stay as they always did.
+  trade that closes (``reschedule_expiry`` moves the ones already waiting).
+  With the feature off nothing is stamped, and the cycle's messages stay as
+  they always did.
   """
   if not rows:
     return
