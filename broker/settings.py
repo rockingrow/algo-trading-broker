@@ -23,6 +23,10 @@ from broker.constants import (
 )
 
 
+# The Funnel port in front of NATS (config/tailscale/serve.json.template).
+PUBLIC_NATS_PORT = 8443
+
+
 def _config(prefix: str) -> SettingsConfigDict:
   """Shared sub-model config: read the same .env, ignore unrelated vars, and
   scope this group's fields to *prefix* so env var names stay flat."""
@@ -82,11 +86,59 @@ class NatsSettings(BaseSettings):
   # HTTP monitoring endpoint (/connz), read by ``make status``. Overridden to
   # 8222 inside Docker, like PORT: .env carries the host side of the mapping.
   MONITOR_PORT: int = 8222
-  TOKEN: str = ""  # token auth; leave blank = no auth
+  # Blank = every client shares TOKEN. "broker" = everybody has a login
+  # (config/nats/), and TOKEN is this one's password.
+  USER: str = ""
+  TOKEN: str = ""  # shared token or password; both blank = no auth
+  # The server's login list: the tracked part, and the copy with the workers in
+  # it that the broker writes and the server reads (nats_user_directory.py).
+  USERS_BASE_FILE: str = "config/nats/users.base.conf"
+  USERS_FILE: str = "data/nats/users.conf"
+  # Address handed to a new worker with its key. Blank = this node's public
+  # Tailscale name when Tailscale is on (``Settings.worker_nats_url``).
+  WORKER_URL: str = ""
+
+  @property
+  def has_logins(self) -> bool:
+    return bool(self.USER)
 
   @property
   def url(self) -> str:
     return f"nats://{self.HOST}:{self.PORT}"
+
+  @property
+  def auth_options(self) -> dict[str, str]:
+    """The credentials as ``nats.connect`` keywords.
+
+    Passed as options and never as ``nats://user:password@host``: the URL is
+    printed in logs and status lines.
+    """
+    if self.USER:
+      return {"user": self.USER, "password": self.TOKEN}
+    return {"token": self.TOKEN} if self.TOKEN else {}
+
+
+class TailscaleSettings(BaseSettings):
+  """This node's name on the tailnet (env prefix ``TAILSCALE_``).
+
+  The Makefile runs Tailscale; the broker only reads what a worker outside the
+  tailnet has to dial.
+  """
+
+  model_config = _config("TAILSCALE_")
+
+  ENABLED: str = "false"
+  HOSTNAME: str = ""
+  DNS_NAME: str = ""
+
+  @property
+  def fqdn(self) -> str | None:
+    """The public name, or ``None`` when Tailscale is off or half configured."""
+    # The same spellings the Makefile accepts.
+    active = self.ENABLED.strip().lower() in {"true", "1", "yes", "on"}
+    if not (active and self.HOSTNAME and self.DNS_NAME):
+      return None
+    return f"{self.HOSTNAME}.{self.DNS_NAME}"
 
 
 class PostgresSettings(BaseSettings):
@@ -300,6 +352,7 @@ class Settings(BaseSettings):
   webhook: WebhookSettings = Field(default_factory=WebhookSettings)
   broker_api: BrokerApiSettings = Field(default_factory=BrokerApiSettings)
   nats: NatsSettings = Field(default_factory=NatsSettings)
+  tailscale: TailscaleSettings = Field(default_factory=TailscaleSettings)
   postgres: PostgresSettings = Field(default_factory=PostgresSettings)
   logging: LoggingSettings = Field(default_factory=LoggingSettings)
   docs: DocsSettings = Field(default_factory=DocsSettings)
@@ -322,6 +375,18 @@ class Settings(BaseSettings):
   @property
   def nats_url(self) -> str:
     return self.nats.url
+
+  @property
+  def worker_nats_url(self) -> str | None:
+    """The address a worker on somebody else's machine dials, if known.
+
+    8443 is the port ``config/tailscale/serve.json.template`` opens to the
+    internet for NATS.
+    """
+    if self.nats.WORKER_URL:
+      return self.nats.WORKER_URL
+    fqdn = self.tailscale.fqdn
+    return f"tls://{fqdn}:{PUBLIC_NATS_PORT}" if fqdn else None
 
   @property
   def postgres_dsn(self) -> str:

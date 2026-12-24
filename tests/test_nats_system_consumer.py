@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from broker.constants import (
   CRYPTO_ALLOWED_SYMBOL_KEY,
   CRYPTO_MAX_LEVERAGE_KEY,
@@ -139,9 +141,9 @@ class FakeSignalRepo:
     return True
 
   async def list_recent_by_strategies(
-    self, strategies: list[str], since_seconds: int
+    self, strategies: list[str] | None, since_seconds: int
   ) -> list[dict]:
-    self.calls.append((list(strategies), since_seconds))
+    self.calls.append((strategies and list(strategies), since_seconds))
     return list(self._envelopes)
 
 
@@ -806,6 +808,21 @@ async def test_malformed_json_with_reply_inbox_gets_error():
   assert publisher.errors[0]["account_id"] is None
 
 
+@pytest.mark.parametrize(
+  "reply",
+  ["wt_cross_v1", "ADMIN", "ADMIN.FOREX.MT5.1", "SIGNALS.wt_cross_v1", "_INBOXES.x"],
+)
+@pytest.mark.parametrize("body", [_worker_connected_payload(), b"{not-json"])
+async def test_a_reply_subject_that_is_no_worker_inbox_is_never_answered(reply, body):
+  accounts = FakeAccountRepo()
+  consumer, _repo, publisher = _make_consumer(accounts=accounts)
+
+  await consumer.handle_subject_system(FakeMsg(body, reply=reply))
+
+  assert publisher.order == []
+  assert accounts.upserts == []
+
+
 async def test_non_object_json_is_handled():
   # Valid JSON that is not an object must not crash the callback.
   consumer, _repo, publisher = _make_consumer()
@@ -1336,22 +1353,23 @@ async def test_magic_map_broadcast_without_reply_inbox():
   assert publisher.acks[0]["subject"] is None
 
 
-async def test_magic_map_read_is_cached_within_ttl():
-  # Two forex handshakes (no signal repo, so no retry-timeout read) within the
-  # TTL read the strategy_magic_map setting only once.
+async def test_magic_map_is_read_on_every_handshake():
+  """A change is pushed to the workers connected at that moment. One that
+  connects just after it must not be answered from an older read."""
   consumer, repo, publisher = _make_consumer(settings=_magic_map_settings())
-  payload = _worker_connected_payload(
-    account_id="FOREX-MT5-1",
-    market="FOREX",
-    gateway="MT5",
-    strategies=["MT5_GOLD_M5_V1"],
+  msg = FakeMsg(
+    _worker_connected_payload(
+      account_id="FOREX-MT5-1",
+      market="FOREX",
+      gateway="MT5",
+      strategies=["MT5_GOLD_M5_V1"],
+    )
   )
-  await consumer.handle_subject_system(FakeMsg(payload))
-  await consumer.handle_subject_system(FakeMsg(payload))
-  assert len(publisher.acks) == 2
-  # The magic map is cached across the two handshakes; max_open_orders is not.
-  assert repo.get_calls == [
-    STRATEGY_MAGIC_MAP_KEY,
-    MAX_OPEN_ORDERS_KEY,
-    MAX_OPEN_ORDERS_KEY,
+  await consumer.handle_subject_system(msg)
+  repo._values[STRATEGY_MAGIC_MAP_KEY] = '{"MT5_GOLD_M5_V1": 7}'
+  await consumer.handle_subject_system(msg)
+
+  assert [ack["strategy_magic_map"] for ack in publisher.acks] == [
+    {"MT5_GOLD_M5_V1": 20260409},
+    {"MT5_GOLD_M5_V1": 7},
   ]

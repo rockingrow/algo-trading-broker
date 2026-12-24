@@ -46,6 +46,13 @@ OPENAPI_TAGS: List[Dict[str, Any]] = [
     "description": "Runtime broker toggles (e.g. block signals). **Requires `X-API-KEY`.**",
   },
   {
+    "name": "workers",
+    "description": (
+      "The NATS login of each worker: issue, list, choose its strategies, "
+      "revoke. **Requires `X-API-KEY`.**"
+    ),
+  },
+  {
     "name": "broadcast",
     "description": (
       "Signal messages in the Telegram broadcast chats: count them, and cut them "

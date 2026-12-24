@@ -19,6 +19,7 @@ from broker.db.repository import (
   SqlAlchemyTradeBroadcastRepository,
   SqlAlchemyTradeNotificationRepository,
   SqlAlchemyTradeRepository,
+  SqlAlchemyWorkerKeyRepository,
 )
 from broker.helpers import emoji_constants as em
 from broker.logger import get_logger
@@ -40,6 +41,7 @@ from broker.services.nats_service import (
   NatsPublisher,
   SystemEventConsumer,
   TradeEventConsumer,
+  WorkerTradeEventConsumer,
 )
 from broker.services.notification_service import (
   QueuedNotifier,
@@ -52,6 +54,7 @@ from broker.services.signal_processing_service import (
 )
 from broker.services.signal_retry_job import SignalRetryJob
 from broker.services.trade_card_service import TradeCardService
+from broker.services.worker_key_service import WorkerKeyService
 from broker.settings import settings
 
 log = get_logger(__name__)
@@ -100,8 +103,22 @@ async def lifespan(app: FastAPI):
     await nats_client.connect()
     stack.push_async_callback(nats_client.close)
 
-    publisher = NatsPublisher(connection=nats_client)
+    # Before anything that publishes: with NATS_USER set, a signal's receivers
+    # are whoever this service says.
+    key_notifier = QueuedNotifier(notifier)
+    await _start(stack, key_notifier)
     setting_repo = SqlAlchemySettingRepository()
+    worker_keys = WorkerKeyService(
+      repository=SqlAlchemyWorkerKeyRepository(),
+      trade_repository=SqlAlchemyTradeRepository(),
+      setting_repository=setting_repo,
+      notifier=key_notifier,
+    )
+    await _start(stack, worker_keys)
+    app.state.worker_keys = worker_keys
+    workers = worker_keys if worker_keys.enabled else None
+
+    publisher = NatsPublisher(connection=nats_client, workers=workers)
     signal_repo = SqlAlchemySignalRepository()
     # Owner trade cards run off their own queue for the same reason as the
     # signal notifications: the TRADE consumer handles one report at a time, so
@@ -197,6 +214,7 @@ async def lifespan(app: FastAPI):
         publisher=publisher,
         signal_repository=signal_repo,
         connection=nats_client,
+        workers=workers,
       ),
       DemoSignalConsumer(
         broadcaster=signal_broadcaster,
@@ -210,6 +228,18 @@ async def lifespan(app: FastAPI):
         interval_seconds=settings.signal.RETRY_INTERVAL_SECONDS,
       ),
     ]
+    if workers is not None:
+      # Kept beside the shared one: reports sent before the switch to logins
+      # are still in its stream.
+      producers.append(
+        WorkerTradeEventConsumer(
+          trade_repository=SqlAlchemyTradeRepository(),
+          connection=nats_client,
+          card_service=trade_card_service,
+          signal_broadcast_service=signal_broadcaster,
+          workers=workers,
+        )
+      )
     for producer in producers:
       await _start(stack, producer)
 

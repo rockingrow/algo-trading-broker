@@ -43,6 +43,7 @@ from broker.services.signal_processing_service import (
   DeferredEnqueuer,
   SignalProcessingService,
 )
+from broker.services.worker_key_service import WorkerKeyService
 from broker.settings import settings
 
 
@@ -172,6 +173,20 @@ def get_broadcast_cleaner(request: Request) -> BroadcastCleanService:
       detail="The broker has not finished starting",
     )
   return cleaner
+
+
+def get_worker_key_service(request: Request) -> WorkerKeyService:
+  """The worker-key service created during app startup and stored on app.state.
+
+  One per process: it holds the active keys every publish is routed by.
+  """
+  service = getattr(request.app.state, "worker_keys", None)
+  if service is None:
+    raise HTTPException(
+      status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+      detail="The broker has not finished starting",
+    )
+  return service
 
 
 def get_deferred_enqueuer(request: Request) -> DeferredEnqueuer | None:

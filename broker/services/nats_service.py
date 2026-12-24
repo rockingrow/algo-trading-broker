@@ -13,6 +13,10 @@ inbound consumption.
   depends on the repository abstraction, not on a concrete persistence
   function.
 
+- ``WorkerTradeEventConsumer`` is the same for workers that have a login of
+  their own (``NATS_USER`` set): it drains ``WORKER_TRADES`` and first checks
+  that the login may speak for the account in the report.
+
 - ``SystemEventConsumer`` subscribes to the SYSTEM subject and reacts to
   ``WORKER_CONNECTED`` messages published by workers right after they
   successfully connect to NATS. Each event must carry ``account_id`` (the
@@ -57,6 +61,15 @@ inbound consumption.
   worker filters by ``account_id``; in that mode failures can only be logged,
   not signalled back to the worker.
 
+  A worker with a login of its own sends the same request on
+  ``WORKER_CONNECTED.<login>`` instead, and may neither read nor write
+  ``SYSTEM``. The broker checks its key, answers on that login's inbox only, and
+  takes the strategies from the key rather than from the request. Everything
+  addressed to one worker later (FLAT, settings, leverage, strategies) goes to
+  ``WORKER.<login>.ADMIN`` / ``.SYSTEM``, and its signals to
+  ``WORKER.<login>.SIGNAL`` — ``NatsPublisher`` picks the subject, so callers
+  do not know which kind of worker they are talking to.
+
   The broker's own outgoing SYSTEM messages are filtered by action so it
   never reacts to them (replies go to private inboxes and are never received
   here).
@@ -84,6 +97,7 @@ from typing import Optional, TYPE_CHECKING
 if TYPE_CHECKING:
   from broker.services.broadcast_service import SignalBroadcastService
   from broker.services.trade_card_service import TradeCardService
+  from broker.services.worker_key_service import WorkerKeyService
 
 from nats.aio.subscription import Subscription
 from nats.js import api
@@ -97,7 +111,10 @@ from broker.constants import (
   MAX_RETRY_TIMEOUT_KEY,
   STRATEGY_MAGIC_MAP_KEY,
 )
-from broker.helpers.signal_helper import parse_signal, payload_from_stored
+from broker.helpers.signal_helper import (
+  parse_signal,
+  payload_from_stored,
+)
 from broker.interfaces import (
   AccountRepository,
   SettingRepository,
@@ -110,12 +127,22 @@ from broker.nats import (
   JETSTREAM_SIGNAL_SUBJECT_PREFIX,
   JETSTREAM_TRADE_STREAM,
   JETSTREAM_TRADE_SUBJECT,
+  SHARED_INBOX_ROOT,
+  WORKER_ADMIN_KIND,
+  WORKER_CONNECTED_SUBJECT_FILTER,
+  WORKER_SIGNAL_KIND,
+  WORKER_SYSTEM_KIND,
+  WORKER_TRADE_STREAM,
+  WORKER_TRADE_SUBJECT_FILTER,
   NatsClient,
   nats_client,
+  worker_inbox_prefix,
+  worker_subject,
 )
 from broker.schemas.account_schema import (
   AccountSettings,
   MarketTypeEnum,
+  compose_worker_id,
   decompose_worker_id,
 )
 from broker.services.broadcast_service import BroadcastRecordError
@@ -138,11 +165,20 @@ from broker.schemas.publisher_schema import (
   SystemWorkerConnectedError,
   SystemWorkerConnectedSignal,
   SystemWorkerSettingsUpdateSignal,
+  SystemWorkerStrategiesUpdateSignal,
   TradingSignal,
 )
 from broker.schemas.trade_event_schema import PositionEvent
+from broker.services.worker_key_service import AuthorizationEnum
 
 log = get_logger(__name__)
+
+# What a refused worker is told. It names no other account or worker.
+_REFUSALS = {
+  AuthorizationEnum.UNKNOWN_KEY: "this key is not active",
+  AuthorizationEnum.OTHER_ACCOUNT: "this key belongs to another trading account",
+  AuthorizationEnum.ACCOUNT_TAKEN: "this trading account already has another key",
+}
 
 
 def _jetstream_subject(strategy: str) -> str:
@@ -166,7 +202,7 @@ def _jetstream_subject(strategy: str) -> str:
 CRYPTO_SETTINGS_CACHE_TTL_SECONDS = 30.0
 
 
-def _parse_strategy_magic_map(raw: Optional[str]) -> dict[str, int]:
+def parse_strategy_magic_map(raw: Optional[str]) -> dict[str, int]:
   """Parse the ``strategy_magic_map`` JSON-text setting into {strategy: magic}.
 
   Returns an empty map for a missing/blank value, invalid JSON, or a non-object
@@ -240,6 +276,8 @@ class TradeEventConsumer(JetStreamPullWorker):
   """
 
   worker_name = "trade-worker"
+  STREAM = JETSTREAM_TRADE_STREAM
+  REPORT_SUBJECT = JETSTREAM_TRADE_SUBJECT
 
   def __init__(
     self,
@@ -250,8 +288,8 @@ class TradeEventConsumer(JetStreamPullWorker):
   ) -> None:
     super().__init__(
       connection=connection,
-      stream=JETSTREAM_TRADE_STREAM,
-      subject=JETSTREAM_TRADE_SUBJECT,
+      stream=self.STREAM,
+      subject=self.REPORT_SUBJECT,
       durable=settings.jetstream.TRADE_CONSUMER,
     )
     self._repo = trade_repository
@@ -271,12 +309,14 @@ class TradeEventConsumer(JetStreamPullWorker):
       await super().start()
     except Exception as exc:
       log.error(
-        "TRADES stream unavailable (%s) — consuming TRADE over core NATS; "
+        "%s stream unavailable (%s) — consuming %s over core NATS; "
         "reports that fail to persist will be lost",
+        self.STREAM,
         exc,
+        self.REPORT_SUBJECT,
       )
       self._core_sub = await self._conn.nc.subscribe(
-        JETSTREAM_TRADE_SUBJECT, cb=self.handle_subject_trade
+        self.REPORT_SUBJECT, cb=self.handle_subject_trade
       )
 
   async def stop(self) -> None:
@@ -326,8 +366,14 @@ class TradeEventConsumer(JetStreamPullWorker):
       event.ref_source_id,
       event.status,
     )
+    refusal = await self._refusal(event, msg)
+    if refusal is not None:
+      return refusal
     try:
-      trade = await self._repo.upsert_by_position_event(event)
+      follow_exits = await self._may_follow(event, msg)
+      trade = await self._repo.upsert_by_position_event(
+        event, follow_exits=follow_exits
+      )
     except Exception as exc:
       if deliveries <= 1:
         log.exception("Failed to apply TRADE event — left for redelivery: %s", exc)
@@ -336,6 +382,9 @@ class TradeEventConsumer(JetStreamPullWorker):
         # at warning so they do not flood the ERROR-to-Telegram forwarder.
         log.warning("Failed to apply TRADE event (delivery %d): %s", deliveries, exc)
       return TradeOutcome.RETRY
+
+    if trade is not None and trade.is_running and not trade.follow_exits:
+      await self._not_followed(event, msg)
 
     if self._cards is not None:
       try:
@@ -373,6 +422,85 @@ class TradeEventConsumer(JetStreamPullWorker):
 
     return TradeOutcome.PERSISTED
 
+  async def _refusal(self, event: PositionEvent, msg) -> "TradeOutcome | None":
+    """Why this report must not be applied, or ``None``. With the shared token
+    nothing says who sent it, so there is nothing to check."""
+    return None
+
+  async def _may_follow(self, event: PositionEvent, msg) -> bool:
+    """Whether a position first heard of in this report brings its strategy's exits
+    to its worker. With the shared token every worker may listen to everything."""
+    return True
+
+  async def _not_followed(self, event: PositionEvent, msg) -> None:
+    """An open position was reported whose exits its worker will not get."""
+
+
+class WorkerTradeEventConsumer(TradeEventConsumer):
+  """The same for reports sent under a worker's own login (``TRADE.<login>``).
+
+  The server guarantees who sent a report, by its subject; the body states whose
+  account it is about. The two have to agree, or one worker could rewrite the
+  trades of another.
+  """
+
+  worker_name = "worker-trade-worker"
+  STREAM = WORKER_TRADE_STREAM
+  REPORT_SUBJECT = WORKER_TRADE_SUBJECT_FILTER
+
+  def __init__(self, *args, workers: "WorkerKeyService", **kwargs) -> None:
+    super().__init__(*args, **kwargs)
+    self._workers = workers
+
+  async def _refusal(self, event: PositionEvent, msg) -> "TradeOutcome | None":
+    login = msg.subject.split(".", 1)[1]
+    if not event.gateway:
+      log.warning("TRADE report of %s names no gateway — dropped", login)
+      return TradeOutcome.UNREADABLE
+    try:
+      allowed = await self._workers.may_report(
+        login,
+        market=event.market,
+        gateway=event.gateway,
+        account_id=event.account_id,
+        sent_at=_stored_at(msg),
+      )
+    except Exception as exc:
+      log.warning("Could not check the key of %s — left for redelivery: %s", login, exc)
+      return TradeOutcome.RETRY
+    if allowed:
+      return None
+    # Not an error of the broker's: the operator has been told by the key service,
+    # and a hostile worker could otherwise fill the error channel at will.
+    log.warning(
+      "TRADE report dropped: worker %s may not report for account_id=%r ref_id=%r",
+      login,
+      event.account_id,
+      event.ref_source_id,
+    )
+    return TradeOutcome.UNREADABLE
+
+  async def _may_follow(self, event: PositionEvent, msg) -> bool:
+    return await self._workers.may_follow(
+      msg.subject.split(".", 1)[1],
+      strategy=event.strategy,
+      symbol=event.symbol,
+      sent_at=_stored_at(msg),
+    )
+
+  async def _not_followed(self, event: PositionEvent, msg) -> None:
+    await self._workers.report_unfollowed(
+      msg.subject.split(".", 1)[1], event.strategy, event.symbol
+    )
+
+
+def _stored_at(msg) -> datetime | None:
+  """When JetStream stored *msg*, or ``None`` for a plain core NATS message."""
+  try:
+    return msg.metadata.timestamp
+  except Exception:
+    return None
+
 
 class SystemEventConsumer:
   """Consumes SYSTEM events from NATS and answers the WORKER_CONNECTED handshake.
@@ -392,7 +520,10 @@ class SystemEventConsumer:
     publisher: SignalPublisher,
     signal_repository: SignalRepository | None = None,
     connection: NatsClient | None = None,
+    workers: "WorkerKeyService | None" = None,
   ) -> None:
+    self._workers = workers
+    self._worker_sub: Optional[Subscription] = None
     self._settings = setting_repository
     self._accounts = account_repository
     self._publisher = publisher
@@ -401,11 +532,6 @@ class SystemEventConsumer:
     self._sub: Optional[Subscription] = None
     self._crypto_settings_cache: tuple[Optional[str], Optional[str]] | None = None
     self._crypto_settings_cached_at: float = 0.0
-    # The strategy_magic_map is now read on every WORKER_CONNECTED that
-    # announces strategies (both markets), so it gets the same short-TTL cache
-    # as the crypto settings to absorb reconnect-storm bursts.
-    self._magic_map_cache: dict[str, int] | None = None
-    self._magic_map_cached_at: float = 0.0
 
   async def start(self) -> None:
     """Subscribe to the SYSTEM subject using the shared NATS connection."""
@@ -413,12 +539,21 @@ class SystemEventConsumer:
       self.SUBJECT.value, cb=self.handle_subject_system
     )
     log.info("NATS system listener subscribed to '%s'", self.SUBJECT.value)
+    if self._workers is not None:
+      self._worker_sub = await self._conn.nc.subscribe(
+        WORKER_CONNECTED_SUBJECT_FILTER, cb=self.handle_worker_connected
+      )
+      log.info(
+        "NATS worker listener subscribed to '%s'", WORKER_CONNECTED_SUBJECT_FILTER
+      )
 
   async def stop(self) -> None:
-    """Unsubscribe from the SYSTEM subject."""
-    if self._sub is not None:
+    """Unsubscribe from the SYSTEM subject and the workers' own."""
+    for subscription in (self._sub, self._worker_sub):
+      if subscription is None:
+        continue
       try:
-        await self._sub.unsubscribe()
+        await subscription.unsubscribe()
       except Exception as exc:
         log.warning("Failed to unsubscribe SYSTEM listener: %s", exc)
     log.info("NATS system listener stopped.")
@@ -430,16 +565,64 @@ class SystemEventConsumer:
     ``request``) every outcome is answered on that inbox so the worker's request
     resolves and it can retry on timeout. Without a reply inbox the broker falls
     back to broadcasting the same answer on the SYSTEM subject.
-    """
-    raw = msg.data.decode()
-    reply_to = getattr(msg, "reply", "") or ""
 
+    A message naming any other subject for its reply is dropped. The sender
+    picks that subject and the broker may publish everywhere, so answering it
+    would write on a strategy, ``ADMIN`` or ``SIGNALS`` for the sender.
+    """
+    reply_to = getattr(msg, "reply", "") or ""
+    if reply_to and reply_to.split(".")[0] != SHARED_INBOX_ROOT:
+      log.warning("SYSTEM listener: dropped a message with reply=%r", reply_to)
+      return
+    event = await self._read_handshake(msg.data.decode(errors="replace"), reply_to)
+    if event is not None:
+      await self._answer_handshake(event, reply_to, event.strategies)
+
+  async def handle_worker_connected(self, msg) -> None:
+    """Handle the handshake of a worker that has its own login.
+
+    The server only lets a worker publish on its own ``WORKER_CONNECTED.<login>``,
+    so the subject is who is asking. The strategies it lists are ignored: the key
+    says what it may have.
+    """
+    login = msg.subject.split(".", 1)[1]
+    reply_to = getattr(msg, "reply", "") or ""
+    if reply_to.split(".")[0] != worker_inbox_prefix(login):
+      log.warning("Handshake of %s dropped: reply=%r", login, reply_to)
+      return
+    event = await self._read_handshake(msg.data.decode(errors="replace"), reply_to)
+    if event is None:
+      return
+
+    try:
+      verdict = await self._workers.authorize(
+        login,
+        market=event.market,
+        gateway=event.gateway,
+        account_id=decompose_worker_id(event.account_id, event.market, event.gateway),
+      )
+      if verdict is not AuthorizationEnum.OK:
+        await self._reply_error(reply_to, event.account_id, _REFUSALS[verdict])
+        return
+      await self._workers.touch(login)
+      async with self._workers.unchanged():
+        followed = await self._workers.followed_strategies(login)
+        await self._answer_handshake(event, reply_to, followed, login)
+    except Exception as exc:
+      # No answer at all: the worker asks again at once, not in 30 seconds.
+      log.error("Handshake of %s left unanswered, it will retry: %s", login, exc)
+
+  async def _read_handshake(
+    self, raw: str, reply_to: str
+  ) -> SystemWorkerConnectedSignal | None:
+    """Parse a WORKER_CONNECTED. ``None`` when it is none, or not a valid one,
+    in which case the sender has been told."""
     try:
       data = json.loads(raw)
     except json.JSONDecodeError as exc:
       log.error("SYSTEM listener: malformed JSON: %s | raw=%s", exc, raw)
       await self._reply_error(reply_to, None, "malformed JSON")
-      return
+      return None
 
     if not isinstance(data, dict):
       # Valid JSON but not an object (e.g. a bare array or scalar); guard the
@@ -450,14 +633,14 @@ class SystemEventConsumer:
         raw,
       )
       await self._reply_error(reply_to, None, "malformed JSON")
-      return
+      return None
 
     if data.get("action") != SystemActionEnum.WORKER_CONNECTED.value:
       # Ignore our own outgoing messages (CRYPTO_LEVERAGE_INIT and the ACK/ERROR
       # replies) and unknown actions; the broker only reacts to worker connect
       # announcements. Peeking at the action first avoids logging validation
       # errors for those.
-      return
+      return None
 
     try:
       event = SystemWorkerConnectedSignal(**data)
@@ -466,7 +649,7 @@ class SystemEventConsumer:
       await self._reply_error(
         reply_to, data.get("account_id"), "invalid WORKER_CONNECTED payload"
       )
-      return
+      return None
 
     log.info(
       "SYSTEM WORKER_CONNECTED account_id=%s market=%s gateway=%s strategies=%s",
@@ -475,7 +658,22 @@ class SystemEventConsumer:
       event.gateway,
       event.strategies,
     )
+    return event
 
+  async def _answer_handshake(
+    self,
+    event: SystemWorkerConnectedSignal,
+    reply_to: str,
+    strategies: list[str] | None,
+    login: str | None = None,
+  ) -> None:
+    """Send the worker its whole initial configuration, or why it cannot be built.
+
+    *strategies* scopes the magic map and the replay, ``None`` being all of
+    them. *login* is set for a worker that has one: the key then says which of
+    these signals may open a position, which is fewer for a worker still holding
+    one on a strategy it has lost.
+    """
     await self._remember_worker(event)
 
     # A reply inbox accepts exactly one message, so the whole answer is
@@ -500,7 +698,7 @@ class SystemEventConsumer:
           # worker must not be told it is configured when it is not.
           return
 
-      magic_map = await self._build_strategy_magic_map(event.strategies)
+      magic_map = await self._build_strategy_magic_map(strategies)
     except Exception as exc:
       log.error(
         "SYSTEM handshake account_id=%s: broker settings unreadable, "
@@ -511,7 +709,7 @@ class SystemEventConsumer:
       await self._reply_error(reply_to, event.account_id, "broker settings unavailable")
       return
 
-    retry_signals = await self._build_retry_signals(event.account_id, event.strategies)
+    retry_signals = await self._build_retry_signals(event.account_id, strategies, login)
     account_settings = await self._build_account_settings(event)
 
     await self._reply_ack(
@@ -521,6 +719,7 @@ class SystemEventConsumer:
       retry_signals=retry_signals,
       settings=account_settings,
       crypto_leverage_init=crypto_leverage,
+      strategies=strategies if login is None else self._workers.strategies_of(login),
     )
 
   async def _remember_worker(self, event: SystemWorkerConnectedSignal) -> None:
@@ -603,19 +802,23 @@ class SystemEventConsumer:
     """
     return parse_global_max_open_orders(await self._settings.get(MAX_OPEN_ORDERS_KEY))
 
-  async def _build_strategy_magic_map(self, strategies: list[str]) -> dict[str, int]:
-    """Return the strategy → magic-number map filtered to *strategies*.
+  async def _build_strategy_magic_map(
+    self, strategies: list[str] | None
+  ) -> dict[str, int]:
+    """Return the strategy → magic-number map filtered to *strategies*
+    (``None`` for the whole map).
 
     Mandatory for every market, so an empty map is a valid result rather than a
     reason to omit the block — the worker announced no known strategy, or the
     setting is unset/invalid.
     """
-    announced = set(strategies)
-    # No announced strategies → nothing could match anyway, so skip the DB read.
-    if not announced:
+    # No strategies → nothing could match anyway, so skip the DB read.
+    if strategies == []:
       return {}
     magic_map = await self._get_strategy_magic_map()
-    return {k: v for k, v in magic_map.items() if k in announced}
+    if strategies is None:
+      return dict(magic_map)
+    return {k: v for k, v in magic_map.items() if k in strategies}
 
   async def _build_crypto_leverage(
     self, account_id: str, reply_to: str = ""
@@ -671,18 +874,23 @@ class SystemEventConsumer:
     return CryptoLeverageConfig(symbols=symbols, default_leverage=default_leverage)
 
   async def _build_retry_signals(
-    self, account_id: str, strategies: list[str]
+    self,
+    account_id: str,
+    strategies: list[str] | None,
+    login: str | None,
   ) -> list[TradingSignal]:
     """Return the replay of the last ``max_retry_timeout`` seconds of signals.
 
-    Empty when the worker announced no strategies, or when we have no
-    ``SignalRepository`` wired in (the deployment opted out of the replay).
+    Those of *strategies*, ``None`` being every strategy, and for a *login* only
+    what it would have been sent live (:meth:`WorkerKeyService.may_receive`). Empty when the worker
+    has no strategies, or when we have no ``SignalRepository`` wired in (the
+    deployment opted out of the replay).
     Query hits are shaped through ``parse_signal`` so the payload matches the
     live SIGNAL messages exactly. Best-effort: a broken lookup or an invalid
     persisted row is logged and the handshake continues with what could be
     read — a missed replay must not cost the worker its whole configuration.
     """
-    if self._signals is None or not strategies:
+    if self._signals is None or strategies == []:
       return []
 
     window_seconds = await self._get_max_retry_timeout_seconds()
@@ -709,7 +917,12 @@ class SystemEventConsumer:
         # Replaying with the persisted row id is what makes the replay
         # recognisable: the worker sees the same signal_id it saw live and
         # drops the duplicate. The cycle id rides along from the payload.
-        signals.append(parse_signal(payload, signal_id))
+        signal = parse_signal(payload, signal_id)
+        if login is not None and not self._workers.may_receive(
+          login, signal.strategy, signal.action, signal.symbol
+        ):
+          continue
+        signals.append(signal)
       except Exception as exc:
         # A single bad row must not derail the replay for the rest.
         log.warning(
@@ -775,27 +988,16 @@ class SystemEventConsumer:
     return self._crypto_settings_cache
 
   async def _get_strategy_magic_map(self) -> dict[str, int]:
-    """Return the parsed strategy → magic-number map, reusing a cached read for
-    up to ``CRYPTO_SETTINGS_CACHE_TTL_SECONDS`` (shared with the crypto cache).
+    """Return the parsed strategy → magic-number map.
 
-    The ``strategy_magic_map`` setting is stored as JSON text; parsing happens
-    once here and the result is cached, so a reconnect storm re-reads the DB at
-    most once per TTL and an admin edit reaches new handshakes within the TTL.
-    Both hits and misses (empty map) are cached. A failed read raises
-    (``get_strict``) and is not cached: an empty map handed to a worker stays
+    Not cached: a change is pushed to the workers connected at that moment, so
+    one that connects just after it has only this read to learn it from. A
+    failed read raises (``get_strict``): an empty map handed to a worker stays
     with it until it reconnects, so "unreadable" must never pass for "unset".
     """
-    now = time.monotonic()
-    if (
-      self._magic_map_cache is not None
-      and now - self._magic_map_cached_at < CRYPTO_SETTINGS_CACHE_TTL_SECONDS
-    ):
-      return self._magic_map_cache
-
-    raw = await self._settings.get_strict(STRATEGY_MAGIC_MAP_KEY)
-    self._magic_map_cache = _parse_strategy_magic_map(raw)
-    self._magic_map_cached_at = now
-    return self._magic_map_cache
+    return parse_strategy_magic_map(
+      await self._settings.get_strict(STRATEGY_MAGIC_MAP_KEY)
+    )
 
   async def _reply_ack(
     self,
@@ -806,6 +1008,7 @@ class SystemEventConsumer:
     retry_signals: list[TradingSignal],
     settings: AccountSettings,
     crypto_leverage_init: Optional[CryptoLeverageConfig] = None,
+    strategies: list[str] | None = None,
   ) -> None:
     """Answer the handshake with the worker's complete initial configuration.
 
@@ -821,6 +1024,7 @@ class SystemEventConsumer:
         retry_signals=retry_signals,
         settings=settings,
         crypto_leverage_init=crypto_leverage_init,
+        strategies=strategies,
       )
     except Exception as exc:
       log.warning(
@@ -850,8 +1054,53 @@ class SystemEventConsumer:
 class NatsPublisher:
   """Publishes trading signals and FLAT directives to subscribers."""
 
-  def __init__(self, connection: NatsClient | None = None) -> None:
+  def __init__(
+    self,
+    connection: NatsClient | None = None,
+    workers: "WorkerKeyService | None" = None,
+  ) -> None:
+    """*workers* is given when workers have logins of their own; without it
+    every message goes out on the subjects the shared token's workers use."""
     self._conn = connection or nats_client
+    self._workers = workers
+
+  def _private_subject(self, worker_id: str, kind: str) -> str | None:
+    """The subject of the worker trading this account, if it has a login."""
+    if self._workers is None:
+      return None
+    login = self._workers.login_of(worker_id)
+    if login is None:
+      log.warning("No worker key is tied to %s — no worker hears this", worker_id)
+      return None
+    return worker_subject(login, kind)
+
+  async def _publish_signal(
+    self,
+    strategy: str,
+    action: SignalActionEnum | str,
+    symbol: str,
+    payload: bytes,
+  ) -> str:
+    """Send one signal to whoever trades *strategy*; returns who, for the log.
+
+    With the shared token that is a broadcast on the strategy's own subject. A
+    worker with a login is not told which strategies exist: the broker sends it
+    its signals one by one.
+    """
+    if self._workers is None:
+      await self._conn.nc.publish(strategy, payload)
+      return "broadcast"
+    logins = await self._workers.signal_recipients(strategy, action, symbol)
+    for login in logins:
+      await self._conn.nc.publish(worker_subject(login, WORKER_SIGNAL_KIND), payload)
+    if not logins:
+      log.warning(
+        "No worker is to receive %s %s on %s — signal sent to nobody",
+        strategy,
+        action,
+        symbol,
+      )
+    return ",".join(logins) or "nobody"
 
   async def publish_webhook_event(
     self,
@@ -898,16 +1147,19 @@ class NatsPublisher:
     )
 
   async def publish(self, signal: TradingSignal) -> None:
-    """Serialise *signal* and broadcast to subscribers on the strategy subject."""
+    """Serialise *signal* and send it to the workers of its strategy."""
     if signal is None:
       log.warning("NatsPublisher.publish called with None signal; skipping.")
       return
     subject = signal.strategy
     payload = signal.model_dump_json().encode()
-    await self._conn.nc.publish(subject, payload)
+    receivers = await self._publish_signal(
+      subject, signal.action, signal.symbol, payload
+    )
     log.info(
-      "Published [%s] signal_id=%s action=%s symbol=%s",
+      "Published [%s] to=%s signal_id=%s action=%s symbol=%s",
       subject,
+      receivers,
       signal.signal_id,
       signal.action,
       signal.symbol,
@@ -922,7 +1174,7 @@ class NatsPublisher:
     strategy: str,
     signal_uxid: str | None = None,
   ) -> None:
-    """Broadcast a FLAT (close-all) directive on the strategy subject.
+    """Send a FLAT (close-all) directive to the workers of *strategy*.
 
     Carries both ids the LONG/SHORT/TP payloads (a full ``TradingSignal``)
     carry, and for the same reasons: ``signal_id`` is unique per signal, so a
@@ -940,10 +1192,13 @@ class NatsPublisher:
         "symbol": symbol,
       }
     ).encode()
-    await self._conn.nc.publish(strategy, payload)
+    receivers = await self._publish_signal(
+      strategy, SignalActionEnum.FLAT, symbol, payload
+    )
     log.info(
-      "Published [%s] FLAT directive signal_id=%s signal_uxid=%s symbol=%s",
+      "Published [%s] to=%s FLAT directive signal_id=%s signal_uxid=%s symbol=%s",
       strategy,
+      receivers,
       signal_id,
       signal_uxid,
       symbol,
@@ -954,13 +1209,17 @@ class NatsPublisher:
 
     When the signal is account-scoped (``account_id`` set — ``market``/``gateway``
     are required alongside it) it goes to the per-account private subject
-    ``ADMIN.<market>.<gateway>.<account_id>``, so only that account's worker
+    ``ADMIN.<market>.<gateway>.<account_id>`` (``WORKER.<login>.ADMIN`` for a
+    worker with its own login), so only that account's worker
     receives it and no other worker learns the ``account_id``. Otherwise it is
     broadcast on the shared ``ADMIN`` subject for every worker to filter itself.
     """
     signal = AdminSignal(**kwargs)
     if signal.account_id is not None:
-      subject = compose_admin_subject(signal.market, signal.gateway, signal.account_id)
+      worker_id = compose_worker_id(signal.market, signal.gateway, signal.account_id)
+      subject = self._private_subject(
+        worker_id, WORKER_ADMIN_KIND
+      ) or compose_admin_subject(signal.market, signal.gateway, signal.account_id)
     else:
       subject = PublishTopicEnum.ADMIN.value
     payload = signal.model_dump_json().encode()
@@ -978,6 +1237,27 @@ class NatsPublisher:
       signal.ref_id,
     )
 
+  def _system_subject(self, worker_id: str | None) -> str:
+    """Where a SYSTEM message for one worker goes."""
+    private = worker_id and self._private_subject(worker_id, WORKER_SYSTEM_KIND)
+    return private or PublishTopicEnum.SYSTEM.value
+
+  async def publish_system_strategies_update(self, *, login: str, **kwargs) -> None:
+    """Tell a connected worker that the operator changed its strategies.
+
+    It carries the magic numbers along: an MT5 worker cannot trade a strategy it
+    has no magic for. One that is offline gets both in its next handshake.
+    """
+    signal = SystemWorkerStrategiesUpdateSignal(**kwargs)
+    subject = worker_subject(login, WORKER_SYSTEM_KIND)
+    await self._conn.nc.publish(subject, signal.model_dump_json().encode())
+    log.info(
+      "Published [SYSTEM→%s] action=%s strategies=%s",
+      subject,
+      signal.action,
+      signal.strategies,
+    )
+
   async def publish_system_signal(
     self, *, subject: str | None = None, **kwargs
   ) -> None:
@@ -990,7 +1270,7 @@ class NatsPublisher:
     subject.
     """
     signal = SystemCryptoLeverageInitSignal(**kwargs)
-    target = subject or PublishTopicEnum.SYSTEM.value
+    target = subject or self._system_subject(signal.account_id)
     payload = signal.model_dump_json().encode()
     await self._conn.nc.publish(target, payload)
     log.info(
@@ -1017,7 +1297,7 @@ class NatsPublisher:
     filters it by ``account_id``.
     """
     signal = SystemWorkerSettingsUpdateSignal(**kwargs)
-    target = subject or PublishTopicEnum.SYSTEM.value
+    target = subject or self._system_subject(signal.account_id)
     body = signal.model_dump_json()
     await self._conn.nc.publish(target, body.encode())
     log.info(

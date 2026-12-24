@@ -99,6 +99,7 @@ from broker.nats import (
   JETSTREAM_SIGNAL_STREAM,
   JETSTREAM_SIGNAL_SUBJECT_FILTER,
   NatsClient,
+  is_reserved_subject,
 )
 from broker.schemas.core import SignalActionEnum, SignalStatusEnum
 from broker.schemas.webhook_schema import WebhookPayload
@@ -710,9 +711,16 @@ class SignalProcessingService:
   ) -> str | None:
     """Why this signal must not be forwarded, or ``None`` to let it through.
 
-    Two refusals, both about a signal that would command something the market
-    or the broker's own records no longer support:
+    Three refusals. The first is about where the signal would go, the others
+    about a signal that would command something the market or the broker's own
+    records no longer support:
 
+    * **A strategy named after a system subject.** The strategy is the subject
+      the fan-out publishes on, with a login that may publish anywhere, so
+      ``ADMIN`` or ``$JS.API...`` would put the producer's message where only
+      the broker may write. Holds for every action and whatever path it came
+      by: the QTE login is kept off those subjects (``config/nats/users.base.conf``)
+      and must not reach them through the broker.
     * **A stale entry.** A ``LONG``/``SHORT`` whose ``timestamp`` is further
       than ``SIGNAL_MAX_AGE_SECONDS`` from the broker's clock, in either
       direction — a future stamp is a producer whose clock is wrong, not a
@@ -736,6 +744,9 @@ class SignalProcessingService:
     message goes back to JetStream and is retried, because reading "could not
     look" as "the entry is fine" is how an orphan close reaches a worker.
     """
+    if is_reserved_subject(payload.strategy):
+      return "its strategy has the name of a system subject"
+
     action = payload.position.action
     if is_entry_action(action):
       if not self._freshness_limit_applies(source):

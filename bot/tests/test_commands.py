@@ -22,8 +22,8 @@ def _names(commands):
 
 def test_command_list_sizes():
   assert len(USER_COMMANDS) == 17
-  # 19 admin commands + 1 divider/header row.
-  assert len(ADMIN_EXTRA_COMMANDS) == 20
+  # 23 admin commands + 1 divider/header row.
+  assert len(ADMIN_EXTRA_COMMANDS) == 24
   # Admin sees user commands plus the extras.
   assert len(ADMIN_COMMANDS) == len(USER_COMMANDS) + len(ADMIN_EXTRA_COMMANDS)
   user_names = set(_names(USER_COMMANDS))
@@ -42,6 +42,10 @@ def test_command_list_sizes():
     "admin_trades",
     "admin_flat",
     "admin_rotate",
+    "admin_worker_add",
+    "admin_worker_list",
+    "admin_worker_strategies",
+    "admin_worker_revoke",
     "admin_settings",
     "admin_magicmap",
     "admin_crypto_symbols",

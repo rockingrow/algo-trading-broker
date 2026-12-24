@@ -964,7 +964,7 @@ async def cb_settings_toggle(
 # ── /admin_magicmap ─────────────────────────────────────────────────
 # Edit the strategy → magic-number map (broker setting `strategy_magic_map`)
 # by typing a JSON object. The broker validates + stores it; workers pick up
-# the new map on their next connect. `/admin_magicmap {"X": 1}` sets it in one
+# the new map at once when they have a key of their own, else on their next connect. `/admin_magicmap {"X": 1}` sets it in one
 # shot; bare `/admin_magicmap` shows the current value and waits for the text.
 
 
@@ -1000,14 +1000,14 @@ async def _apply_magic_map(
   if error is not None:
     await message.answer(f"{emojis.WARNING} {error}")
     return False
-  result = await broker_admin.set_strategy_magic_map(parsed)
-  if result is None:
+  answer = await broker_admin.set_strategy_magic_map(parsed)
+  if answer.data is None:
     await message.answer(
-      f"{emojis.CROSS} Failed to update the strategy magic map. Please try again."
+      messages.AdminMessages.format_magic_map_refused(answer.reason, answer.unsure)
     )
     return False
   await message.answer(
-    messages.AdminMessages.format_magic_map_updated(str(result.get("value")))
+    messages.AdminMessages.format_magic_map_updated(str(answer.data.get("value")))
   )
   return True
 

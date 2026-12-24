@@ -67,6 +67,14 @@ ADMIN_EXTRA_COMMANDS = [
   BotCommand(command="admin_trades", description="[ADMIN] Trades for an account"),
   BotCommand(command="admin_flat", description="[ADMIN] FLAT system-wide / account"),
   BotCommand(command="admin_rotate", description="[ADMIN] Rotate token + unlink users"),
+  BotCommand(command="admin_worker_add", description="[ADMIN] New worker key"),
+  BotCommand(command="admin_worker_list", description="[ADMIN] Workers and status"),
+  BotCommand(
+    command="admin_worker_strategies", description="[ADMIN] Strategies of a worker"
+  ),
+  BotCommand(
+    command="admin_worker_revoke", description="[ADMIN] Revoke + disconnect workers"
+  ),
   BotCommand(command="admin_settings", description="[ADMIN] Broker settings"),
   BotCommand(command="admin_magicmap", description="[ADMIN] Edit strategy magic map"),
   BotCommand(

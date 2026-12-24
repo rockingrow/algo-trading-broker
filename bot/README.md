@@ -187,6 +187,10 @@ The handlers also still accept the old un-prefixed names (`/accounts`, `/rotate`
 | `/admin_trades [account_id]` | Trades of any account (picker if no arg) | `GET /v1/{account_id}/trades` |
 | `/admin_flat [account_id]` | Bare: walk strategy → market → gateway pickers (each with **All**) then confirm; with `account_id`: one account (confirm) | `GET /admin/strategies`, `POST /admin/flat` |
 | `/admin_rotate [account_id]` | Rotate a link token — revokes old **and unlinks every linked user** (confirm) | `POST /admin/accounts/{id}/link-token/rotate` |
+| `/admin_worker_add <name> [strategies]` | Private chat only. Issue a worker's NATS key and show the `.env` lines to paste, once, with a button to delete the message. Asks for the strategies (names, **All** or **None**) when they are left out | `POST /admin/worker-keys` |
+| `/admin_worker_list` | Private chat only. Workers with status (`online`, `offline`, `unactivated`), last 4 characters of the key, account and strategies, and a warning for open positions on strategies the worker was not given | `GET /admin/worker-keys` |
+| `/admin_worker_strategies [name] [strategies]` | Private chat only. Change what a worker is sent while it runs (picker if no name); names the open positions left on a strategy it loses | `PUT /admin/worker-keys/{name}/strategies` |
+| `/admin_worker_revoke [key, name, last 4 or all]` | Private chat only. Revoke and disconnect (picker if no arg, confirm). With positions open it offers **FLAT first**, which revokes nothing by itself | `POST /admin/worker-keys/match`, `POST /admin/worker-keys/revoke` |
 | `/admin_linkaccount` | Bind a Telegram user to an account directly (pick account → type user id) | `POST /admin/accounts/{uuid}/link-telegram` |
 | `/admin_invite_url [code]` | One-tap invite link for an account (picker if no arg) | `GET /v1/accounts` (picker only) |
 | `/admin_settings` | View + toggle block/silent/include-raw | `GET` + `POST /admin/settings/*` |

@@ -42,7 +42,13 @@ WEBHOOK_SECRET=
 NATS_HOST=localhost        # overridden to "nats" inside Docker
 NATS_PORT=4222
 NATS_MONITOR_PORT=8222     # HTTP monitoring dashboard (compose only)
-NATS_TOKEN=changeme        # shared secret; leave blank = no auth
+NATS_TOKEN=changeme        # secret every client shares, or the broker's own
+                           # password when NATS_USER is set
+NATS_USER=                 # blank = shared token; broker = a login for everybody,
+                           # workers get theirs from the bot; see docs/nats.md
+NATS_ENGINE_TOKEN=         # password of the `engine` login (QTE)
+NATS_WORKER_URL=           # address the bot shows with a new worker key; blank =
+                           # tls://<Tailscale name>:8443 when Tailscale is on
 
 # ── Tailscale (optional) ─────────────────────────────
 # One switch. true = start the `tailscale` container, which joins the tailnet

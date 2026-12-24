@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,7 +21,7 @@ from broker.db.models import (
 from broker.domain.trade_status import TradeStatusPolicy
 from broker.db.repository import _session
 from broker.logger import get_logger
-from broker.schemas.account_schema import MarketTypeEnum
+from broker.schemas.account_schema import MarketTypeEnum, compose_worker_id
 from broker.schemas.core import BotPlatformTypeEnum
 from broker.schemas.trade_event_schema import PositionEvent
 from broker.schemas.trade_schema import TradeStatusEnum
@@ -86,12 +86,15 @@ class SqlAlchemyTradeRepository:
         )
       )
 
-  async def upsert_by_position_event(self, event: PositionEvent) -> Trade | None:
+  async def upsert_by_position_event(
+    self, event: PositionEvent, *, follow_exits: bool = True
+  ) -> Trade | None:
     """Apply a PositionEvent received from the worker (via NATS TRADE) to the
     broker's `trades` table. Performs an upsert keyed by (market, gateway,
     account_id, ref_id) — account_id alone doesn't identify an account
     uniquely (see ``uq_accounts_market_gateway_account_id``); updates the row
-    if it exists, otherwise inserts a new one. Idempotent.
+    if it exists, otherwise inserts a new one. Idempotent. *follow_exits* is
+    stored on a new row only (``Trade.follow_exits``).
 
     The transaction is retried once on an ``IntegrityError``: the accounts
     upsert inside it can lose a race against ``AccountRepository.upsert_gateway``
@@ -125,6 +128,7 @@ class SqlAlchemyTradeRepository:
           is_running=is_running,
           price=price,
           market=market,
+          follow_exits=follow_exits,
         )
       except IntegrityError:
         if attempt == 1:
@@ -149,6 +153,7 @@ class SqlAlchemyTradeRepository:
     is_running: bool,
     price,
     market: MarketTypeEnum,
+    follow_exits: bool,
   ) -> Trade | None:
     """One transaction's worth of :meth:`upsert_by_position_event`."""
     async with _session.get_session() as session:
@@ -232,6 +237,7 @@ class SqlAlchemyTradeRepository:
         status=trade_status,
         last_action=last_action,
         reject_reason=event.reject_reason,
+        follow_exits=follow_exits,
       )
       session.add(new_row)
       await session.flush()
@@ -366,6 +372,73 @@ class SqlAlchemyTradeRepository:
         "Failed to fetch open trades for account_id=%s: %s", account_id, exc
       )
       return []
+
+  async def list_open_strategies(
+    self, *, followed_only: bool = False
+  ) -> dict[str, list[str]]:
+    """The strategy of every running trade, grouped by worker id
+    (``<market>-<gateway>-<account_id>``), one entry per trade. *followed_only*
+    leaves out those whose exits their worker has no claim to.
+
+    Raises on a failed read, unlike its neighbours: the caller decides from it
+    whether a worker still needs an exit signal, and "nothing open" is the one
+    answer that must not be made up.
+    """
+    query = select(
+      Trade.market, Trade.gateway, Trade.account_id, Trade.strategy
+    ).where(Trade.is_running.is_(True))
+    if followed_only:
+      query = query.where(Trade.follow_exits.is_(True))
+    async with _session.get_session() as session:
+      result = await session.execute(query)
+      held: dict[str, list[str]] = {}
+      for market, gateway, account_id, strategy in result.all():
+        held.setdefault(compose_worker_id(market, gateway, account_id), []).append(
+          strategy
+        )
+      return held
+
+  async def follow_open(
+    self,
+    *,
+    market: str,
+    gateway: str,
+    account_id: str,
+    strategies: list[str] | None,
+  ) -> None:
+    """Have an account's running trades on *strategies* (``None`` for all) keep
+    their exits. Raises on a failed write."""
+    query = (
+      update(Trade)
+      .where(Trade.is_running.is_(True))
+      .where(Trade.market == MarketTypeEnum(market))
+      .where(Trade.gateway == gateway, Trade.account_id == account_id)
+      .values(follow_exits=True)
+    )
+    if strategies is not None:
+      query = query.where(Trade.strategy.in_(strategies))
+    async with _session.get_session() as session:
+      await session.execute(query)
+
+  async def list_open_magics(self) -> dict[str, set[str]]:
+    """The magic numbers MT5 positions are open under, each with its strategies.
+
+    As reported by the workers, so it is the number a position really carries,
+    whatever the map says by now. Raises on a failed read, like
+    :meth:`list_open_strategies`.
+    """
+    async with _session.get_session() as session:
+      result = await session.execute(
+        select(Trade.strategy_code, Trade.strategy)
+        .where(Trade.is_running.is_(True))
+        .where(Trade.market == MarketTypeEnum.FOREX)
+        .where(Trade.strategy_code != "")
+        .distinct()
+      )
+      magics: dict[str, set[str]] = {}
+      for magic, strategy in result.all():
+        magics.setdefault(magic, set()).add(strategy)
+      return magics
 
   async def list_distinct_strategies(self) -> list[str]:
     """Distinct non-empty ``strategy`` values seen on the ``trades`` table,

@@ -243,6 +243,13 @@ class Trade(Base):
   # to go on. Nullable: rows written before the column existed have none.
   last_action: Mapped[str | None] = mapped_column(String(20), nullable=True)
   reject_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+  # Whether this position brings its strategy's exit signals to its worker, also
+  # after the operator took the strategy away. Decided once, when the first report
+  # arrives: the worker writes the strategy into it, and must not be able to claim
+  # one it was never given (``WorkerKeyService.may_follow``).
+  follow_exits: Mapped[bool] = mapped_column(
+    Boolean, nullable=False, default=True, server_default=text("true")
+  )
 
   def __repr__(self) -> str:
     return (
@@ -419,6 +426,77 @@ class AccountLinkToken(Base):
     return (
       f"<AccountLinkToken account_id={self.account_id} "
       f"revoked_at={self.revoked_at} expires_at={self.expires_at}>"
+    )
+
+
+class WorkerKey(Base):
+  """
+  One NATS login handed to one worker (``/admin_worker_add``).
+
+  The key itself is shown once and never stored: ``key_hash`` is the bcrypt
+  hash the NATS server checks a login against, ``key_last4`` is what an
+  operator recognises it by. A key is *active* while ``revoked_at IS NULL``;
+  revoked rows stay, because a report their worker sent before the revoke can
+  still be waiting in JetStream.
+
+  A key belongs to one account. Which one is not asked when it is issued: the
+  first handshake fills ``market``/``gateway``/``account_id``, and from then on
+  the key speaks for that account only (``WorkerKeyService.authorize``).
+  """
+
+  __tablename__ = "worker_keys"
+  # Partial, so a revoked worker's name and account can be given a new key.
+  __table_args__ = (
+    Index(
+      "uq_worker_keys_active_name",
+      "name",
+      unique=True,
+      postgresql_where=text("revoked_at IS NULL"),
+    ),
+    Index(
+      "uq_worker_keys_active_account",
+      "market",
+      "gateway",
+      "account_id",
+      unique=True,
+      postgresql_where=text("revoked_at IS NULL"),
+    ),
+  )
+
+  # The NATS login name, and a token in the worker's subjects.
+  name: Mapped[str] = mapped_column(String(32), nullable=False)
+  key_hash: Mapped[str] = mapped_column(String(80), nullable=False)
+  key_last4: Mapped[str] = mapped_column(String(4), nullable=False)
+  # Strategy names the worker may listen to; NULL is every strategy, those
+  # added later included.
+  strategies: Mapped[list[str] | None] = mapped_column(
+    JSONB(none_as_null=True), nullable=True
+  )
+  # Strategies recently taken away → when (ISO time), ``*`` being all of them. A
+  # position opened just before may be reported just after.
+  removed_strategies: Mapped[dict[str, str]] = mapped_column(
+    JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+  )
+
+  market: Mapped[str | None] = mapped_column(String(20), nullable=True)
+  gateway: Mapped[str | None] = mapped_column(String(50), nullable=True)
+  account_id: Mapped[str | None] = mapped_column(String(50), nullable=True)
+
+  activated_at: Mapped[datetime | None] = mapped_column(
+    DateTime(timezone=True), nullable=True
+  )
+  last_connected_at: Mapped[datetime | None] = mapped_column(
+    DateTime(timezone=True), nullable=True
+  )
+  revoked_at: Mapped[datetime | None] = mapped_column(
+    DateTime(timezone=True), nullable=True
+  )
+
+  def __repr__(self) -> str:
+    return (
+      f"<WorkerKey name={self.name} last4={self.key_last4} "
+      f"account={self.market}-{self.gateway}-{self.account_id} "
+      f"revoked_at={self.revoked_at}>"
     )
 
 
