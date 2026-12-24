@@ -104,6 +104,22 @@ def fold_status(events) -> BroadcastStatusEnum | None:
   return status
 
 
+def closing_event(events) -> dict | None:
+  """The event of the close that still stands; None when the cycle is open.
+
+  The event that took the cycle to CLOSED, not the last one: a late TP1 after
+  the exit does not move the close, and a reopen cancels the one before it.
+  """
+  history = [event for event in events or [] if isinstance(event, dict)]
+  closing = None
+  for count, event in enumerate(history, 1):
+    if fold_status(history[:count]) is not BroadcastStatusEnum.CLOSED:
+      closing = None
+    elif closing is None:
+      closing = event
+  return closing
+
+
 #: Worker close actions that are also strategy actions: when every account that
 #: held the position left it the same one of these ways, the cycle is closed
 #: with that action. Every other way out — ``TERMINAL_CLOSED`` (broker or

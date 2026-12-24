@@ -30,6 +30,7 @@ from broker.providers import (
   get_account_repository,
   get_admin_notifier,
   get_broadcast_cleaner,
+  get_broadcast_message_repository,
   get_publisher,
   get_setting_repository,
   get_signal_lookup,
@@ -38,6 +39,7 @@ from broker.providers import (
 )
 from broker.interfaces import (
   AccountRepository,
+  BroadcastMessageRepository,
   Notifier,
   SettingRepository,
   SignalBroadcaster,
@@ -60,6 +62,7 @@ from broker.schemas.admin_schema import (
   BroadcastSignalResponse,
   ClosedMessageExpiryRequest,
   ClosedMessageTtlRequest,
+  ClosedMessageTtlResponse,
   CreateAccountRequest,
   CryptoAllowedSymbolRequest,
   CryptoMaxLeverageRequest,
@@ -666,18 +669,28 @@ def get_admin_router() -> APIRouter:
     summary="Set how long a closed broadcast message keeps its body",
     responses={
       **AUTH_RESPONSES,
-      500: {"description": "Failed to persist the setting."},
+      500: {
+        "description": (
+          "Failed to persist the setting, or to apply it to the trades already "
+          "closed. Safe to send again."
+        )
+      },
     },
   )
   async def set_closed_message_ttl(
     body: ClosedMessageTtlRequest,
     setting_repo: SettingRepository = Depends(get_setting_repository),
+    broadcast_repo: BroadcastMessageRepository = Depends(
+      get_broadcast_message_repository
+    ),
     notifier: Notifier = Depends(get_admin_notifier),
-  ) -> SettingValueResponse:
+  ) -> ClosedMessageTtlResponse:
     """Set CLOSED_MESSAGE_TTL_KEY, in seconds.
 
-    The deadline is stamped when a trade closes, so a new value applies to
-    trades that close from now on; messages already waiting keep theirs."""
+    Applies to trades that close from now on and to the closed ones still
+    waiting to be collapsed, whose deadline is counted again from their close.
+    A shorter value can make some of them due at the next midnight. Messages
+    already collapsed stay as they are."""
     value = str(body.seconds)
 
     ok = await setting_repo.set(CLOSED_MESSAGE_TTL_KEY, value)
@@ -687,14 +700,27 @@ def get_admin_router() -> APIRouter:
         detail="Failed to update broker setting",
       )
 
-    log.info("%s updated -> %s", CLOSED_MESSAGE_TTL_KEY, value)
+    # After the setting, so a trade closing in between is stamped with the new one.
+    rescheduled = await broadcast_repo.reschedule_expiry(ttl_seconds=body.seconds)
+    if rescheduled is None:
+      raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="The setting was saved but not applied to closed trades; send it again",
+      )
+
+    log.info(
+      "%s updated -> %s rescheduled=%d", CLOSED_MESSAGE_TTL_KEY, value, rescheduled
+    )
     await notifier.send_message(
       f"{em.GEAR} <b>Broker setting changed</b>\n"
       f"Setting: <code>{CLOSED_MESSAGE_TTL_KEY}</code>\n"
       f"Closed message TTL: <b>{value}s</b>\n"
+      f"Closed trades rescheduled: <b>{rescheduled}</b>\n"
     )
 
-    return SettingValueResponse(setting=CLOSED_MESSAGE_TTL_KEY, value=value)
+    return ClosedMessageTtlResponse(
+      setting=CLOSED_MESSAGE_TTL_KEY, value=value, rescheduled=rescheduled
+    )
 
   @router.get(
     "/settings/crypto-max-leverage",
@@ -1058,6 +1084,7 @@ def get_admin_router() -> APIRouter:
       created_at=getattr(cycle, "createdAt", None),
       expires_at=cycle.expires_at,
       cleaned_at=cycle.cleaned_at,
+      expiry_enabled=found.expiry_enabled,
       body=found.body(BroadcastAudienceEnum.PRIVATE),
       chats=[BroadcastSignalChatResponse.model_validate(chat) for chat in found.chats],
     )

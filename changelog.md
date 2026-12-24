@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`/admin_signal` says where each public message stands.** Every public copy
+  gets a `Status` line: `opened`, `closed` (with when it is due to be collapsed)
+  or `cleaned` (with when it was). `GET /admin/broadcast-messages/{signal_uxid}`
+  now returns `chats[].collapsed_at` and `expiry_enabled`; no time is promised
+  while collapsing is switched off. No database change is required.
+
+### Changed
+
+- **A new closed-message lifetime reaches trades already closed.** Setting it
+  with `/admin_closed_ttl` or `POST /admin/settings/closed-message-ttl` used to
+  apply only to later closes. It now also moves the deadline of closed trades
+  still waiting to be collapsed, counted from when the broker recorded their
+  close, and the response
+  carries how many as `rescheduled`. A shorter value can make some due at the
+  next midnight. No database change is required.
+
 ## [1.4.0] - 2026-12-18
 
 ### Added

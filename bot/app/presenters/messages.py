@@ -100,6 +100,36 @@ _TELEGRAM_STATE_LABEL = {
 }
 
 
+def _public_status(
+  trade: dict[str, Any], chat: dict[str, Any], tz_offset_hours: float
+) -> Optional[str]:
+  """Where a public message stands: ``opened``, ``closed`` or ``cleaned``.
+
+  ``cleaned`` is the message's own state (either collapse, whoever asked for
+  it); the other two are the trade's. None when nothing was posted or the
+  message is known to be gone.
+  """
+  state = chat.get("telegram_state")
+  if state in ("EXPIRED", "CLEANED"):
+    if not chat.get("message_id"):
+      # Clean runs used to delete, and a collapsed message can be deleted by
+      # hand: the state stays, only the id goes. ``collapsed_at`` cannot tell
+      # the two apart, so no time is given.
+      return "deleted"
+    at = chat.get("collapsed_at")
+    return f"cleaned · {format_local_time(at, tz_offset_hours)}" if at else "cleaned"
+  if state not in ("ON_TELEGRAM", "UNCONFIRMED"):
+    return None
+  if trade.get("status") != "CLOSED":
+    return "opened"
+  # An unconfirmed send has no message id, so the nightly job cannot reach it.
+  due = trade.get("expires_at")
+  # With collapsing switched off the deadline is on hold: nothing to promise.
+  if due and state == "ON_TELEGRAM" and trade.get("expiry_enabled", True):
+    return f"closed · cleans after {format_local_time(due, tz_offset_hours)}"
+  return "closed"
+
+
 def _text_units(text: str) -> int:
   return len(text.encode("utf-16-le")) // 2
 
@@ -679,7 +709,9 @@ class AdminMessages:
     return "\n".join(lines)
 
   @staticmethod
-  def format_broadcast_signal(trade: dict[str, Any], page: Page) -> list[str]:
+  def format_broadcast_signal(
+    trade: dict[str, Any], page: Page, tz_offset_hours: float
+  ) -> list[str]:
     """Keep the private body in place when the chat listing changes pages."""
     lines = [
       f"{emojis.DETAIL} <b>Signal {_esc(trade.get('signal_uxid'))}</b>",
@@ -688,7 +720,7 @@ class AdminMessages:
     if trade.get("cleaned_at"):
       lines.append(f"{emojis.BROOM} Cleaned by an operator.")
     parts = _signal_messages("\n".join(lines), trade.get("body"))
-    listing = AdminMessages.format_signal_chats(trade["signal_uxid"], page)
+    listing = AdminMessages.format_signal_chats(trade, page, tz_offset_hours)
     combined = f"{parts[-1]}\n\n{listing}"
     if page.total <= page.limit and _text_units(combined) <= _TELEGRAM_TEXT_LIMIT:
       parts[-1] = combined
@@ -697,10 +729,13 @@ class AdminMessages:
     return parts
 
   @staticmethod
-  def format_signal_chats(signal_uxid: str, page: Page) -> str:
+  def format_signal_chats(
+    trade: dict[str, Any], page: Page, tz_offset_hours: float
+  ) -> str:
     if not page.total:
       return "Not broadcast to any chat."
-    lines = [f"<b>Messages</b> · <code>{_esc(signal_uxid)}</code> ({page.range_label})"]
+    uxid = _esc(trade.get("signal_uxid"))
+    lines = [f"<b>Messages</b> · <code>{uxid}</code> ({page.range_label})"]
     for index, chat in enumerate(page.items, page.offset + 1):
       state = str(chat.get("telegram_state"))
       label = _TELEGRAM_STATE_LABEL.get(state, state)
@@ -708,6 +743,10 @@ class AdminMessages:
         f"{index}. {_esc(chat.get('audience'))} <code>{_esc(chat.get('chat_id'))}</code>"
         f" — {_esc(label)}"
       )
+      if chat.get("audience") == "PUBLIC":
+        status = _public_status(trade, chat, tz_offset_hours)
+        if status:
+          entry += f"\n  Status: {_esc(status)}"
       link = chat.get("link")
       if link:
         entry += f'\n  <a href="{_esc(link)}">{_esc(link)}</a>'

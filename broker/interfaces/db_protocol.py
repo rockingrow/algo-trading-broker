@@ -345,6 +345,8 @@ class BroadcastMessageRepository(Protocol):
 
   async def list_expired_cycle_ids(self, *, now: datetime) -> list[uuid.UUID]: ...
 
+  async def reschedule_expiry(self, *, ttl_seconds: int) -> int | None: ...
+
   async def mark_chat_collapsed(
     self,
     broadcast_message_id: uuid.UUID,

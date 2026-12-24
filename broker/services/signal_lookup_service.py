@@ -19,12 +19,15 @@ worker table and the raw payload while the public one carries neither.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 
 from broker.constants import (
+  CLOSED_MESSAGE_EXPIRY_KEY,
   NOTIFICATION_INCLUDE_SIGNAL_RAW,
   NOTIFICATION_TIMEZONE_KEY,
 )
 from broker.db.models import BroadcastMessage
+from broker.domain.broadcast_expiry import is_expiry_enabled
 from broker.helpers.message_formatter import format_broadcast_message
 from broker.helpers.telegram_link import message_link
 from broker.interfaces import BroadcastMessageRepository, SettingRepository
@@ -42,6 +45,8 @@ class SignalChatCopy:
   #: ``None`` when Telegram publishes no link to this chat (a conversation with
   #: the bot) or when there is no message to link to yet.
   link: str | None
+  #: When the broker cut this message down to its one line, if it has.
+  collapsed_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -52,6 +57,8 @@ class SignalLookup:
   #: The body per audience, rendered whole however the trade ended.
   bodies: dict[BroadcastAudienceEnum, str]
   chats: list[SignalChatCopy]
+  #: Whether the nightly job acts on ``cycle.expires_at`` at the moment.
+  expiry_enabled: bool = True
 
   def body(self, audience: BroadcastAudienceEnum) -> str:
     return self.bodies[audience]
@@ -104,7 +111,11 @@ class SignalLookupService:
       return None
 
     settings_values = await self._settings.get_many(
-      [NOTIFICATION_TIMEZONE_KEY, NOTIFICATION_INCLUDE_SIGNAL_RAW]
+      [
+        NOTIFICATION_TIMEZONE_KEY,
+        NOTIFICATION_INCLUDE_SIGNAL_RAW,
+        CLOSED_MESSAGE_EXPIRY_KEY,
+      ]
     )
     timezone_offset = settings_values.get(NOTIFICATION_TIMEZONE_KEY)
     include_raw = settings_values.get(NOTIFICATION_INCLUDE_SIGNAL_RAW) == "1"
@@ -130,7 +141,13 @@ class SignalLookupService:
         message_id=chat.message_id,
         telegram_state=chat.telegram_state,
         link=message_link(chat.chat_id, chat.message_id),
+        collapsed_at=chat.collapsed_at,
       )
       for chat in view.chats
     ]
-    return SignalLookup(cycle=view.message, bodies=bodies, chats=chats)
+    return SignalLookup(
+      cycle=view.message,
+      bodies=bodies,
+      chats=chats,
+      expiry_enabled=is_expiry_enabled(settings_values.get(CLOSED_MESSAGE_EXPIRY_KEY)),
+    )

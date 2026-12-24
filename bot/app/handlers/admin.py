@@ -1517,10 +1517,18 @@ async def cmd_closed_ttl(
       f"{emojis.CROSS} Failed to update the lifetime. Run /admin_closed_ttl to retry."
     )
     return
+  rescheduled = result.get("rescheduled")
+  if rescheduled is None:
+    # A broker from before the setting reached trades already closed.
+    applies = "Applies to trades that close from now on."
+  else:
+    applies = (
+      "Applies to trades that close from now on, and to the "
+      f"<b>{rescheduled}</b> closed trade(s) still waiting to be collapsed."
+    )
   await message.answer(
     f"{emojis.CHECK} <b>Closed broadcast message lifetime</b>: "
-    f"<b>{seconds}s ({_format_duration(seconds)})</b>\n"
-    "Applies to trades that close from now on."
+    f"<b>{seconds}s ({_format_duration(seconds)})</b>\n{applies}"
   )
 
 
@@ -1733,7 +1741,10 @@ async def _show_admin_signal(
     return False
 
   page = paged_lists.SIGNAL_CHATS.page(trade.get("chats") or [])
-  *details, listing = messages.AdminMessages.format_broadcast_signal(trade, page)
+  tz_offset = offset_hours_from_payload(await broker_admin.get_notification_timezone())
+  *details, listing = messages.AdminMessages.format_broadcast_signal(
+    trade, page, tz_offset
+  )
   for part in details:
     await message.answer(part)
   await message.answer(
@@ -1812,9 +1823,10 @@ async def cb_signal_chats_page(
     await call.answer("Could not load the signal.", show_alert=True)
     return
   page = paged.page(trade.get("chats") or [], offset)
+  tz_offset = offset_hours_from_payload(await broker_admin.get_notification_timezone())
   await safe_edit_text(
     call.message,
-    messages.AdminMessages.format_signal_chats(signal_uxid, page),
+    messages.AdminMessages.format_signal_chats(trade, page, tz_offset),
     inline.signal_links_keyboard(page, signal_uxid),
     disable_link_preview=True,
   )

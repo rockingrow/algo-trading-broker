@@ -159,5 +159,17 @@ async def test_ttl_rejects_what_the_broker_would_refuse(args):
   assert broker.ttl_calls == []
 
 
+async def test_ttl_says_how_many_closed_trades_it_reached():
+  reply = await _ttl("86400", FakeAdminBroker(set_result={"rescheduled": 8}))
+
+  assert "<b>8</b> closed trade(s) still waiting" in reply
+
+
+async def test_ttl_claims_nothing_for_closed_trades_on_an_older_broker():
+  reply = await _ttl("86400", FakeAdminBroker(set_result={"value": "86400"}))
+
+  assert "Applies to trades that close from now on." in reply
+
+
 async def test_ttl_reports_a_failed_update():
   assert "Failed" in await _ttl("3600", FakeAdminBroker())

@@ -29,6 +29,7 @@ from broker.db import repository as repositories
 from broker.db.models import (
   BroadcastMessage,
   BroadcastMessageChat,
+  BroadcastMessageLog,
   BroadcastMessageWorker,
   BrokerSetting,
 )
@@ -39,6 +40,7 @@ from broker.domain.broadcast_expiry import (
   is_expiry_enabled,
   resolve_ttl_seconds,
 )
+from broker.domain.broadcast_status import closing_event
 from broker.helpers import emoji_constants as em
 from broker.helpers.message_formatter import (
   format_broadcast_caption,
@@ -47,6 +49,7 @@ from broker.helpers.message_formatter import (
 )
 from broker.schemas.core import (
   BroadcastAudienceEnum,
+  BroadcastLogKindEnum,
   BroadcastStatusEnum,
   BroadcastTelegramStateEnum,
   SignalActionEnum,
@@ -740,6 +743,161 @@ async def test_marking_a_chat_collapsed_survives_a_database_error(monkeypatch):
     message="[CLOSED]",
     event_count=2,
     delivered_seq=3,
+  )
+
+
+# ── Changing the time to live of trades already closed ──────────────
+
+
+def _timed_event(action: str, hour: int, **extra) -> dict:
+  return {"action": action, "timestamp": f"2026-01-01T{hour:02}:00:00+00:00", **extra}
+
+
+_REOPEN = _timed_event("LONG", 3, reopen=True, status="RUNNING")
+
+
+@pytest.mark.parametrize(
+  ("events", "closing"),
+  [
+    ([_timed_event("LONG", 1), _timed_event("SL", 2)], 1),
+    # A late event does not move the close.
+    ([_timed_event("LONG", 1), _timed_event("SL", 2), _timed_event("TP1", 5)], 1),
+    ([_timed_event("LONG", 1), _timed_event("SL", 2), _timed_event("FLAT", 5)], 1),
+    # A reopen cancels the close before it.
+    ([_timed_event("LONG", 1), _timed_event("SL", 2), _REOPEN], None),
+    (
+      [_timed_event("LONG", 1), _timed_event("SL", 2), _REOPEN, _timed_event("TP", 4)],
+      3,
+    ),
+    ([_timed_event("LONG", 1), _timed_event("TP1", 2)], None),
+    ([], None),
+    (None, None),
+  ],
+)
+def test_the_closing_event_is_that_of_the_close_that_stands(events, closing):
+  expected = None if closing is None else events[closing]
+  assert closing_event(events) == expected
+
+
+def _log(cycle, seq: int, event: dict, hour: int) -> BroadcastMessageLog:
+  return BroadcastMessageLog(
+    broadcast_message_id=cycle.id,
+    seq=seq,
+    kind=BroadcastLogKindEnum.SIGNAL,
+    payload=dict(event),
+    createdAt=datetime(2026, 1, 1, hour, tzinfo=timezone.utc),
+  )
+
+
+def _cycle_with_exit(exit_action: str, **overrides) -> BroadcastMessage:
+  return _cycle(
+    status=BroadcastStatusEnum.CLOSED,
+    events=[_timed_event("LONG", 1), _timed_event(exit_action, 2)],
+    expires_at=datetime(2026, 1, 9, tzinfo=timezone.utc),
+    **overrides,
+  )
+
+
+async def test_a_new_ttl_is_counted_from_when_the_broker_saw_the_close(monkeypatch):
+  """Not from the event's own timestamp, which may be the open of a bar."""
+  first, second = _cycle_with_exit("SL"), _cycle_with_exit("TP")
+  unlogged = _cycle_with_exit("SL")
+  logs = [
+    _log(first, 1, first.events[0], 1),
+    _log(first, 2, first.events[1], 6),
+    _log(second, 2, second.events[1], 10),
+  ]
+  _patch_session(monkeypatch, [[first, second, unlogged], [], logs])
+
+  moved = await SqlAlchemyBroadcastMessageRepository().reschedule_expiry(
+    ttl_seconds=36 * 3600
+  )
+
+  assert moved == 2
+  assert first.expires_at == datetime(2026, 1, 2, 18, tzinfo=timezone.utc)
+  assert second.expires_at == datetime(2026, 1, 2, 22, tzinfo=timezone.utc)
+  # Nothing says when it closed, so it keeps the deadline it has.
+  assert unlogged.expires_at == datetime(2026, 1, 9, tzinfo=timezone.utc)
+
+
+async def test_a_trade_collapsed_while_waiting_for_its_lock_is_left(monkeypatch):
+  cycle = _cycle_with_exit("SL")
+  logs = [_log(cycle, 2, cycle.events[1], 2)]
+  _patch_session(monkeypatch, [[cycle], [cycle.id], logs])
+
+  moved = await SqlAlchemyBroadcastMessageRepository().reschedule_expiry(ttl_seconds=60)
+
+  assert moved == 0
+  assert cycle.expires_at == datetime(2026, 1, 9, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+  ("state", "expires_in", "event_count", "pulled_back"),
+  [
+    # The TTL was raised while the message was being edited.
+    (BroadcastTelegramStateEnum.EXPIRED, 3600, 2, True),
+    # The deadline the collapse acted on: left as it is.
+    (BroadcastTelegramStateEnum.EXPIRED, -3600, 2, False),
+    # Reopened and closed again since: the deadline is the new close's.
+    (BroadcastTelegramStateEnum.EXPIRED, 3600, 1, False),
+    # A clean run is final whatever the deadline says.
+    (BroadcastTelegramStateEnum.CLEANED, 3600, 2, False),
+  ],
+)
+async def test_a_deadline_moved_during_a_collapse_is_pulled_back(
+  monkeypatch, state, expires_in, event_count, pulled_back
+):
+  now = _now()
+  expires_at = now + timedelta(seconds=expires_in)
+  cycle = _cycle_with_exit("SL")
+  cycle.expires_at = expires_at
+  session = _patch_session(monkeypatch, [[_chat_row()], [cycle]])
+
+  assert await SqlAlchemyBroadcastMessageRepository().mark_chat_collapsed(
+    cycle.id,
+    chat_id="-200",
+    collapsed_at=now,
+    state=state,
+    message="[CLOSED]",
+    event_count=event_count,
+    delivered_seq=3,
+  )
+
+  assert cycle.expires_at == (now if pulled_back else expires_at)
+  sql = str(session.statements[1].compile(dialect=postgresql.dialect()))
+  assert "FOR UPDATE" in sql
+
+
+async def test_only_closed_trades_still_waiting_in_full_are_rescheduled(monkeypatch):
+  session = _patch_session(monkeypatch, [[]])
+
+  assert (
+    await SqlAlchemyBroadcastMessageRepository().reschedule_expiry(ttl_seconds=60) == 0
+  )
+
+  sql = str(session.statements[0].compile(dialect=postgresql.dialect()))
+  assert "broadcast_messages.status = " in sql
+  # Closed while the feature was off: no deadline, and none is given now.
+  assert "broadcast_messages.expires_at IS NOT NULL" in sql
+  assert "broadcast_messages.cleaned_at IS NULL" in sql
+  assert "broadcast_message_chats.telegram_state NOT IN " in sql
+  # A deadline moved past a collapse would have the full body put back.
+  assert "NOT (EXISTS " in sql
+  assert "broadcast_message_chats.deleted_at IS NOT NULL" in sql
+  assert "FOR UPDATE" in sql
+
+
+async def test_a_reschedule_that_fails_is_told_apart_from_nothing_to_move(monkeypatch):
+  def get_session():
+    raise RuntimeError("db down")
+
+  monkeypatch.setattr(
+    repositories.broadcast_message._session, "get_session", get_session
+  )
+
+  assert (
+    await SqlAlchemyBroadcastMessageRepository().reschedule_expiry(ttl_seconds=60)
+    is None
   )
 
 
