@@ -36,6 +36,7 @@ from broker.providers import (
   get_account_repository,
   get_admin_notifier,
   get_broadcast_cleaner,
+  get_broadcast_message_repository,
   get_publisher,
   get_setting_repository,
   get_signal_broadcaster,
@@ -103,6 +104,16 @@ class FakeSettingRepo:
       return False
     self.values[key] = value
     return True
+
+
+class FakeBroadcastMessageRepo:
+  def __init__(self):
+    self.ttls = []
+    self.rescheduled = 8
+
+  async def reschedule_expiry(self, *, ttl_seconds):
+    self.ttls.append(ttl_seconds)
+    return self.rescheduled
 
 
 class FakeNotifier:
@@ -290,6 +301,8 @@ def ctx():
   app.dependency_overrides[get_publisher] = lambda: publisher
   app.dependency_overrides[get_account_repository] = lambda: account_repo
   app.dependency_overrides[get_trade_repository] = lambda: trade_repo
+  broadcast_repo = FakeBroadcastMessageRepo()
+  app.dependency_overrides[get_broadcast_message_repository] = lambda: broadcast_repo
   broadcaster = FakeBroadcaster()
   app.dependency_overrides[get_signal_broadcaster] = lambda: broadcaster
   app.dependency_overrides[ensure_api_key] = lambda: None
@@ -300,6 +313,7 @@ def ctx():
   return {
     "client": client,
     "broadcaster": broadcaster,
+    "broadcast_repo": broadcast_repo,
     "signal_service": signal_service,
     "setting_repo": setting_repo,
     "notifier": notifier,
@@ -693,6 +707,7 @@ def _found() -> SignalLookup:
         message_id="102",
         telegram_state=BroadcastTelegramStateEnum.EXPIRED,
         link="https://t.me/signals/102",
+        collapsed_at=datetime(2026, 1, 5, tzinfo=timezone.utc),
       ),
     ],
   )
@@ -713,12 +728,14 @@ def test_a_trade_is_looked_up_by_its_signal_id(ctx):
   # The operator's copy, not the channel's: this is what the collapsed line
   # sends them looking for.
   assert body["body"] == "the private body"
+  assert body["expiry_enabled"] is True
   assert body["chats"] == [
     {
       "audience": "PRIVATE",
       "chat_id": "-1002173777783",
       "message_id": "101",
       "telegram_state": "ON_TELEGRAM",
+      "collapsed_at": None,
       "link": "https://t.me/c/2173777783/101",
     },
     {
@@ -726,6 +743,7 @@ def test_a_trade_is_looked_up_by_its_signal_id(ctx):
       "chat_id": "@signals",
       "message_id": "102",
       "telegram_state": "EXPIRED",
+      "collapsed_at": "2026-01-05T00:00:00Z",
       "link": "https://t.me/signals/102",
     },
   ]
@@ -1063,9 +1081,29 @@ def test_set_closed_message_ttl(ctx):
     json={"seconds": 86400},
   )
   assert resp.status_code == 200
-  assert resp.json() == {"setting": CLOSED_MESSAGE_TTL_KEY, "value": "86400"}
+  assert resp.json() == {
+    "setting": CLOSED_MESSAGE_TTL_KEY,
+    "value": "86400",
+    "rescheduled": 8,
+  }
   assert ctx["setting_repo"].values[CLOSED_MESSAGE_TTL_KEY] == "86400"
+  assert ctx["broadcast_repo"].ttls == [86400]
   assert len(ctx["notifier"].messages) == 1
+
+
+def test_a_closed_message_ttl_that_missed_the_closed_trades_is_500(ctx):
+  ctx["broadcast_repo"].rescheduled = None
+  resp = ctx["client"].post(
+    "/admin/settings/closed-message-ttl",
+    headers={"X-API-KEY": API_KEY},
+    json={"seconds": 86400},
+  )
+  assert resp.status_code == 500
+  assert "send it again" in resp.json()["detail"]
+  # Saved and in force for later closes, so the operator channel hears of it.
+  (notice,) = ctx["notifier"].messages
+  assert "86400s" in notice
+  assert "rescheduled: <b>failed</b>" in notice
 
 
 @pytest.mark.parametrize("seconds", [0, -1, 59, 999999999999, "soon", None])
@@ -1087,6 +1125,7 @@ def test_set_closed_message_ttl_persist_failure_is_500(ctx):
     json={"seconds": 3600},
   )
   assert resp.status_code == 500
+  assert ctx["broadcast_repo"].ttls == []
 
 
 # ── Admin settings — crypto ─────────────────────────────────────────

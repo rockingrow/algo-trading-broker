@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`/admin_signal` says where each public message stands.** Every public copy
+  gets a `Status` line: `opened`, `closed` (with when it is due to be collapsed)
+  or `cleaned` (with when it was). `GET /admin/broadcast-messages/{signal_uxid}`
+  now returns `chats[].collapsed_at` and `expiry_enabled`; no time is promised
+  while collapsing is switched off. No database change is required.
 - **Workers are managed from Telegram.** `/admin_worker_add` issues a key and
   shows the lines to paste into the worker's `.env`, `/admin_worker_list` shows
   who is online, offline or has never connected, `/admin_worker_strategies`
@@ -29,6 +34,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Workers can connect from outside your network.** With Tailscale on and
   `NATS_USER=broker`, NATS is reachable over TLS at port 8443 of the node's
   public name. Whoever runs the worker does not need Tailscale.
+
+### Changed
+
+- **A new closed-message lifetime reaches trades already closed.** Setting it
+  with `/admin_closed_ttl` or `POST /admin/settings/closed-message-ttl` used to
+  apply only to later closes. It now also moves the deadline of closed trades
+  still waiting to be collapsed, counted from when the broker recorded their
+  close, and the response
+  carries how many as `rescheduled`. A shorter value can make some due at the
+  next midnight. No database change is required.
 
 ### Security
 

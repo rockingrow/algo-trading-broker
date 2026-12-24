@@ -33,6 +33,15 @@ class SettingValueResponse(BaseModel):
   value: str
 
 
+class ClosedMessageTtlResponse(SettingValueResponse):
+  """Response of POST /settings/closed-message-ttl."""
+
+  rescheduled: int = Field(
+    ...,
+    description="Closed trades still waiting to be collapsed that got a new deadline",
+  )
+
+
 class BroadcastCleanRequest(BaseModel):
   """Request body for POST /admin/broadcast-messages/clean."""
 
@@ -163,6 +172,13 @@ class BroadcastSignalChatResponse(BaseModel):
       "nothing was posted there"
     ),
   )
+  collapsed_at: Optional[datetime] = Field(
+    None,
+    description=(
+      "When the broker cut this chat's message down to its one line. Absent "
+      "while the message is not collapsed"
+    ),
+  )
 
 
 class BroadcastSignalResponse(BaseModel):
@@ -185,6 +201,13 @@ class BroadcastSignalResponse(BaseModel):
   )
   cleaned_at: Optional[datetime] = Field(
     None, description="When an operator asked for this trade's messages to go"
+  )
+  expiry_enabled: bool = Field(
+    ...,
+    description=(
+      "Whether closed messages are being collapsed at the moment. While false, "
+      "`expires_at` is on hold"
+    ),
   )
   body: str = Field(
     ...,
@@ -326,7 +349,7 @@ class ClosedMessageTtlRequest(BaseModel):
     description=(
       "Seconds between a trade closing and its broadcast message being cut down "
       "to one line, e.g. 259200 for 3 days. Applies to trades that close from "
-      "now on."
+      "now on and to closed ones still waiting to be cut down."
     ),
   )
 

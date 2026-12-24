@@ -11,7 +11,8 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import and_, case, distinct, func, or_, select
+from sqlalchemy import and_, any_, case, cast, distinct, func, or_, select
+from sqlalchemy.dialects.postgresql import ARRAY, UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,6 +33,7 @@ from broker.domain.broadcast_status import (
   REOPEN_KEY,
   WORKERS_CLOSE_SOURCE,
   closing_action_for_workers,
+  closing_event,
   fold_status,
   is_reopen_event,
   merge_status,
@@ -1028,6 +1030,86 @@ class SqlAlchemyBroadcastMessageRepository:
       )
       return list(result.scalars().all())
 
+  async def reschedule_expiry(self, *, ttl_seconds: int) -> int | None:
+    """Give the closed cycles still waiting to be collapsed a new time to live.
+
+    Each deadline is counted again from the trade's own close, so it does not
+    matter which TTL the old one was stamped with. The close is timed by the
+    write-log entry it was committed with: the event's own timestamp is the
+    producer's, which may be the open of a bar. Returns how many cycles were
+    given one, or None when they could not be updated (logged).
+
+    Only a cycle that already has a deadline and still shows in full is moved.
+    One that closed while the feature was off has none and keeps its message.
+    One with a chat already cut down keeps its deadline: moved past the
+    collapse, it would make the next delivery put the full body back.
+    """
+    try:
+      async with _session.get_session() as session:
+        result = await session.execute(
+          select(BroadcastMessage)
+          .where(
+            BroadcastMessage.status == BroadcastStatusEnum.CLOSED,
+            BroadcastMessage.expires_at.is_not(None),
+            BroadcastMessage.cleaned_at.is_(None),
+            _cycle_has_full_messages(),
+            ~_cycle_has_collapsed_messages(),
+          )
+          .order_by(BroadcastMessage.id)
+          .with_for_update()
+        )
+        rows = list(result.scalars().all())
+        if not rows:
+          return 0
+        # One array parameter: an IN list binds one per id, and asyncpg refuses
+        # a statement with more than 32767.
+        ids = any_(cast([row.id for row in rows], ARRAY(UUID(as_uuid=True))))
+        # Asked again now that the rows are locked: a collapse recorded while
+        # the query above waited for its lock is not in what that query saw.
+        result = await session.execute(
+          select(BroadcastMessageChat.broadcast_message_id).where(
+            BroadcastMessageChat.broadcast_message_id == ids,
+            _chat_is_cut_down(),
+          )
+        )
+        collapsed = set(result.scalars().all())
+        result = await session.execute(
+          select(BroadcastMessageLog)
+          .where(
+            BroadcastMessageLog.broadcast_message_id == ids,
+            BroadcastMessageLog.kind == BroadcastLogKindEnum.SIGNAL,
+          )
+          .order_by(BroadcastMessageLog.seq)
+        )
+        entries: dict[uuid.UUID, list[BroadcastMessageLog]] = {}
+        for entry in result.scalars().all():
+          entries.setdefault(entry.broadcast_message_id, []).append(entry)
+
+        rescheduled = 0
+        for row in rows:
+          if row.id in collapsed:
+            continue
+          closing = closing_event(row.events)
+          closed = next(
+            (
+              entry.createdAt
+              for entry in reversed(entries.get(row.id, []))
+              if entry.payload == closing
+            ),
+            None,
+          )
+          if closed is None:
+            log.warning(
+              "Expiry not rescheduled, no close time signal_uxid=%s", row.signal_uxid
+            )
+            continue
+          row.expires_at = closed + timedelta(seconds=ttl_seconds)
+          rescheduled += 1
+      return rescheduled
+    except Exception as exc:
+      log.exception("Failed to reschedule closed broadcast messages: %s", exc)
+      return None
+
   async def mark_chat_collapsed(
     self,
     broadcast_message_id: uuid.UUID,
@@ -1051,6 +1133,13 @@ class SqlAlchemyBroadcastMessageRepository:
     one. Advance both delivery counters through the snapshot that was collapsed
     so a reopen never replays notices from the previous close. Existing reply
     ids stay intact. False when the row could not be updated (logged).
+
+    A longer TTL can move the deadline while the Telegram edit is in flight. A
+    deadline left after *collapsed_at* would have the next delivery put the full
+    body back and leave the other chats in full, so it is pulled back to the
+    collapse. Not when the cycle has a new event since (*event_count*): that
+    deadline belongs to a newer close. The cycle row is locked so this and
+    ``reschedule_expiry`` cannot both miss each other.
     """
     try:
       async with _session.get_session() as session:
@@ -1063,6 +1152,21 @@ class SqlAlchemyBroadcastMessageRepository:
         row: Optional[BroadcastMessageChat] = result.scalars().first()
         if row is None:
           return False
+        result = await session.execute(
+          select(BroadcastMessage)
+          .where(BroadcastMessage.id == broadcast_message_id)
+          .with_for_update()
+        )
+        cycle: Optional[BroadcastMessage] = result.scalars().first()
+        if (
+          state == BroadcastTelegramStateEnum.EXPIRED
+          and cycle is not None
+          and cycle.expires_at is not None
+          and cycle.expires_at > collapsed_at
+          and sum(isinstance(event, dict) for event in cycle.events or [])
+          == event_count
+        ):
+          cycle.expires_at = collapsed_at
         row.message = message
         row.collapsed_at = collapsed_at
         row.notified_event_count = max(row.notified_event_count or 0, event_count)
@@ -1293,6 +1397,26 @@ def _cycle_has_full_messages():
   )
 
 
+def _chat_is_cut_down():
+  """A chat row whose message was already cut down."""
+  return or_(
+    BroadcastMessageChat.collapsed_at.is_not(None),
+    BroadcastMessageChat.telegram_state.in_(COLLAPSED_STATES),
+  )
+
+
+def _cycle_has_collapsed_messages():
+  """A cycle with at least one chat whose message was already cut down."""
+  return (
+    select(BroadcastMessageChat.id)
+    .where(
+      BroadcastMessageChat.broadcast_message_id == BroadcastMessage.id,
+      _chat_is_cut_down(),
+    )
+    .exists()
+  )
+
+
 def _state_of_new_chat(
   message_id: str | None, delivered_seq: int | None
 ) -> BroadcastTelegramStateEnum:
@@ -1436,15 +1560,20 @@ async def _stamp_expiry(session: AsyncSession, rows: list[BroadcastMessage]) -> 
   Written in the same transaction as the close, so a cycle is never seen closed
   without the deadline its body is cut down at. The switch and the TTL
   are read here rather than cached: an operator's change applies to the next
-  trade that closes. With the feature off nothing is stamped, and the cycle's
-  messages stay as they always did.
+  trade that closes (``reschedule_expiry`` moves the ones already waiting).
+  With the feature off nothing is stamped, and the cycle's messages stay as
+  they always did.
+
+  The rows are share-locked until the close commits: a new TTL is then saved
+  either before this read or after the commit, where ``reschedule_expiry`` finds
+  the trade. Closes do not wait for each other.
   """
   if not rows:
     return
   result = await session.execute(
-    select(BrokerSetting).where(
-      BrokerSetting.key.in_((CLOSED_MESSAGE_EXPIRY_KEY, CLOSED_MESSAGE_TTL_KEY))
-    )
+    select(BrokerSetting)
+    .where(BrokerSetting.key.in_((CLOSED_MESSAGE_EXPIRY_KEY, CLOSED_MESSAGE_TTL_KEY)))
+    .with_for_update(read=True)
   )
   values = {setting.key: setting.value for setting in result.scalars().all()}
   if not is_expiry_enabled(values.get(CLOSED_MESSAGE_EXPIRY_KEY)):

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from broker.constants import (
+  CLOSED_MESSAGE_EXPIRY_KEY,
   NOTIFICATION_INCLUDE_SIGNAL_RAW,
   NOTIFICATION_TIMEZONE_KEY,
 )
@@ -58,6 +59,7 @@ def _chat(chat_id, audience, message_id="101", state=None):
     audience=audience,
     message_id=message_id,
     telegram_state=state or BroadcastTelegramStateEnum.ON_TELEGRAM,
+    collapsed_at=None,
   )
 
 
@@ -106,6 +108,21 @@ async def test_a_closed_trade_is_shown_whole_not_as_its_compact_body():
     assert "LONG XAGUSD · M15 · TP2" in body
     assert "Quantity: 0.5" in body
     assert "Actions:" in body
+
+
+@pytest.mark.parametrize(
+  ("values", "enabled"),
+  [({}, True), ({CLOSED_MESSAGE_EXPIRY_KEY: "0"}, False)],
+)
+async def test_the_lookup_says_whether_closed_messages_are_being_collapsed(
+  values, enabled
+):
+  view = BroadcastCycleView(message=_cycle(), chats=[], workers=[])
+  service, _ = _service(view, settings_values=values)
+
+  found = await service.find("9F2C4B7E18A3D605")
+
+  assert found.expiry_enabled is enabled
 
 
 async def test_the_private_body_carries_what_the_public_one_may_not():

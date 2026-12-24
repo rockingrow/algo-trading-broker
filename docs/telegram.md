@@ -219,6 +219,11 @@ Notes:
 - Older broadcasts sent as Telegram photos keep their picture. Only their
   caption changes. Existing reply notices stay under either type of message.
   The dispatcher identifies legacy photos even if the local chart index is lost.
+- Changing the time to live also moves the deadline of closed trades still
+  waiting to be collapsed, counted again from when the broker recorded their
+  close (not the timestamp the producer sent). A shorter value can
+  make some of them due at the next midnight. A trade with a message already
+  collapsed keeps its deadline.
 - The switch and the time to live are read when a trade closes. A trade that
   closed while the feature was off keeps its full message for good, and so does
   every trade that closed before the feature was deployed. Switching the feature
@@ -302,6 +307,13 @@ whole `[CLOSED]Signal: 4330216F2E02A8B9` line, or just the id, in either case.
 Long histories arrive in several messages. The admin lookup, its
 `/find_signal` alias, the id prompt and page controls work only in a private
 chat. Turning a page updates the list and its buttons together.
+
+Each public copy in the `/admin_signal` list has a `Status` line: `opened` while
+the trade is live, `closed` with the time its message is due to be collapsed (if
+it has one and collapsing is switched on), or `cleaned` with the time it was collapsed, by either the nightly
+job or a clean run. `deleted` marks a cleaned copy that is no longer in the chat:
+clean runs used to delete messages. A copy that was never posted, or was deleted
+by hand before it was collapsed, has no `Status` line.
 
 Both answer from the events in
 [`broadcast_messages.events`](database.md#broadcast_messages-table), not from

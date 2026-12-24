@@ -601,16 +601,19 @@ Reads or sets how long, in seconds, the message of a closed trade keeps its body
 }
 ```
 
-**Response** (both methods):
+**Response** (`POST`; `GET` has no `rescheduled`):
 
 ```json
 {
   "setting": "broadcast_closed_message_ttl_seconds",
-  "value": "259200"
+  "value": "259200",
+  "rescheduled": 8
 }
 ```
 
-`seconds` must be between `60` and `315360000` (10 years), `422` otherwise. While the setting is unset, `GET` returns `BROADCAST_CLOSED_MESSAGE_TTL_SECONDS` (default `259200`, 3 days). The deadline is stamped when a trade closes, so a new value applies to trades that close from then on.
+`seconds` must be between `60` and `315360000` (10 years), `422` otherwise. While the setting is unset, `GET` returns `BROADCAST_CLOSED_MESSAGE_TTL_SECONDS` (default `259200`, 3 days). A new value applies to trades that close from then on and to the closed ones still waiting to be collapsed: their deadline is counted again from when the broker recorded their close, and `rescheduled` is how many there were. A shorter value can make some of them due at the next midnight. Messages already collapsed, and trades that closed while the feature was off, are left as they are.
+
+`500` means the setting was not saved, or was saved but not applied to the closed trades. Sending it again is safe.
 
 ---
 
@@ -719,6 +722,7 @@ The id is matched case-insensitively. Nothing is posted and nothing is changed.
   "created_at": "2026-12-14T08:15:00Z",
   "expires_at": "2026-12-17T08:15:00Z",
   "cleaned_at": null,
+  "expiry_enabled": true,
   "body": "🟩✅ LONG XAGUSD · M15 · TP2\n-----------\n…",
   "chats": [
     {
@@ -726,14 +730,16 @@ The id is matched case-insensitively. Nothing is posted and nothing is changed.
       "chat_id": "-1002173777783",
       "message_id": "4821",
       "telegram_state": "ON_TELEGRAM",
-      "link": "https://t.me/c/2173777783/4821"
+      "link": "https://t.me/c/2173777783/4821",
+      "collapsed_at": null
     },
     {
       "audience": "PUBLIC",
       "chat_id": "@my_channel",
       "message_id": "915",
       "telegram_state": "EXPIRED",
-      "link": "https://t.me/my_channel/915"
+      "link": "https://t.me/my_channel/915",
+      "collapsed_at": "2026-12-18T17:00:00Z"
     }
   ]
 }
@@ -744,8 +750,10 @@ The id is matched case-insensitively. Nothing is posted and nothing is changed.
 | `body` | The **private** body, re-rendered whole from the trade's stored events: the position block, the action timeline, the strategy and the worker table. Rendered however the trade ended and whatever its messages were cut down to — this is the detail a collapsed message no longer carries |
 | `expires_at` | When this closed trade's public messages become due to be cut down. `null` while it is open, or if it closed with [the feature](#get--post-adminsettingsclosed-message-expiry) off |
 | `cleaned_at` | When an operator asked for this trade's messages to go, `null` if nobody did |
+| `expiry_enabled` | Whether closed messages are being collapsed at the moment. While `false`, `expires_at` is on hold |
 | `chats[].telegram_state` | What that chat's message is: `NOT_SENT`, `ON_TELEGRAM`, `UNCONFIRMED`, `GONE`, or the two collapsed states `EXPIRED` (the nightly job) and `CLEANED` (a clean run) |
 | `chats[].link` | `t.me` link that opens the message itself. `null` when Telegram publishes no link to the chat (a conversation with the bot) or nothing was posted there |
+| `chats[].collapsed_at` | When the broker cut that chat's message down to its one line, `null` while it is not collapsed |
 
 | Status | When |
 | --- | --- |
