@@ -20,6 +20,23 @@ in the `accounts` table (e.g. `123456`, used on `ADMIN`/`TRADE`) and the
 **worker id** `<market>-<gateway>-<account_id>` (e.g. `CRYPTO-BINANCE-7654321`,
 used on `SYSTEM`).
 
+**Two sets of subjects.** The ones below are for workers on the shared token. A
+worker with a login of its own (the broker runs with `NATS_USER=broker`)
+exchanges the same payloads on subjects that carry its login, and may use no
+others:
+
+| Shared token | Own login |
+| ------------ | --------- |
+| `{strategy}` | `WORKER.<login>.SIGNAL` |
+| `ADMIN.<market>.<gateway>.<account_id>` | `WORKER.<login>.ADMIN` |
+| `SYSTEM`, broker → worker | `WORKER.<login>.SYSTEM` |
+| `SYSTEM`, worker → broker | `WORKER_CONNECTED.<login>` |
+| `TRADE` | `TRADE.<login>` |
+| `ADMIN` | `ADMIN` |
+
+Its strategies are chosen on the broker, not by what it subscribes to or
+announces. See [docs/nats.md](../../docs/nats.md#worker-keys).
+
 ---
 
 # Broker → Worker
@@ -139,6 +156,8 @@ travels inside one `WORKER_CONNECTED_ACK`:
   default exists. It is also what the worker enforces instead of its own
   `MAX_OPEN_ORDERS` env var, which no longer exists: a worker falls back to its
   built-in default of `5` only if the broker sends no value at all.
+- `strategies` — the strategies the broker sends this worker: `null` for all,
+  `[]` for none.
 - `crypto_leverage_init` — allowed `symbols` + `default_leverage`, **only** for
   a crypto worker; `null` for every other market.
 
@@ -148,6 +167,7 @@ travels inside one `WORKER_CONNECTED_ACK`:
 | `WORKER_CONNECTED_ERROR` | reply inbox | Handshake received but the broker could not build the initial config (carries `reason`). Sent *instead of* the ACK, never after it | [`system.worker_connected_error.json`](system.worker_connected_error.json) |
 | `CRYPTO_LEVERAGE_INIT` | `SYSTEM` | Push allowed crypto `symbols` + `default_leverage` to workers that are **already connected**, after an admin changes the setting. A worker's connect-time copy rides inside the ACK instead | [`system.crypto_leverage_init.json`](system.crypto_leverage_init.json) |
 | `WORKER_SETTINGS_UPDATE` | `SYSTEM` | Push the account's resolved `settings` block to a worker that is **already connected**, after its owner changes a value from the bot (`/maxorders`) or an admin changes the broker-wide default. Same block, same values and same worker-side code path as the ACK's, so the two can never disagree. A worker that was offline for the change picks it up in its next handshake | [`system.worker_settings_update.json`](system.worker_settings_update.json) |
+| `WORKER_STRATEGIES_UPDATE` | `WORKER.<login>.SYSTEM` | The operator changed which strategies a **connected** worker is sent. Carries the magic numbers it needs, those of strategies it still holds a position on included | [`system.worker_strategies_update.json`](system.worker_strategies_update.json) |
 
 ---
 

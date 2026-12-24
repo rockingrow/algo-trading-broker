@@ -116,6 +116,8 @@ tree. What the names do not tell you:
 | Broadcast write log; message rendering | `broker/domain/broadcast_status.py`; `broker/helpers/{message_formatter,trade_card}.py` |
 | LISTEN/NOTIFY; repositories, one per aggregate | `broker/db/listener.py`; `broker/db/repository/` |
 | Drill subject `SIGNALS_DEMO.<strategy>` | `broker/services/demo_signal_service.py` |
+| NATS logins and rights (a new subject goes here too) | `config/nats/users.base.conf`, `broker/services/nats_user_directory.py`, `docker-compose.yml` (service `nats`) |
+| Worker keys: issue, revoke, account binding, who is sent which strategy | `broker/services/worker_key_service.py`, `broker/api/worker_keys.py`, `bot/app/handlers/worker_keys.py` |
 | Tailscale node, ACL, Serve forwards | `docker-compose.yml`, `Makefile` (`TAILSCALE_ENABLED`), `config/tailscale/` |
 | Sample payloads; manual requests | `examples/{webhook,nats}/`; `bruno/` |
 | Bot roles, commands, rendering | `bot/README.md` |

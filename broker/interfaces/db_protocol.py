@@ -14,6 +14,7 @@ from broker.db.models import (
   BroadcastMessageWorker,
   Signal,
   Trade,
+  WorkerKey,
 )
 from broker.schemas.account_schema import AccountLinkSummary, MarketTypeEnum
 from broker.schemas.core import (
@@ -98,7 +99,7 @@ class SignalRepository(Protocol):
   async def list_retryable(self, retry_interval_seconds: int) -> list[Signal]: ...
 
   async def list_recent_by_strategies(
-    self, strategies: list[str], since_seconds: int
+    self, strategies: list[str] | None, since_seconds: int
   ) -> list[dict]: ...
 
 
@@ -406,7 +407,9 @@ class TradeNotificationRepository(Protocol):
 class TradeRepository(Protocol):
   """Applies position events from workers to the broker's trades table."""
 
-  async def upsert_by_position_event(self, event: PositionEvent) -> Trade | None: ...
+  async def upsert_by_position_event(
+    self, event: PositionEvent, *, follow_exits: bool = True
+  ) -> Trade | None: ...
 
   async def list_by_account(
     self,
@@ -428,4 +431,54 @@ class TradeRepository(Protocol):
 
   async def list_open_by_account(self, account_id: str) -> list[Trade]: ...
 
+  async def list_open_strategies(
+    self, *, followed_only: bool = False
+  ) -> dict[str, list[str]]: ...
+
+  async def follow_open(
+    self,
+    *,
+    market: str,
+    gateway: str,
+    account_id: str,
+    strategies: list[str] | None,
+  ) -> None: ...
+
+  async def list_open_magics(self) -> dict[str, set[str]]: ...
+
   async def list_distinct_strategies(self) -> list[str]: ...
+
+
+@runtime_checkable
+class WorkerKeyRepository(Protocol):
+  """The NATS login of each worker. Every method raises on a database error."""
+
+  async def create(
+    self,
+    *,
+    name: str,
+    key_hash: str,
+    key_last4: str,
+    strategies: list[str] | None,
+  ) -> WorkerKey | None: ...
+
+  async def delete(self, key_id: uuid.UUID) -> None: ...
+
+  async def list_active(self) -> list[WorkerKey]: ...
+
+  async def list_by_name(self, name: str) -> list[WorkerKey]: ...
+
+  async def set_strategies(
+    self,
+    key_id: uuid.UUID,
+    strategies: list[str] | None,
+    removed: dict[str, str],
+  ) -> bool: ...
+
+  async def bind_account(
+    self, key_id: uuid.UUID, *, market: str, gateway: str, account_id: str
+  ) -> bool: ...
+
+  async def touch(self, key_id: uuid.UUID) -> None: ...
+
+  async def revoke(self, key_ids: list[uuid.UUID]) -> int: ...

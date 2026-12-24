@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, true
 
 from broker.db.models import Signal
 from broker.db.repository import _session
@@ -388,9 +388,10 @@ class SqlAlchemySignalRepository:
       return []
 
   async def list_recent_by_strategies(
-    self, strategies: list[str], since_seconds: int
+    self, strategies: list[str] | None, since_seconds: int
   ) -> list[dict]:
-    """Return raw webhook payloads for recent signals matching *strategies*.
+    """Return raw webhook payloads for recent signals matching *strategies*
+    (``None`` for every strategy).
 
     Backs the ``retry_signals`` replay a worker gets on connect: rows
     whose ``strategy`` is in *strategies* and whose ``createdAt`` is within the
@@ -405,8 +406,9 @@ class SqlAlchemySignalRepository:
     redelivery the block gate dropped, and replaying it on reconnect would let
     a worker execute what the gate stopped.
     """
-    if not strategies or since_seconds <= 0:
+    if strategies == [] or since_seconds <= 0:
       return []
+    of_strategies = true() if strategies is None else Signal.strategy.in_(strategies)
 
     since_dt = datetime.now(timezone.utc) - timedelta(seconds=since_seconds)
     try:
@@ -415,7 +417,7 @@ class SqlAlchemySignalRepository:
         # and a row also carries the indicators/inputs JSONB.
         result = await session.execute(
           select(Signal.id, Signal.raw)
-          .where(Signal.strategy.in_(strategies))
+          .where(of_strategies)
           .where(Signal.createdAt >= since_dt)
           .where(
             Signal.status.in_([SignalStatusEnum.PUBLISHED, SignalStatusEnum.QUEUED])

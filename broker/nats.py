@@ -43,9 +43,48 @@ JETSTREAM_SIGNAL_SUBJECT_FILTER = "SIGNALS.>"
 JETSTREAM_TRADE_STREAM = "TRADES"
 JETSTREAM_TRADE_SUBJECT = "TRADE"
 
+# The same for workers that have a login of their own: each reports on
+# ``TRADE.<login>``, the only subject the server lets it report on, so the
+# subject says whose report it is. A second stream rather than a second subject
+# on ``TRADES``: that one is in use wherever the shared token is, and stays as
+# it is.
+WORKER_TRADE_STREAM = "WORKER_TRADES"
+WORKER_TRADE_SUBJECT_PREFIX = JETSTREAM_TRADE_SUBJECT
+WORKER_TRADE_SUBJECT_FILTER = "TRADE.*"
+
+# A worker with its own login announces itself on ``WORKER_CONNECTED.<login>``
+# and is addressed on ``WORKER.<login>.<kind>``, kind being one of the three
+# below. Nobody else may listen there.
+WORKER_CONNECTED_SUBJECT = "WORKER_CONNECTED"
+WORKER_CONNECTED_SUBJECT_FILTER = "WORKER_CONNECTED.*"
+WORKER_SUBJECT = "WORKER"
+WORKER_SIGNAL_KIND = "SIGNAL"
+WORKER_ADMIN_KIND = PublishTopicEnum.ADMIN.value
+WORKER_SYSTEM_KIND = PublishTopicEnum.SYSTEM.value
+
+
+def worker_subject(login: str, kind: str) -> str:
+  """The private subject the broker reaches one worker on."""
+  return f"{WORKER_SUBJECT}.{login}.{kind}"
+
+
+def worker_inbox_prefix(login: str) -> str:
+  """The inbox a worker with its own login takes its replies on.
+
+  Never plain ``_INBOX``: JetStream delivers the broker's signals and trade
+  reports there, so whoever may listen on it reads them all.
+  """
+  return f"_INBOX_{login}"
+
+
 # Name the broker's own NATS connection reports to the server, so read-only
 # probes (``make status``) can tell it apart from engines and workers.
 BROKER_CLIENT_NAME = "algo-trading-broker"
+# Its second connection, to the server's system account (nats_user_directory.py).
+SYSTEM_CLIENT_NAME = "algo-trading-broker-sys"
+
+# First token of the inbox a worker on the shared token takes its replies on.
+SHARED_INBOX_ROOT = "_INBOX"
 
 # Core-NATS namespace QTE fires its end-to-end drill at — see
 # ``broker/services/demo_signal_service.py``. A demo envelope is a full
@@ -70,6 +109,33 @@ DEMO_SIGNAL_SUBJECT_FILTER = "SIGNALS_DEMO.>"
 CHART_SUBJECT_PREFIX = "CHARTS"
 CHART_SUBJECT_FILTER = "CHARTS.>"
 CHART_REDRAW_SUBJECT = "CHART_REDRAW"
+
+# First tokens that carry something other than a strategy's signals.
+_RESERVED_SUBJECT_ROOTS = frozenset(
+  {
+    PublishTopicEnum.ADMIN.value,
+    PublishTopicEnum.SYSTEM.value,
+    JETSTREAM_TRADE_SUBJECT,
+    JETSTREAM_SIGNAL_SUBJECT_PREFIX,
+    DEMO_SIGNAL_SUBJECT_PREFIX,
+    CHART_SUBJECT_PREFIX,
+    CHART_REDRAW_SUBJECT,
+    WORKER_SUBJECT,
+    WORKER_CONNECTED_SUBJECT,
+  }
+)
+
+
+def is_reserved_subject(subject: str) -> bool:
+  """Whether *subject* is plumbing, which no strategy may be named after.
+
+  Only the first token counts, and all of it: ``ADMIN.FOREX.MT5.1`` is
+  reserved, ``ADMIN_HEDGE_V1`` is a strategy. ``$`` opens the server's own API
+  (``$JS``, ``$SYS``) and ``_INBOX`` the replies.
+  """
+  root = subject.split(".")[0]
+  return root in _RESERVED_SUBJECT_ROOTS or root.startswith(("$", "_INBOX"))
+
 
 # Window (seconds) in which JetStream rejects a second message carrying a
 # ``Nats-Msg-Id`` it has already stored. The webhook path retries an enqueue whose
@@ -146,9 +212,8 @@ class NatsClient:
       "reconnected_cb": self._on_reconnected,
       "closed_cb": self._on_closed,
       "error_cb": self._on_error,
+      **settings.nats.auth_options,
     }
-    if settings.nats.TOKEN:
-      opts["token"] = settings.nats.TOKEN
 
     self._nc = await nats_lib.connect(**opts)
     log.info("NATS connected to %s", settings.nats_url)
@@ -156,6 +221,8 @@ class NatsClient:
     try:
       await self.ensure_signal_stream()
       await self.ensure_trade_stream()
+      if settings.nats.has_logins:
+        await self.ensure_worker_trade_stream()
     except BaseException:
       # The socket is open and nats-py would keep reconnecting it forever; a
       # caller whose startup failed here has nothing left to close it with.
@@ -183,10 +250,17 @@ class NatsClient:
 
   async def ensure_trade_stream(self) -> None:
     """Idempotently create the stream that captures workers' ``TRADE`` reports."""
+    await self._ensure_report_stream(JETSTREAM_TRADE_STREAM, JETSTREAM_TRADE_SUBJECT)
+
+  async def ensure_worker_trade_stream(self) -> None:
+    """The same for workers with a login of their own (``TRADE.<login>``)."""
+    await self._ensure_report_stream(WORKER_TRADE_STREAM, WORKER_TRADE_SUBJECT_FILTER)
+
+  async def _ensure_report_stream(self, name: str, subject: str) -> None:
     await self._ensure_stream(
       StreamConfig(
-        name=JETSTREAM_TRADE_STREAM,
-        subjects=[JETSTREAM_TRADE_SUBJECT],
+        name=name,
+        subjects=[subject],
         retention=RetentionPolicy.WORK_QUEUE,
         storage=StorageType.FILE,
         max_msgs=-1,

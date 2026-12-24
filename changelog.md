@@ -5,6 +5,54 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Workers are managed from Telegram.** `/admin_worker_add` issues a key and
+  shows the lines to paste into the worker's `.env`, `/admin_worker_list` shows
+  who is online, offline or has never connected, `/admin_worker_strategies`
+  changes which strategies a worker is sent, and `/admin_worker_revoke`
+  disconnects one or all of them at once. A key works for the first trading
+  account that uses it. The database gains a `worker_keys` table.
+- **The broker decides which strategies a worker receives.** A change applies
+  from the next signal, without a reconnect. A strategy taken away sends no new
+  entries, but while the account has a position open on it, its TP, SL and FLAT
+  still arrive. A worker cannot claim such a position on a strategy it was never
+  given; the operator channel is told when one tries. "All strategies" means those of the worker's own market, told
+  apart by the signal's symbol.
+- **A new magic number reaches the workers that are already running.** Saving the
+  map sends each worker with a key the numbers of its strategies; it used to take
+  a restart of the worker. An open MT5 position keeps the number it was opened
+  under until it is closed, and that number cannot be given to another strategy
+  meanwhile; the bot now says why a map was refused.
+- **Workers can connect from outside your network.** With Tailscale on and
+  `NATS_USER=broker`, NATS is reachable over TLS at port 8443 of the node's
+  public name. Whoever runs the worker does not need Tailscale.
+
+### Security
+
+- **NATS can give everybody a login of their own, and workers get theirs from
+  Telegram.** One `NATS_TOKEN` shared by the broker, QTE and every worker meant
+  that a token leaked from one worker host could flatten every account, send
+  signals to every worker and delete the streams. With `NATS_USER=broker` in
+  `.env`, QTE may only hand in signals and charts, and each worker has a key
+  that reads its own messages and reports for its own account. Off by default,
+  and nothing changes until it is set. Switching needs `NATS_ENGINE_TOKEN`, a
+  new `NATS_TOKEN` (24 characters or more each), a key per worker, the worker
+  version that uses keys, and QTE on a NATS server of its own; the steps are in
+  `docs/nats.md`, "Authentication". Change `BROKER_API_KEY` too if a worker's
+  `.env` ever held it: older workers asked for it without using it, and it opens
+  the whole admin API.
+- **A signal whose strategy is named after a system subject is rejected.** The
+  strategy is the subject the broker publishes on, so a producer could have the
+  broker write on `ADMIN` or `$JS.API...`, where its own login may not. Such a
+  signal is now stored as `REJECTED` and reported to the operator channel, and
+  nothing is published. It applies when the name up to its first dot is `ADMIN`,
+  `SYSTEM`, `TRADE`, `SIGNALS`, `SIGNALS_DEMO`, `CHARTS`, `CHART_REDRAW`,
+  `WORKER` or `WORKER_CONNECTED`, or starts with `$` or `_INBOX`; rename a
+  strategy called exactly that.
+
 ## [1.4.0] - 2026-12-18
 
 ### Added

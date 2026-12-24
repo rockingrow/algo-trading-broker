@@ -40,6 +40,7 @@ host ports: 127.0.0.1:{NATS_PORT,NATS_MONITOR_PORT,POSTGRES_PORT,WEBHOOK_PORT}
 | TradingView posts to | `http://<host address>:WEBHOOK_PORT/…` | `https://<FQDN>/<prefix>/secret/webhook` (Funnel) |
 | Remote NATS clients connect to | `nats://<host address>:NATS_PORT` | `nats://<TAILSCALE_HOSTNAME>:4222` |
 | Who may connect | anyone holding `NATS_TOKEN` | tailnet members the policy allows, *and* holding `NATS_TOKEN` |
+| With `NATS_USER=broker` also | | anyone holding a worker key, at `tls://<FQDN>:8443` (Funnel) |
 
 `make dev` / `make start` / `make stop` read the switch and derive the rest
 (the compose profile and the bind address, `PRIVATE_BIND_ADDRESS`) — there is
@@ -100,6 +101,7 @@ clients reconnect; the broker's own NATS connection is never touched.
    | TCP 4222 / 8222 | tailnet (policy-filtered) | `nats:4222` / `nats:8222` |
    | TCP 5432 | tailnet (admin devices only) | `postgres:5432` |
    | HTTPS 443 `/` | **the public internet** (`AllowFunnel`) | `http://broker:WEBHOOK_PORT` |
+   | TLS 8443, only with `NATS_USER=broker` | **the public internet** (`AllowFunnel`) | `nats:4222` |
 
    The broker's HTTP port is **not** forwarded onto the tailnet, and with
    Tailscale on it is not published on the host's public address either (see
@@ -143,8 +145,17 @@ clients reconnect; the broker's own NATS connection is never touched.
    ([Settings → Funnel](https://login.tailscale.com/admin/settings/funnel)) and
    the node needs `funnel` in its policy attributes, or the handler is
    rejected at startup. Drop the `Web` and `AllowFunnel` blocks from
-   `serve.json.template` if you do not want a public endpoint — keep sending
+   `serve.json.template`, and its `8443` line, if you do not want a public
+   endpoint — keep sending
    TradingView to the published `WEBHOOK_PORT` instead.
+
+   The 8443 entry is a second Funnel, for workers on machines that are not on
+   your tailnet ([docs/nats.md](nats.md#workers-outside-your-network)). TLS ends
+   at the `tailscale` container, with a certificate Tailscale renews by itself,
+   and what it forwards is NATS asking for a login. `make` leaves the entry out
+   while every client shares one `NATS_TOKEN`: that one token would then be all
+   that stands between the internet and every worker. Funnel offers only ports
+   443, 8443 and 10000, and has bandwidth limits Tailscale does not publish.
 
 4. **Start** — `make start` (or `make dev`), then check it joined:
 
@@ -160,7 +171,9 @@ clients reconnect; the broker's own NATS connection is never touched.
 **On every other server** (engine, the MT5 VPS running the ingester and the
 worker): install Tailscale — or run the same image beside a Docker stack —
 join with a key tagged for that role, and point its NATS client at
-`nats://<TAILSCALE_HOSTNAME>:4222` with the matching `NATS_TOKEN`. A client
+`nats://<TAILSCALE_HOSTNAME>:4222` with the matching `NATS_TOKEN`, or its
+own login ([docs/nats.md](nats.md#authentication)). The tailnet decides which
+machines reach NATS; logins decide what one of them can do once it has. A client
 inside Docker without host networking cannot resolve MagicDNS; give it the
 broker node's tailnet IP (`make tailscale-status`) instead.
 

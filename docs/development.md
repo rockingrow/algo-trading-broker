@@ -42,7 +42,7 @@ Broker status
 Neither the engine nor a worker has a ping in its contract, so nothing is sent
 to them. They are read off the NATS server's own client list (`/connz` on the
 monitoring port): QTE names its connection `qte-broker-sink`, and a worker is
-the client subscribed to its private `ADMIN.<market>.<gateway>.<account_id>`
+the client subscribed to its private `ADMIN.<market>.<gateway>.<account_id>` or `WORKER.<login>.>`
 subject. Connected workers are then set against the `accounts` table, so an
 account whose worker dropped off is listed as offline. A client that is
 neither shows under **Other clients**. With Tailscale on, every remote client

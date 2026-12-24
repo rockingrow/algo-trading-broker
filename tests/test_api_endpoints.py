@@ -42,6 +42,7 @@ from broker.providers import (
   get_signal_lookup,
   get_signal_service,
   get_trade_repository,
+  get_worker_key_service,
 )
 from broker.router import get_core_router
 from broker.schemas.trade_schema import TradeStatusEnum
@@ -66,6 +67,7 @@ from broker.services.broadcast_clean_service import (
   CleanUnavailableError,
 )
 from broker.services.signal_lookup_service import SignalChatCopy, SignalLookup
+from tests.worker_key_fakes import World
 
 API_KEY = "test-api-key"
 
@@ -195,6 +197,10 @@ class FakeTradeRepo:
     self._total = total
     self._strategies = list(strategies) if strategies is not None else []
     self.list_kwargs = None
+    self.open_magics: dict[str, set[str]] = {}
+
+  async def list_open_magics(self):
+    return self.open_magics
 
   async def list_by_account(self, account_id, *, limit, offset, order, order_by):
     self.list_kwargs = dict(
@@ -287,6 +293,8 @@ def ctx():
   broadcaster = FakeBroadcaster()
   app.dependency_overrides[get_signal_broadcaster] = lambda: broadcaster
   app.dependency_overrides[ensure_api_key] = lambda: None
+  # No worker has a key; tests/test_worker_key_endpoints.py covers those that do.
+  app.dependency_overrides[get_worker_key_service] = lambda: World(False).service
 
   client = TestClient(app)
   return {
@@ -1454,6 +1462,28 @@ def test_set_strategy_magic_map(ctx):
   }
   # The admin channel is notified.
   assert len(ctx["notifier"].messages) == 1
+
+
+def test_a_magic_number_under_an_open_position_goes_to_nobody_else(ctx):
+  def save(magic_map):
+    return ctx["client"].post(
+      "/admin/settings/strategy-magic-map", json={"magic_map": magic_map}
+    )
+
+  assert save({"GOLD": 1}).status_code == 200
+  ctx["trade_repo"].open_magics = {"1": {"GOLD"}}
+  swapped = save({"GOLD": 2, "FX": 1})
+  assert swapped.status_code == 409
+  assert "FX cannot have 1: GOLD" in swapped.json()["detail"]
+  assert '"GOLD": 1' in ctx["setting_repo"].values[STRATEGY_MAGIC_MAP_KEY]
+
+  # Its own number may change: the worker keeps the old one for that position.
+  assert save({"GOLD": 2, "FX": 3}).status_code == 200
+  ctx["trade_repo"].open_magics = {}
+  assert save({"GOLD": 2, "FX": 1}).status_code == 200
+  # One given earlier does not stand in the way of another change.
+  ctx["trade_repo"].open_magics = {"1": {"GOLD"}}
+  assert save({"GOLD": 2, "FX": 1, "BTC": 4}).status_code == 200
 
 
 def test_set_strategy_magic_map_rejects_empty(ctx):

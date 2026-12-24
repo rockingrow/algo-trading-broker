@@ -2,6 +2,7 @@
   "action": "WORKER_CONNECTED_ACK",
   "account_id": "CRYPTO-BINANCE-7654321",
   "timestamp": "2026-06-30T00:00:00+00:00",
+  "strategies": ["wt_cross_v1"],
   "strategy_magic_map": {
     "wt_cross_v1": 20260617
   },

@@ -100,9 +100,47 @@ services:
       # service instead). A bare `docker compose up` falls back to 0.0.0.0.
       - "${PRIVATE_BIND_ADDRESS:-0.0.0.0}:${NATS_PORT:-4222}:4222"  # NATS client port — any service connecting to the broker's NATS
       - "${PRIVATE_BIND_ADDRESS:-0.0.0.0}:${NATS_MONITOR_PORT:-8222}:8222"  # HTTP monitoring dashboard
-    command: ["-js", "-sd", "/data/jetstream", "--port", "4222", "--auth", "${NATS_TOKEN:-changeme}", "--http_port", "8222"]
+    environment:
+      NATS_USER: ${NATS_USER:-}
+      NATS_TOKEN: ${NATS_TOKEN:-changeme}
+      NATS_ENGINE_TOKEN: ${NATS_ENGINE_TOKEN:-}
+    # NATS_USER is the one switch, read by this service and by the broker:
+    #   blank  → one shared NATS_TOKEN, full rights for whoever holds it.
+    #   broker → everybody has a login, config/nats/. Workers get theirs from
+    #            the Telegram bot (/admin_worker_add).
+    # The server cannot accept both at once, so flipping it cuts off every
+    # client that has not been given its new login — see docs/nats.md.
+    #
+    # A missing, short or reused password stops the server instead of starting
+    # it: with logins on, this port may be reachable from the internet (Funnel,
+    # config/tailscale), and the broker's login has every right there is. The
+    # quotes make NATS read an all-digit password as text; unquoted it refuses
+    # to start on one.
+    #
+    # The login list is the broker's to write. Before its first start, or when
+    # the list it left cannot be read, the server starts on the logins that need
+    # no broker, so that the broker can get in and write it again.
+    command:
+      - sh
+      - -c
+      - |
+        if [ -z "$$NATS_USER" ]; then
+          exec nats-server -js -sd /data/jetstream --port 4222 --auth "$$NATS_TOKEN" --http_port 8222
+        fi
+        fail() { echo "NATS not started: $$1" >&2; exit 1; }
+        [ "$$NATS_USER" = broker ] || fail "NATS_USER must be blank or 'broker'"
+        [ "$${#NATS_TOKEN}" -ge 24 ] || fail "NATS_TOKEN must have at least 24 characters"
+        [ "$${#NATS_ENGINE_TOKEN}" -ge 24 ] || fail "NATS_ENGINE_TOKEN must have at least 24 characters"
+        [ "$$NATS_TOKEN" != "$$NATS_ENGINE_TOKEN" ] || fail "NATS_TOKEN and NATS_ENGINE_TOKEN must differ"
+        export NATS_TOKEN="\"$$NATS_TOKEN\"" NATS_ENGINE_TOKEN="\"$$NATS_ENGINE_TOKEN\""
+        if ! nats-server -t -c /etc/nats/config/nats.conf >/dev/null 2>&1; then
+          cp /etc/nats/config/users.base.conf /etc/nats/users/users.conf
+        fi
+        exec nats-server -c /etc/nats/config/nats.conf
     volumes:
       - nats_data:/data/jetstream
+      - ./config/nats:/etc/nats/config:ro
+      - ./data/nats:/etc/nats/users
     networks:
       - trading_net
 
@@ -168,6 +206,10 @@ services:
       # QTE's position charts (CHART_DIR), kept across recreates: the exit
       # chart replaces the entry photo whose id is stored beside the PNGs.
       - ./data/charts:/app/data/charts
+      # The login list: the broker writes it from its worker keys, the `nats`
+      # service reads it.
+      - ./config/nats:/app/config/nats:ro
+      - ./data/nats:/app/data/nats
     networks:
       - trading_net
 
