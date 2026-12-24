@@ -471,6 +471,17 @@ async def test_a_partial_take_profit_neither_stamps_nor_reads_settings(monkeypat
   assert len(session.statements) == 1  # the locked cycle, nothing else
 
 
+async def test_a_close_holds_the_lifetime_it_read_until_it_commits(monkeypatch):
+  """So a lifetime saved meanwhile waits, and its reschedule finds the trade."""
+  session = _patch_session(monkeypatch, [[_cycle()], []])
+
+  await _signal(SignalActionEnum.SL)
+
+  sql = str(session.statements[1].compile(dialect=postgresql.dialect()))
+  assert "FROM broker_settings" in sql
+  assert "FOR SHARE" in sql
+
+
 async def test_a_late_event_on_a_closed_cycle_does_not_move_the_deadline(monkeypatch):
   deadline = _now() + timedelta(hours=5)
   closed = _cycle(status=BroadcastStatusEnum.CLOSED, expires_at=deadline)

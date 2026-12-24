@@ -1100,7 +1100,10 @@ def test_a_closed_message_ttl_that_missed_the_closed_trades_is_500(ctx):
   )
   assert resp.status_code == 500
   assert "send it again" in resp.json()["detail"]
-  assert ctx["notifier"].messages == []
+  # Saved and in force for later closes, so the operator channel hears of it.
+  (notice,) = ctx["notifier"].messages
+  assert "86400s" in notice
+  assert "rescheduled: <b>failed</b>" in notice
 
 
 @pytest.mark.parametrize("seconds", [0, -1, 59, 999999999999, "soon", None])

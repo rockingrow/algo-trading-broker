@@ -704,9 +704,18 @@ def get_admin_router() -> APIRouter:
         detail="Failed to update broker setting",
       )
 
-    # After the setting, so a trade closing in between is stamped with the new one.
+    # After the setting: saving it waits for the closes that read the old value
+    # (``_stamp_expiry``), so they are committed and moved here, and later ones
+    # read the new value. Only the very first save has no row to wait on.
     rescheduled = await broadcast_repo.reschedule_expiry(ttl_seconds=body.seconds)
     if rescheduled is None:
+      # The new value is already in force for later closes, so it is announced.
+      await notifier.send_message(
+        f"{em.GEAR} <b>Broker setting changed</b>\n"
+        f"Setting: <code>{CLOSED_MESSAGE_TTL_KEY}</code>\n"
+        f"Closed message TTL: <b>{value}s</b>\n"
+        "Closed trades rescheduled: <b>failed</b>, they keep their old deadline\n"
+      )
       raise HTTPException(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         detail="The setting was saved but not applied to closed trades; send it again",

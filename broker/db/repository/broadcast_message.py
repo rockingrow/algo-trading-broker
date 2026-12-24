@@ -1563,13 +1563,17 @@ async def _stamp_expiry(session: AsyncSession, rows: list[BroadcastMessage]) -> 
   trade that closes (``reschedule_expiry`` moves the ones already waiting).
   With the feature off nothing is stamped, and the cycle's messages stay as
   they always did.
+
+  The rows are share-locked until the close commits: a new TTL is then saved
+  either before this read or after the commit, where ``reschedule_expiry`` finds
+  the trade. Closes do not wait for each other.
   """
   if not rows:
     return
   result = await session.execute(
-    select(BrokerSetting).where(
-      BrokerSetting.key.in_((CLOSED_MESSAGE_EXPIRY_KEY, CLOSED_MESSAGE_TTL_KEY))
-    )
+    select(BrokerSetting)
+    .where(BrokerSetting.key.in_((CLOSED_MESSAGE_EXPIRY_KEY, CLOSED_MESSAGE_TTL_KEY)))
+    .with_for_update(read=True)
   )
   values = {setting.key: setting.value for setting in result.scalars().all()}
   if not is_expiry_enabled(values.get(CLOSED_MESSAGE_EXPIRY_KEY)):
