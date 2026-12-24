@@ -820,6 +820,22 @@ async def test_a_new_ttl_is_counted_from_when_the_broker_saw_the_close(monkeypat
   assert unlogged.expires_at == datetime(2026, 1, 9, tzinfo=timezone.utc)
 
 
+async def test_rescheduling_binds_the_waiting_trades_as_one_parameter(monkeypatch):
+  """asyncpg refuses a statement with more than 32767 of them."""
+  cycles = [_cycle_with_exit("SL") for _ in range(3)]
+  session = _patch_session(monkeypatch, [cycles, [], []])
+
+  await SqlAlchemyBroadcastMessageRepository().reschedule_expiry(ttl_seconds=60)
+
+  ids = [cycle.id for cycle in cycles]
+  for statement in session.statements[1:3]:
+    compiled = statement.compile(
+      dialect=postgresql.dialect(), compile_kwargs={"render_postcompile": True}
+    )
+    assert ids in compiled.params.values()
+    assert not any(value in ids for value in compiled.params.values())
+
+
 async def test_a_trade_collapsed_while_waiting_for_its_lock_is_left(monkeypatch):
   cycle = _cycle_with_exit("SL")
   logs = [_log(cycle, 2, cycle.events[1], 2)]

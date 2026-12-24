@@ -11,7 +11,8 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import and_, case, distinct, func, or_, select
+from sqlalchemy import and_, any_, case, cast, distinct, func, or_, select
+from sqlalchemy.dialects.postgresql import ARRAY, UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1060,12 +1061,14 @@ class SqlAlchemyBroadcastMessageRepository:
         rows = list(result.scalars().all())
         if not rows:
           return 0
-        ids = [row.id for row in rows]
+        # One array parameter: an IN list binds one per id, and asyncpg refuses
+        # a statement with more than 32767.
+        ids = any_(cast([row.id for row in rows], ARRAY(UUID(as_uuid=True))))
         # Asked again now that the rows are locked: a collapse recorded while
         # the query above waited for its lock is not in what that query saw.
         result = await session.execute(
           select(BroadcastMessageChat.broadcast_message_id).where(
-            BroadcastMessageChat.broadcast_message_id.in_(ids),
+            BroadcastMessageChat.broadcast_message_id == ids,
             _chat_is_cut_down(),
           )
         )
@@ -1073,7 +1076,7 @@ class SqlAlchemyBroadcastMessageRepository:
         result = await session.execute(
           select(BroadcastMessageLog)
           .where(
-            BroadcastMessageLog.broadcast_message_id.in_(ids),
+            BroadcastMessageLog.broadcast_message_id == ids,
             BroadcastMessageLog.kind == BroadcastLogKindEnum.SIGNAL,
           )
           .order_by(BroadcastMessageLog.seq)
