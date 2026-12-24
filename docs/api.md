@@ -513,7 +513,7 @@ Returns the current `strategy_magic_map` broker setting as JSON text (`{}` when 
 
 ## POST `/admin/settings/strategy-magic-map`
 
-Sets the `strategy_magic_map` broker setting: the strategy → magic-number map sent to every worker in its `WORKER_CONNECTED_ACK` on connect (filtered to the strategies each worker announces). Requires the `X-API-KEY` header.
+Sets the `strategy_magic_map` broker setting: the strategy → magic-number map sent to every worker in its `WORKER_CONNECTED_ACK` on connect (filtered to the strategies of each worker). Requires the `X-API-KEY` header.
 
 **Request Body:**
 
@@ -526,7 +526,7 @@ Sets the `strategy_magic_map` broker setting: the strategy → magic-number map 
 }
 ```
 
-Values must be integers and at least one entry is required (`422` otherwise), so an accidental empty submission can't wipe the map. The map is stored as canonical JSON text. Unlike the crypto settings, there is **no live push** — the broker does not persist which strategies each connected worker holds, so workers pick up the new map on their next `WORKER_CONNECTED` (within the up-to-30s settings cache). The Telegram bot's `/admin_magicmap` command wraps this endpoint.
+Values must be integers and at least one entry is required (`422` otherwise), so an accidental empty submission can't wipe the map. `409` when a strategy is newly given the number another strategy has an MT5 position open under: the worker would hold that number back until the position is closed. The map is stored as canonical JSON text. Every worker with a [key of its own](nats.md#worker-keys) is then sent the entries of its strategies in a `WORKER_STRATEGIES_UPDATE`, so a strategy mapped while it runs is traded from the next signal on; the operator channel names any worker that could not be sent it. With the shared token (`NATS_USER` blank) the broker does not know who trades what, and workers pick the map up on their next `WORKER_CONNECTED`. The Telegram bot's `/admin_magicmap` command wraps this endpoint.
 
 ---
 
@@ -789,6 +789,18 @@ The trade itself is not scoped to the caller's account, because a broadcast is n
 | `503` | The trade could not be looked up |
 
 ---
+
+## `/admin/worker-keys`
+
+The NATS login of each worker ([docs/nats.md](nats.md#worker-keys)). All of them require the `X-API-KEY` header. `strategies` is `null` for every strategy and `[]` for none.
+
+| Request | Body | Answer |
+| --- | --- | --- |
+| `GET /admin/worker-keys` | | `in_force` (false while NATS runs on the shared token) and `workers`: name, `key_last4`, strategies, account, `status` (`online`, `offline`, `unactivated`, `unknown`), `connections`, `open_strategies` (one entry per open position), `unfollowed_strategies` (those among them it gets no exits for, because its key did not allow the strategy) |
+| `POST /admin/worker-keys/match` | `{"selector": "tung"}`: a name, a key, its last 4 characters or `all` | The same, matching workers only |
+| `POST /admin/worker-keys` | `{"name": "tung", "strategies": ["MT5_GOLD_M5_V1"]}`, both required | `201` with `key` and `nats_url`. **The only response that carries the key.** `409` name in use, `422` name or strategy not acceptable, `503` NATS did not take it and nothing was issued |
+| `PUT /admin/worker-keys/{name}/strategies` | `{"strategies": []}` | The worker. `422` when there is none by that name |
+| `POST /admin/worker-keys/revoke` | `{"ids": ["<uuid>"]}` | `names`, and `disconnected`: false when NATS has not cut them off yet, which the broker keeps retrying |
 
 ## POST `/admin/flat`
 

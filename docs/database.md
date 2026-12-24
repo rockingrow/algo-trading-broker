@@ -19,7 +19,7 @@
 | `risk_percent` | Numeric(10,4) | Risk percentage for position sizing |
 | `is_scale_position` | Boolean | Whether this signal scales into an existing position |
 | `scale_strategy` | String(50) (Nullable) | Scale-in strategy name (e.g. `add_on_pullback`) |
-| `status` | Enum | Delivery state: `QUEUED` on insert, `PUBLISHED` after a successful fan-out, `FAILED` once every attempt has been exhausted — or at once when the payload cannot be parsed into a `TradingSignal` — and `REJECTED` for a signal the broker decided not to deliver at all (a stale entry, or a close whose cycle's entry was itself rejected; see [the rejection gates](nats.md#jetstream-signal-pipeline)). Both terminal states are excluded from the reconnect replay, and a `REJECTED` row carries `attempts = 0` so the retry job never picks it up |
+| `status` | Enum | Delivery state: `QUEUED` on insert, `PUBLISHED` after a successful fan-out, `FAILED` once every attempt has been exhausted — or at once when the payload cannot be parsed into a `TradingSignal` — and `REJECTED` for a signal the broker decided not to deliver at all (a strategy named after a system subject, a stale entry, or a close whose cycle's entry was itself rejected; see [the rejection gates](nats.md#jetstream-signal-pipeline)). Both terminal states are excluded from the reconnect replay, and a `REJECTED` row carries `attempts = 0` so the retry job never picks it up |
 | `attempts` | Integer | Remaining fan-out attempts (seeded from `settings.signal.MAX_ATTEMPTS`, default `3`). Decremented on failure; `0` marks the row `FAILED`. |
 | `last_attempt` | DateTime (Nullable) | Timestamp of the most recent fan-out attempt (`NULL` before the first attempt). Drives the retry job's minimum-gap filter. |
 | `broadcast_at` | DateTime (Nullable) | When this signal's line was written onto its broadcast cycle. The two halves of a fan-out settle separately — the publish to the workers cannot be taken back, the cycle write can fail on its own — so `status = PUBLISHED` with `NULL` here means "the workers have it, the cycle record is still owed". That is the one state a redelivery resumes, and it retries the cycle write alone rather than publishing again. Backfilled for rows that were already `PUBLISHED` when the column appeared. |
@@ -56,6 +56,7 @@
 | `gateway_return_code` | Integer | Return code from the exchange gateway (nullable) |
 | `status` | Enum | OPENED, REJECTED, PARTIALLY_CLOSED, CLOSED, FLAT |
 | `reject_reason` | String(255) | Reason if trade was rejected (nullable) |
+| `follow_exits` | Boolean | Whether the position brings its strategy's exit signals to its worker. Decided when the trade is first reported: false when the worker's key did not allow the strategy ([docs/nats.md](nats.md#worker-keys)). Defaults to true |
 | `createdAt` | DateTime | Record insertion time |
 | `updatedAt` | DateTime | Last update time |
 
@@ -84,6 +85,23 @@
 > per-user active selection in `bot_sessions`. All three are keyed by
 > `platform` (`BotPlatformTypeEnum`, currently only `TELEGRAM`) so adding
 > Discord/Slack is a new enum member, not a migration.
+
+## `worker_keys` table
+
+One NATS login per worker, issued with `/admin_worker_add` ([docs/nats.md](nats.md#worker-keys)). The key itself is not stored.
+
+| Column | Type | Description |
+| ------ | ---- | ----------- |
+| `id` | `UUID` PK | |
+| `name` | `VARCHAR(32)` | The login, and a token in the worker's subjects. Unique among active keys |
+| `key_hash` | `VARCHAR(80)` | bcrypt hash the NATS server checks |
+| `key_last4` | `VARCHAR(4)` | Last four characters, to recognise the key by |
+| `strategies` | `JSONB` | Strategies it is sent: `NULL` all, `[]` none |
+| `removed_strategies` | `JSONB` | Strategies taken away within the last hour → when, `*` for all. A position opened just before may be reported just after |
+| `market`, `gateway`, `account_id` | `VARCHAR` | The account the key is tied to; empty until its first handshake. Unique among active keys |
+| `activated_at` | `TIMESTAMPTZ` | First handshake |
+| `last_connected_at` | `TIMESTAMPTZ` | Latest handshake |
+| `revoked_at` | `TIMESTAMPTZ` | Set by `/admin_worker_revoke`. The row stays: reports sent before that moment may still be waiting in JetStream and are applied |
 
 ## `account_bot_links` table
 

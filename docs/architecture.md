@@ -48,7 +48,7 @@ Both producers speak the same [`WebhookPayload`](api.md#post-secretwebhook); the
 | **[QTE](https://github.com/rockingrow/quant-trading-engine)** — `http` transport | The same `POST /secret/webhook`. The right choice when QTE and the broker do not share a trusted NATS cluster. | Same as above. |
 | **[QTE](https://github.com/rockingrow/quant-trading-engine)** — `nats` transport (its default) | Publishes `{"payload": {...}}` straight to the JetStream subject `SIGNALS.<strategy>` — the very buffer the webhook writes to — so the signal keeps the broker's persistence and retry without the HTTP hop. | **Access to the NATS cluster is the auth**: this path skips the `token` check, so keep that cluster private (or token-protected). |
 
-QTE pins what it relies on in its own [`docs/broker-contract.md`](https://github.com/rockingrow/quant-trading-engine/blob/main/docs/broker-contract.md); this repo's schema stays the source of truth, so a field added here (e.g. `position.use_equity_sizing`) is what that page tracks.
+QTE pins what it relies on in its own [`docs/broker-contract.md`](https://github.com/rockingrow/quant-trading-engine/blob/master/docs/broker-contract.md); this repo's schema stays the source of truth, so a field added here (e.g. `position.use_equity_sizing`) is what that page tracks.
 
 ---
 

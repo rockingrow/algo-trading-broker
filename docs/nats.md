@@ -1,12 +1,15 @@
 # NATS Subjects
 
-The broker uses **token-based authentication** with the NATS server. Workers must supply the same token when connecting.
+Every NATS client authenticates; see [Authentication](#authentication) for the two modes and how to switch. Where a subject differs between them, "login" marks the mode in which every worker has its own.
 
 | Direction | Subject | Purpose |
 | --------- | ------- | ------- |
 | Publish (broker → workers) | `{strategy}` | Signal routed to subscribers of that strategy (e.g. `wt_cross_v1`) |
 | Publish (broker → workers) | `ADMIN` | Broadcast administrative messages (no `account_id`) — every worker receives and filters for itself |
 | Publish (broker → one worker) | `ADMIN.<market>.<gateway>.<account_id>` | Account-scoped administrative message on a private per-account subject; only that account's worker is subscribed, so no other worker learns the `account_id` |
+| Publish (broker → one worker, login) | `WORKER.<login>.SIGNAL` | The signals of the strategies this worker is allowed, instead of `{strategy}` |
+| Publish (broker → one worker, login) | `WORKER.<login>.ADMIN` | Account-scoped administrative message, instead of `ADMIN.<market>.<gateway>.<account_id>` |
+| Publish (broker → one worker, login) | `WORKER.<login>.SYSTEM` | `CRYPTO_LEVERAGE_INIT`, `WORKER_SETTINGS_UPDATE` and `WORKER_STRATEGIES_UPDATE`, instead of `SYSTEM` |
 | Publish (broker → workers) | `SYSTEM` | The `WORKER_CONNECTED_ACK` answering a worker's announcement (magic map, signal replay, crypto leverage), plus the `CRYPTO_LEVERAGE_INIT` pushed to already-connected workers on an admin change |
 | Publish (broker → broker) | `SIGNALS.<strategy>` (JetStream stream `SIGNALS`) | Durable webhook envelope buffer — the webhook endpoint enqueues here, the broker's own `SignalWorker` consumes and fans out to `{strategy}` |
 | Subscribe (producer → broker) | `SIGNALS_DEMO.<strategy>` (core NATS, no stream) | The end-to-end drill: the same webhook envelope, rendered to Telegram by `DemoSignalConsumer` and **never fanned out to a worker**. A separate first token, because the `SIGNALS` stream captures `SIGNALS.>` — see [`examples/nats/subjects.md`](../examples/nats/subjects.md) |
@@ -14,10 +17,12 @@ The broker uses **token-based authentication** with the NATS server. Workers mus
 | Request (broker → QTE chart worker) | `CHART_REDRAW` (core NATS, no stream) | Request an exit PNG for the recorded close when a worker closes before the chart arrives or the inferred chart differs. A verified response is applied under the cycle lock. See [the contract](../examples/nats/subjects.md) and [request](../examples/nats/chart_redraw.json). |
 | Subscribe (workers → broker) | `TRADE` (captured by JetStream stream `TRADES`) | Position events reported by workers after execution. Workers publish plain core NATS; the stream stores each report until `TradeEventConsumer` (durable consumer `broker_trade_handler`) has persisted it |
 | Subscribe (workers → broker) | `SYSTEM` | `WORKER_CONNECTED` announcements published by a worker right after it connects (payload carries `account_id` in `<market>-<gateway>-<account_id>` format, plus `market`, `gateway`, and `strategies`) |
+| Subscribe (one worker → broker, login) | `TRADE.<login>` (JetStream stream `WORKER_TRADES`) | The same position events. The subject says who reports, and must match the account in the body |
+| Subscribe (one worker → broker, login) | `WORKER_CONNECTED.<login>` | The same announcement, answered on `_INBOX_<login>` |
 
-Each signal is published to the subject that matches its `strategy` field. Workers subscribe only to the strategies they handle, eliminating cross-strategy noise.
+Each signal is published to the subject that matches its `strategy` field. Workers subscribe only to the strategies they handle, eliminating cross-strategy noise. A worker with its own login subscribes to none: the broker sends it copies of the signals it is allowed ([Worker keys](#worker-keys)).
 
-Every payload on `{strategy}` — whether it's a full `TradingSignal` (LONG/SHORT/TP/…) or the shorter FLAT directive — carries a `signal_id`. That is the same id the broker uses inside the handshake's `retry_signals` replay, so a worker that sees a signal live and then again as part of a reconnect replay can de-duplicate by `signal_id`.
+Every signal payload — whether it's a full `TradingSignal` (LONG/SHORT/TP/…) or the shorter FLAT directive — carries a `signal_id`. That is the same id the broker uses inside the handshake's `retry_signals` replay, so a worker that sees a signal live and then again as part of a reconnect replay can de-duplicate by `signal_id`.
 
 ### One alert, one `signal_id`
 
@@ -26,6 +31,72 @@ Because a worker de-duplicates on `signal_id`, two `signal_id` values for one al
 This matters to anything that publishes straight onto `SIGNALS.<strategy>` rather than through `POST /secret/webhook` (QTE does): **re-publishing a byte-identical payload is safe**, however many times and whether or not `Nats-Msg-Id` is set. The second message resolves to the row the first one wrote, so no further signal reaches a worker, and the cycle's Telegram message gains no second line. A payload that differs in any field — price, quantity, levels, `signal_uxid`, timestamp, indicators — is a different alert and is processed as one.
 
 On the HTTP path the same digest is sent as `Nats-Msg-Id`, so a re-POST inside the stream's duplicate window (`JETSTREAM_DUPLICATE_WINDOW_SECONDS`, 120s) is dropped by JetStream before it is ever stored.
+
+## Authentication
+
+`NATS_USER` in the broker's `.env` picks the mode.
+
+| `NATS_USER` | Who logs in with what | What a leaked worker credential can do |
+| --- | --- | --- |
+| blank (default) | every client uses the one `NATS_TOKEN` | everything: `ADMIN` `FLAT`, signals to every worker, deleting the streams |
+| `broker` | the broker, QTE and **each worker** have a login of their own | read that worker's signals and report trades for that worker's account, until the key is revoked |
+
+| Login | Password | May publish | May subscribe |
+| --- | --- | --- | --- |
+| `broker`, `sys` | `NATS_TOKEN` | everything | everything |
+| `engine` (QTE) | `NATS_ENGINE_TOKEN` | `SIGNALS.>`, `SIGNALS_DEMO.>`, `CHARTS.>`, read-only state of the `SIGNALS` stream, the reply to a `CHART_REDRAW` | `CHART_REDRAW`, `_INBOX_engine.>` |
+| `<worker>` | its key | `TRADE.<worker>`, `WORKER_CONNECTED.<worker>` | `WORKER.<worker>.>`, `ADMIN`, `_INBOX_<worker>.>` |
+
+The first two are in [`config/nats/users.base.conf`](../config/nats/users.base.conf), which is tracked and holds no secret. A new subject for QTE goes there, and one for workers in `render_worker_entry` (`broker/services/nats_user_directory.py`); forgotten, NATS refuses it with a `Permissions Violation` in the client's log.
+
+Replies come back on an inbox named after the login. JetStream hands the broker every signal, webhook token included, and every trade report on a subject under `_INBOX`, so nobody else may listen there. A client of your own must set the same prefix (`inbox_prefix` in nats-py), or its first request is refused.
+
+### Worker keys
+
+One worker, one key, handed out from the Telegram bot by an admin in a private chat with it:
+
+| Command | What it does |
+| --- | --- |
+| `/admin_worker_add <name> [strategies]` | Issue a key and show the three `.env` lines the worker needs. The key is shown once; the broker keeps a hash |
+| `/admin_worker_list` | `online`, `offline` or `unactivated` (never used), account, strategies, last connection, and a warning when one key has more connections than one worker opens |
+| `/admin_worker_strategies <name> [strategies]` | Change what a worker is sent, while it runs |
+| `/admin_worker_revoke <key, name, last 4 characters or all>` | Withdraw keys and disconnect their workers at once |
+
+**A key works for one trading account**, the first one that uses it. The first use is announced on the operator channel with the account number; another account using the key is refused and announced too. A trade report naming any other account is dropped.
+
+**The broker decides which strategies a worker is sent.** The worker has no such setting: it listens on its own subject, and the broker sends each signal to the workers whose list allows its strategy. The list is `all` (strategies added later included), some names, or `none`. A change takes effect with the next signal and touches neither the login nor the connection:
+
+| Change while the worker is connected | Effect |
+| --- | --- |
+| a strategy added | Its next signal arrives. The worker is sent the strategy's magic number first |
+| a strategy removed | No new entries. **While the account has a position open on it, its TP, SL and FLAT keep arriving**, and stop once that position is closed |
+| none left | The worker stays online and is sent no entries |
+
+**A worker cannot claim the exits of a strategy it was not given.** Which positions it has open is something only the worker can say. So the first report of a position counts only if the key allowed its strategy at that time, or until an hour before. Otherwise the trade is stored and shown, but brings no TP, SL or FLAT, and the operator channel is told: a real position then needs the strategy back, or closing by hand. What this cannot stop is a worker that was allowed a strategy and never reports a position on it as closed: it keeps getting that strategy's exits, not its entries. `/admin_worker_list` shows its open positions.
+
+**`all` means every strategy of the worker's own market.** A signal does not say its market, so the broker goes by the symbol: a USDT, USDC, FDUSD or BUSD quote and a `.P` perpetual are crypto, and so is any symbol listed in `crypto_allowed_symbol` (a change there counts within a minute). Everything else is FOREX. The list has to hold the name your alerts use: with only `BTCUSDT` listed, a `BTCUSD` entry goes to the FOREX workers. A strategy you **name** for a worker is sent whatever its symbol, so do not name a gold strategy for a crypto worker: it would trade `XAUUSDT`. Exits follow the same rule, and also reach a worker whose account still holds a position on that strategy.
+
+**Revoking does not close positions**, and afterwards nothing sent through the broker can. The bot shows how many are open and offers to send a `FLAT` first. If NATS cannot be told at that moment the bot says that the worker is *not* disconnected yet, and the broker tries again every minute.
+
+How it works: keys live in the [`worker_keys` table](database.md#worker_keys-table). From it the broker writes the server's login list, `data/nats/users.conf` (`users.base.conf` plus one entry per worker, git-ignored, hashes only), and has the server read it again. A reload closes the connections of logins that are gone and leaves the others alone. The server checks logins by itself, so workers can reconnect while the broker is down. Never edit the generated file: the broker overwrites it.
+
+### Workers outside your network
+
+With `TAILSCALE_ENABLED=true` and `NATS_USER=broker`, NATS is also reachable from the internet at `tls://<TAILSCALE_HOSTNAME>.<TAILSCALE_DNS_NAME>:8443` ([docs/tailscale.md](tailscale.md)). The person running the worker installs nothing but the worker. The bot puts that address in the lines it shows; set `NATS_WORKER_URL` if your workers use another one. Without TLS in front of it, do not open NATS to the internet: keys and signals would travel in clear text.
+
+### Switching to logins
+
+The server accepts one mode at a time, so every client changes in the same window. A worker that is away for more than 60 seconds loses the signals of that gap: pick a moment with no position open.
+
+1. Check that QTE runs on its own NATS server. `QTE_NATS__URL`, `QTE_MT5__NATS_URL` and the MT5 ingester's `NATS_HOST`/`NATS_PORT` must not point at the broker's, and `ALGO_BROKER__NATS_URL` must not be blank. **If they share one server, do not switch yet**: QTE's own bus and the ingester only know the shared token and no login covers their subjects, so QTE would stop completely.
+2. Deploy this version of the broker and the bot. Nothing changes while `NATS_USER` is blank.
+3. Issue a key for every worker with `/admin_worker_add`. They can be issued now and count from the switch on.
+4. Save the present `NATS_TOKEN` and QTE's `ALGO_BROKER__NATS_USER`/`ALGO_BROKER__NATS_TOKEN`: going back needs them. Then, in the broker's `.env`, set `NATS_USER=broker`, a new `NATS_TOKEN` and a different `NATS_ENGINE_TOKEN`, 24 characters or more (`openssl rand -hex 24`). `NATS_TOKEN` must be new: every worker host holds the old value, and it would now be the unrestricted login's password. Set a new `BROKER_API_KEY` as well, here and in the bot, if a worker's `.env` ever held the real one: older workers asked for it, and it opens the whole admin API, worker keys included.
+5. Install the worker version that knows keys on every worker, and put the three lines from the bot in its `.env`. That version needs a key, so it cannot run before the switch, and an older one cannot run after it. In QTE's `.env`: `ALGO_BROKER__NATS_USER=engine`, `ALGO_BROKER__NATS_TOKEN=<NATS_ENGINE_TOKEN>`.
+6. `make start` on the broker, then start the workers and QTE. `/admin_worker_list` must show every worker online, and `make status` the engine as connected.
+7. Before inviting anybody, connect one worker of your own through port 8443 from outside the tailnet.
+
+If NATS does not come up, `docker logs algo_trading_broker_nats` names the missing, short or reused password. To go back, blank `NATS_USER`, **put the `NATS_TOKEN` saved in step 4 back**, run `make start`, and give the workers and QTE their previous version and `.env`. With the new token still in place, every one of them would be refused.
 
 ## `TRADE` events
 
@@ -57,7 +128,8 @@ The webhook endpoint is a fast enqueue-only path. Everything else runs from a ba
 2. **`SignalWorker`** (`broker/services/signal_processing_service.py`) is a durable pull consumer (`broker_signal_handler`) that fetches envelopes from the stream. On the first attempt it runs the block gate (drops + notifies if blocked), persists the row (`status=QUEUED`, `attempts=SIGNAL_MAX_ATTEMPTS`, `last_attempt=NULL`), and calls the shared fan-out (`_fanout`) which publishes to workers on `{strategy}` — a `FLAT` included, as the shorter directive described in the subject table above, and **not** on `ADMIN`, which carries the operator's own close (`/flat`) and the signal-block toggles instead — flips the DB row to `status=PUBLISHED`, and then records the signal on its Telegram broadcast cycle.
    - Every row records the JetStream message it came from in `delivery_key` (stream sequence + store time). JetStream redelivers a message whose ack never arrived — the broker crashed after the fan-out, the ack was lost — and a redelivery that finds its row does **not** mint a second `signal_id`: a row still `QUEUED` with no recorded attempt is fanned out again under the **same** `signal_id` (workers de-duplicate on it), anything else is acked and dropped.
    - The fan-out's two halves are recorded separately, because only one of them can be taken back: `status=PUBLISHED` says the workers have the signal, `broadcast_at` says the Telegram cycle write landed. A row that is `PUBLISHED` with `broadcast_at IS NULL` is resumed by retrying **the cycle write alone** — nothing is published a second time, which is what a redelivery of a failing broadcast write used to do on every delivery.
-   - The **rejection gates** run right after it, for a signal that owns no row yet. Both refuse by writing the signal as a `REJECTED` row (`attempts=0`) and sending a `Broker signal rejected` line to the operator channel; nothing is published to a worker and nothing joins a broadcast cycle. The row is the point — a producer that published straight onto `SIGNALS.<strategy>` is never told, so the table is the only place the decision can be read back from — and its `idempotency_key` is what makes a redelivery of a refused signal find the decision instead of re-running the gate and re-notifying every 5 s for an hour. `REJECTED` is terminal and distinct from `FAILED`: "decided not to deliver" rather than "meant to deliver and could not". Neither the retry job (`attempts > 0`) nor the reconnect replay (`PUBLISHED`/`QUEUED` only) ever picks such a row up.
+   - The **rejection gates** run right after it, for a signal that owns no row yet. They refuse by writing the signal as a `REJECTED` row (`attempts=0`) and sending a `Broker signal rejected` line to the operator channel; nothing is published to a worker and nothing joins a broadcast cycle. The row is the point — a producer that published straight onto `SIGNALS.<strategy>` is never told, so the table is the only place the decision can be read back from — and its `idempotency_key` is what makes a redelivery of a refused signal find the decision instead of re-running the gate and re-notifying every 5 s for an hour. `REJECTED` is terminal and distinct from `FAILED`: "decided not to deliver" rather than "meant to deliver and could not". Neither the retry job (`attempts > 0`) nor the reconnect replay (`PUBLISHED`/`QUEUED` only) ever picks such a row up.
+     - **A strategy named after a system subject.** The strategy is the subject the fan-out publishes on, and the broker may publish anywhere, so a strategy called `ADMIN` or `$JS.API.…` would let its producer write where only the broker may. Refused for every action, a `FLAT` included, and on both paths, when the name up to its first dot is `ADMIN`, `SYSTEM`, `TRADE`, `SIGNALS`, `SIGNALS_DEMO`, `CHARTS`, `CHART_REDRAW`, `WORKER` or `WORKER_CONNECTED`, or starts with `$` or `_INBOX`. A name that only begins like one (`ADMIN_HEDGE_V1`) is a normal strategy. The webhook still answers `202`: the refusal shows in the operator channel and in the table.
      - **A stale entry.** A `LONG` / `SHORT` whose payload `timestamp` is more than `SIGNAL_MAX_AGE_SECONDS` (default `60`) from the broker's clock, in either direction — a future stamp is a producer whose clock is wrong. The age is measured at first handling, so an envelope that sat in the stream through a restart or a database outage is refused too, while a redelivery of an entry already accepted is still finished. A close is never refused for its age: it still has a position to close, and over NATS its producer is not told otherwise. `0` disables the limit, and the drill subject `SIGNALS_DEMO` is not gated at all.
      - **Which path the limit covers.** The broker stamps `"source": "WEBHOOK"` on the envelopes it writes from `POST /secret/webhook`, so `SignalWorker` can tell a webhook delivery from a direct publish; an envelope without the key is read as a direct publish, the stricter of the two. The limit covers direct publishes always and webhook deliveries only when `SIGNAL_MAX_AGE_GATES_WEBHOOK=true`, because a TradingView alert template may interpolate the bar's *open* time and would otherwise have every entry on an M5 chart refused the day this is switched on. The marker sits beside `payload`, never inside it: the payload schema stays one for every producer, and the idempotency digest is taken from the payload alone.
      - **A close whose cycle's entry was rejected.** Nothing was opened for it to close, so forwarding it would hand a worker an orphan `FLAT` — which a worker that tracks positions per `(strategy, symbol)` rather than per cycle reads as "close everything on this strategy" and answers by flattening an unrelated live position. Matched on `strategy` + `signal_uxid`, not on `symbol` (the column holds it exactly as the producer spelled it), and true only when *every* entry persisted for the cycle is `REJECTED` — a cycle re-entered fresh is live again. A cycle with no persisted entry is left alone, and a failed lookup is NAK-ed rather than read as "the entry is fine". This gate is not scoped by source: the question is what the broker's own records say, not who is asking.
@@ -78,7 +150,7 @@ Enable JetStream on your NATS server (`nats-server -js -sd <path>`) — the bund
 
 ## `SYSTEM` handshake
 
-When a worker successfully connects to NATS, it announces itself on the `SYSTEM` subject. `account_id`, `market`, and `gateway` are all required — messages missing any of them are rejected by validation. `strategies` is optional; when set, it lists the strategy subjects the worker subscribes to and selects both the magic-map entries and the signal replay it gets back.
+When a worker successfully connects to NATS, it announces itself on the `SYSTEM` subject. `account_id`, `market`, and `gateway` are all required — messages missing any of them are rejected by validation. `strategies` is optional; when set, it lists the strategy subjects the worker subscribes to and selects both the magic-map entries and the signal replay it gets back. A worker with its own login sends the same message on `WORKER_CONNECTED.<login>`; its `strategies` are ignored, because its key says what it may have.
 
 ```json
 {
@@ -107,6 +179,7 @@ Because the reply is worker-driven, a worker that connects while the broker is *
 | Config loaded | `WORKER_CONNECTED_ACK` | `strategy_magic_map`, `retry_signals`, `settings`, and `crypto_leverage_init` (crypto only) |
 | Crypto settings missing/invalid | `WORKER_CONNECTED_ERROR` | `reason` |
 | Broker settings unreadable (database error), any market | `WORKER_CONNECTED_ERROR` | `reason: "broker settings unavailable"` — retry the handshake |
+| The key is tied to another account, or the account already has another key | `WORKER_CONNECTED_ERROR` | `reason`. The worker trades nothing and asks again every 30 seconds, so it starts by itself once the other key is revoked. Until then it does not track its open positions either: revoke the old key first when you replace one |
 
 ```json
 {
@@ -158,7 +231,7 @@ The `strategy_magic_map` block of the ACK carries the strategy → magic-number 
 }
 ```
 
-Edit the map with `POST /admin/settings/strategy-magic-map` (or the Telegram bot's `/admin_magicmap`); workers pick up the new map on their next connect (within the ~30s settings cache).
+Edit the map with `POST /admin/settings/strategy-magic-map` (or the Telegram bot's `/admin_magicmap`); every worker with a key of its own is sent its part of the new map at once, in a `WORKER_STRATEGIES_UPDATE`. A strategy with a position open on MT5 keeps its old number there until that position is closed, and the broker refuses to give that number to another strategy meanwhile (`409`, with the reason in the bot). Give a new strategy a number that was never used. With the shared token, workers pick it up on their next connect.
 
 ### Account settings
 
@@ -220,7 +293,7 @@ The broker filters its own outgoing `SYSTEM` actions (`CRYPTO_LEVERAGE_INIT`, `W
 
 The `retry_signals` block of the ACK carries every signal the broker persisted in the last `max_retry_timeout` seconds (default `60`, tunable via the `max_retry_timeout` broker setting) whose `strategy` is in the worker's announced `strategies` list and whose status is `PUBLISHED` or `QUEUED`. A `FAILED` signal — one the broker gave up on, or one the block gate dropped — is never replayed. It is a **list** of the same signal objects normally published on the `{strategy}` subject, so the worker can feed them straight back into its usual signal handler and de-duplicate against live signals by `signal_id`.
 
-Empty when the worker announced no strategies, or when there is nothing recent to replay.
+Empty when the worker has no strategies, or when there is nothing recent to replay. For a worker with its own login the list comes from its key, plus any strategy its account still holds a position on, for which exits are replayed and entries are not.
 
 ```json
 {
@@ -283,3 +356,19 @@ to the broker-wide default pushes one message per account, each carrying the
 value *that* account resolves to — so an account with its own cap receives the
 value it already had rather than the new default. Best-effort on the same terms
 as above.
+
+### Strategies changed while connected
+
+`/admin_worker_strategies` sends the worker a `WORKER_STRATEGIES_UPDATE` on `WORKER.<login>.SYSTEM`, before the first signal of a new strategy can follow it on the same connection:
+
+```json
+{
+  "action": "WORKER_STRATEGIES_UPDATE",
+  "account_id": "FOREX-MT5-12345678",
+  "timestamp": "2026-12-24T00:00:00+00:00",
+  "strategies": ["MT5_GOLD_M5_V1"],
+  "strategy_magic_map": {"MT5_GOLD_M5_V1": 20260409}
+}
+```
+
+`strategies` is `null` for all and `[]` for none; the `WORKER_CONNECTED_ACK` carries the same field. `strategy_magic_map` also covers strategies the account still holds a position on. The worker subscribes to nothing new: it needs the magic numbers to place orders, and the list only to show it. One that is offline gets both in its next handshake.

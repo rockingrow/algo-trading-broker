@@ -15,6 +15,7 @@ Modules:
 * ``broadcast_message`` — broadcast cycles and their write log
 * ``setting`` — ``broker_settings``
 * ``signal`` — persisted inbound signals
+* ``worker_key`` — the NATS login of each worker
 
 Import the concrete classes from this package; the module split is an
 implementation detail. Sessions are opened through ``_session.get_session``
@@ -32,6 +33,7 @@ from broker.db.repository.trade_notification import (
 from broker.db.repository.setting import SqlAlchemySettingRepository
 from broker.db.repository.signal import SqlAlchemySignalRepository
 from broker.db.repository.trade import SqlAlchemyTradeRepository
+from broker.db.repository.worker_key import SqlAlchemyWorkerKeyRepository
 
 __all__ = [
   "_session",
@@ -42,4 +44,5 @@ __all__ = [
   "SqlAlchemySettingRepository",
   "SqlAlchemySignalRepository",
   "SqlAlchemyTradeRepository",
+  "SqlAlchemyWorkerKeyRepository",
 ]

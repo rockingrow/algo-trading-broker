@@ -82,7 +82,9 @@ def recorder(monkeypatch) -> Recorder:
   monkeypatch.setattr(app_module, "TelegramNotification", FakeTelegram)
   monkeypatch.setattr(app_module.settings.telegram, "LOG_ERRORS_ENABLED", False)
 
-  queued_names = iter(["nats_notifier", "signals_notifier", "demo_notifier"])
+  queued_names = iter(
+    ["nats_notifier", "key_notifier", "signals_notifier", "demo_notifier"]
+  )
 
   def queued_notifier(inner):
     return _service_class(recorder, next(queued_names))()
@@ -105,8 +107,11 @@ def recorder(monkeypatch) -> Recorder:
     "SignalWorker",
     "SignalRetryJob",
     "BroadcastExpiryJob",
+    "WorkerKeyService",
+    "WorkerTradeEventConsumer",
   ):
     monkeypatch.setattr(app_module, name, _service_class(recorder, name))
+  app_module.WorkerKeyService.enabled = False
   return recorder
 
 
@@ -124,6 +129,34 @@ async def test_services_stop_in_reverse_start_order(recorder):
   assert stops.index("TradeEventConsumer") < stops.index("TradeCardService")
   assert stops.index("DeferredEnqueuer") < stops.index("nats")
   assert stops[-1] == "db"
+
+
+@pytest.mark.parametrize("logins", [False, True])
+async def test_workers_with_logins_are_only_served_when_there_are_any(
+  recorder, monkeypatch, logins
+):
+  app_module.WorkerKeyService.enabled = logins
+  given = {}
+  for name in ("NatsPublisher", "SystemEventConsumer"):
+    fake = _service_class(recorder, name)
+
+    def build(*args, name=name, fake=fake, **kwargs):
+      given[name] = kwargs["workers"]
+      return fake()
+
+    monkeypatch.setattr(app_module, name, build)
+
+  app = FastAPI()
+  async with app_module.lifespan(app):
+    pass
+
+  starts = [event[6:] for event in recorder.events if event.startswith("start:")]
+  assert ("WorkerTradeEventConsumer" in starts) is logins
+  assert "TradeEventConsumer" in starts
+  # Signals are routed by it, so it is ready before the first one can arrive.
+  assert starts.index("WorkerKeyService") < starts.index("SignalWorker")
+  expected = app.state.worker_keys if logins else None
+  assert given == {"NatsPublisher": expected, "SystemEventConsumer": expected}
 
 
 async def test_a_failed_start_unwinds_what_already_started(recorder):

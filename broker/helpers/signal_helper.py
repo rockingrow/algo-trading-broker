@@ -60,6 +60,33 @@ def is_entry_action(action: SignalActionEnum) -> bool:
   return action in _ENTRY_ACTIONS
 
 
+# Quotes only a crypto exchange uses; nothing on MT5 is priced in them.
+_STABLECOIN_QUOTES = ("USDT", "USDC", "FDUSD", "BUSD")
+
+
+def _bare_symbol(symbol: str) -> str:
+  return symbol.split(":")[-1].strip().upper().replace("/", "")
+
+
+def crypto_symbols(raw: str | None) -> frozenset[str]:
+  """The ``crypto_allowed_symbol`` setting as something to compare against."""
+  return frozenset(
+    _bare_symbol(name) for name in (raw or "").split(",") if name.strip()
+  )
+
+
+def is_crypto_symbol(symbol: str, listed: frozenset[str]) -> bool:
+  """Whether *symbol* belongs to the crypto market.
+
+  A signal does not say which market it is for. A stablecoin quote or a ``.P``
+  perpetual is crypto; any other name is when the operator lists it among the
+  crypto symbols (*listed*, from :func:`crypto_symbols`). The name has to match
+  as it is: ``XAUUSDT`` on an exchange must not claim MT5's ``XAUUSD``.
+  """
+  name = _bare_symbol(symbol)
+  return name.endswith((".P", *_STABLECOIN_QUOTES)) or name in listed
+
+
 def signal_age_seconds(payload: WebhookPayload, now: datetime | None = None) -> float:
   """Seconds between the payload's ``timestamp`` and *now* (UTC), signed.
 

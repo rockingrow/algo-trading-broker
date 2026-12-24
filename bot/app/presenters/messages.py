@@ -617,6 +617,10 @@ class AdminMessages:
     "/admin_trades — Trades for an account\n"
     "/admin_flat — FLAT with strategy/market/gateway pickers (each has All) / one account\n"
     "/admin_rotate — Rotate token + unlink users\n"
+    "/admin_worker_add — New worker: its name, then a key to copy\n"
+    "/admin_worker_list — Workers: online, offline or never activated\n"
+    "/admin_worker_strategies — Choose which strategies a worker is sent\n"
+    "/admin_worker_revoke — Revoke a worker's key and disconnect it\n"
     "/admin_settings — Broker settings\n"
     "/admin_magicmap — Edit strategy magic map\n"
     "/admin_crypto_symbols — Set crypto allowed symbols\n"
@@ -802,8 +806,17 @@ class AdminMessages:
     return (
       f"{emojis.CHECK} <b>Strategy magic map updated</b>\n\n"
       f"<code>{_esc(value)}</code>\n\n"
-      "<i>Workers apply the new map on their next connect.</i>"
+      "<i>Sent to every worker with a key of its own. On the shared token, workers "
+      "apply it on their next connect.</i>"
     )
+
+  @staticmethod
+  def format_magic_map_refused(reason: Optional[str], unsure: bool) -> str:
+    """Why the strategy_magic_map was not changed, or may not have been."""
+    text = f"{emojis.CROSS} Strategy magic map not updated: {_esc(reason or 'failed')}."
+    if unsure:
+      text += " It may have been stored: check with /admin_magicmap."
+    return text
 
   @staticmethod
   def format_linked_account(account: dict[str, Any], telegram_user_id: int) -> str:

@@ -36,6 +36,7 @@ from broker.providers import (
   get_signal_lookup,
   get_signal_broadcaster,
   get_trade_repository,
+  get_worker_key_service,
 )
 from broker.interfaces import (
   AccountRepository,
@@ -94,6 +95,9 @@ from broker.services.account_settings_service import (
   push_worker_settings_update,
   resolve_account_settings,
 )
+from broker.services.nats_service import parse_strategy_magic_map
+from broker.services.worker_key_service import WorkerKeyService
+from broker.api.worker_keys import strategy_announcer
 from broker.logger import get_logger
 from broker.openapi import AUTH_RESPONSES
 from broker.security.ensure_api_key import ensure_api_key
@@ -857,6 +861,7 @@ def get_admin_router() -> APIRouter:
     summary="Set the strategy → magic-number map",
     responses={
       **AUTH_RESPONSES,
+      409: {"description": "A number is in use by another strategy's position."},
       500: {"description": "Failed to persist the setting."},
     },
   )
@@ -864,12 +869,33 @@ def get_admin_router() -> APIRouter:
     body: StrategyMagicMapRequest,
     setting_repo: SettingRepository = Depends(get_setting_repository),
     notifier: Notifier = Depends(get_admin_notifier),
+    publisher: SignalPublisher = Depends(get_publisher),
+    worker_keys: WorkerKeyService = Depends(get_worker_key_service),
+    trade_repo: TradeRepository = Depends(get_trade_repository),
   ) -> SettingValueResponse:
     """Set STRATEGY_MAGIC_MAP_KEY (validated as a JSON object of str→int by
-    StrategyMagicMapRequest) and store it as canonical JSON text. Workers pick
-    up the new map on their next WORKER_CONNECTED handshake, each filtered to
-    the strategies it announces — there is no live push, since the broker does
-    not persist which strategies each connected worker holds."""
+    StrategyMagicMapRequest), store it as canonical JSON text and send every
+    worker with a key the entries of its strategies: an MT5 worker refuses a
+    strategy it has no magic number for. Workers on the shared token are not
+    known here and pick the map up on their next WORKER_CONNECTED handshake.
+
+    Giving a strategy the number another one has a position open under is
+    refused. The worker would hold it back from its new owner until no such
+    position is left, which may be never."""
+    current = parse_strategy_magic_map(await setting_repo.get(STRATEGY_MAGIC_MAP_KEY))
+    open_magics = await trade_repo.list_open_magics()
+    taken = [
+      f"{strategy} cannot have {magic}: {', '.join(sorted(holders))} has a "
+      "position open under it"
+      for strategy, magic in body.magic_map.items()
+      if current.get(strategy) != magic
+      and (holders := open_magics.get(str(magic), set()) - {strategy})
+    ]
+    if taken:
+      raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="; ".join(taken) + ". Give it a number that was never used",
+      )
     value = json.dumps(body.magic_map)
 
     ok = await setting_repo.set(STRATEGY_MAGIC_MAP_KEY, value)
@@ -880,10 +906,17 @@ def get_admin_router() -> APIRouter:
       )
 
     log.info("%s updated -> %s", STRATEGY_MAGIC_MAP_KEY, value)
+    untold = await worker_keys.announce_all(strategy_announcer(publisher, setting_repo))
     await notifier.send_message(
       f"{em.GEAR} <b>Broker setting changed</b>\n"
       f"Setting: <code>{STRATEGY_MAGIC_MAP_KEY}</code>\n"
       f"Strategies mapped: <b>{len(body.magic_map)}</b>\n"
+      + (
+        f"{em.ERROR_ALERT} Not sent to: <code>{', '.join(untold)}</code>. "
+        "They get it when they restart, or when you set it again.\n"
+        if untold
+        else ""
+      )
     )
 
     return SettingValueResponse(setting=STRATEGY_MAGIC_MAP_KEY, value=value)

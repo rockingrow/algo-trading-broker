@@ -187,6 +187,56 @@ async def test_list_recent_by_strategies_replays_only_sent_or_in_flight_rows(
   assert sql.split("\n")[0].strip() == "SELECT signals.id, signals.raw"
 
 
+async def test_only_a_new_trade_takes_the_claim_to_its_exits(monkeypatch):
+  session = FakeSession(results=[[], []])
+  _patch_session(monkeypatch, session)
+  await SqlAlchemyTradeRepository().upsert_by_position_event(
+    _event(), follow_exits=False
+  )
+  trades = [row for row in session.added if isinstance(row, Trade)]
+  assert [trade.follow_exits for trade in trades] == [False]
+
+
+@pytest.mark.parametrize("followed_only", [False, True])
+async def test_open_strategies_can_leave_out_unfollowed_trades(
+  monkeypatch, followed_only
+):
+  session = FakeSession(results=[[("FOREX", "MT5", "1", "GOLD")]])
+  _patch_session(monkeypatch, session)
+  held = await SqlAlchemyTradeRepository().list_open_strategies(
+    followed_only=followed_only
+  )
+
+  assert held == {"FOREX-MT5-1": ["GOLD"]}
+  assert ("follow_exits" in _compiled(session.statements[0])[0]) is followed_only
+
+
+async def test_open_magics_are_those_the_positions_carry(monkeypatch):
+  rows = [("1", "GOLD"), ("1", "SILVER"), ("7", "FX")]
+  session = FakeSession(results=[rows])
+  _patch_session(monkeypatch, session)
+
+  magics = await SqlAlchemyTradeRepository().list_open_magics()
+
+  assert magics == {"1": {"GOLD", "SILVER"}, "7": {"FX"}}
+
+
+@pytest.mark.parametrize(("strategies", "asks"), [(None, True), ([], False)])
+async def test_every_strategy_and_no_strategy_are_different_questions(
+  monkeypatch, strategies, asks
+):
+  session = FakeSession(results=[[]])
+  _patch_session(monkeypatch, session)
+
+  await SqlAlchemySignalRepository().list_recent_by_strategies(
+    strategies=strategies, since_seconds=60
+  )
+
+  assert bool(session.statements) is asks
+  if asks:
+    assert "signals.strategy" not in _compiled(session.statements[0])[0]
+
+
 async def test_log_signal_defaults_to_queued(monkeypatch):
   session = FakeSession(results=[])
   _patch_session(monkeypatch, session)

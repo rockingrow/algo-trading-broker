@@ -480,7 +480,7 @@ async def test_set_strategy_magic_map_posts_map():
 
   client = _admin_client(handler)
   result = await client.set_strategy_magic_map({"MT5_GOLD_M5_V1": 20260409})
-  assert result["setting"] == "strategy_magic_map"
+  assert result.data["setting"] == "strategy_magic_map"
   assert captured["path"] == "/admin/settings/strategy-magic-map"
   assert captured["method"] == "POST"
   body = captured["body"].replace(" ", "")
@@ -488,12 +488,13 @@ async def test_set_strategy_magic_map_posts_map():
   await client.aclose()
 
 
-async def test_set_strategy_magic_map_rejected_returns_none():
+async def test_set_strategy_magic_map_keeps_the_reason_of_a_refusal():
   def handler(request: httpx.Request) -> httpx.Response:
-    return httpx.Response(422, json={"detail": "bad map"})
+    return httpx.Response(409, json={"detail": "FX cannot have 1"})
 
   client = _admin_client(handler)
-  assert await client.set_strategy_magic_map({"X": 1}) is None
+  answer = await client.set_strategy_magic_map({"X": 1})
+  assert (answer.data, answer.reason) == (None, "FX cannot have 1")
   await client.aclose()
 
 
@@ -796,4 +797,43 @@ async def test_find_broadcast_signal_tells_unknown_from_unreachable():
 
   client = _admin_client(unreachable)
   assert await client.find_broadcast_signal("4330216F2E02A8B9") == (False, None)
+  await client.aclose()
+
+
+async def test_worker_key_answers_keep_the_brokers_reason():
+  seen = []
+
+  def handler(request: httpx.Request) -> httpx.Response:
+    seen.append((request.method, request.url.path, json.loads(request.content)))
+    if request.method == "PUT":
+      return httpx.Response(200, json={"name": "tung"})
+    return httpx.Response(409, json={"detail": "'tung' already has a key"})
+
+  client = _admin_client(handler)
+  refused = await client.issue_worker_key("tung", None)
+  assert refused.data is None and refused.reason == "'tung' already has a key"
+  assert refused.unsure is False
+  assert (await client.set_worker_strategies("tung", [])).data == {"name": "tung"}
+  # A key may be typed to find a worker; it must not end up in a URL.
+  await client.match_workers("11111111-2222-4333-8444-555555555555")
+
+  assert seen == [
+    ("POST", "/admin/worker-keys", {"name": "tung", "strategies": None}),
+    ("PUT", "/admin/worker-keys/tung/strategies", {"strategies": []}),
+    (
+      "POST",
+      "/admin/worker-keys/match",
+      {"selector": "11111111-2222-4333-8444-555555555555"},
+    ),
+  ]
+  await client.aclose()
+
+
+async def test_a_worker_key_request_that_got_no_answer_is_unsure():
+  def handler(request: httpx.Request) -> httpx.Response:
+    raise httpx.ReadTimeout("too slow", request=request)
+
+  client = _admin_client(handler)
+  answer = await client.revoke_workers(["id"])
+  assert answer.data is None and answer.unsure is True
   await client.aclose()

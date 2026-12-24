@@ -12,10 +12,11 @@ class FakeTradeRepo:
     self.events: list[PositionEvent] = []
     self.raise_exc = raise_exc
 
-  async def upsert_by_position_event(self, event):
+  async def upsert_by_position_event(self, event, *, follow_exits=True):
     if self.raise_exc:
       raise RuntimeError("boom")
     self.events.append(event)
+    self.followed = follow_exits
     return None
 
   async def list_by_account(self, *a, **k):

@@ -1156,6 +1156,54 @@ def _seconds_ago(seconds: float) -> datetime:
   return datetime.now(timezone.utc) - timedelta(seconds=seconds)
 
 
+@pytest.mark.parametrize("source", [None, SOURCE_WEBHOOK])
+@pytest.mark.parametrize("action", [SignalActionEnum.LONG, SignalActionEnum.FLAT])
+@pytest.mark.parametrize(
+  "strategy",
+  [
+    "ADMIN",
+    "ADMIN.FOREX.MT5.12345678",
+    "SYSTEM",
+    "TRADE",
+    "SIGNALS",
+    "SIGNALS.other",
+    "SIGNALS_DEMO.other",
+    "CHARTS.other",
+    "CHART_REDRAW",
+    "$JS.API.STREAM.PURGE.TRADES",
+    "_INBOX.abc.1",
+    "_INBOX_worker.abc.1",
+  ],
+)
+async def test_a_strategy_named_after_a_system_subject_is_rejected(
+  strategy, action, source
+):
+  service, publisher, notifier, broadcaster, signal_repo = _make_service()
+  payload = _payload(action=action, strategy=strategy)
+
+  first = await service.handle_enqueued(payload=payload, source=source)
+  again = await service.handle_enqueued(payload=payload, source=source)
+
+  assert (first["status"], again["status"]) == ("rejected", "duplicate")
+  assert signal_repo.logged_statuses == [SignalStatusEnum.REJECTED]
+  assert publisher.published == []
+  assert publisher.flats == []
+  assert broadcaster.calls == []
+  assert len(notifier.messages) == 1
+
+
+@pytest.mark.parametrize(
+  "strategy", ["ADMIN_HEDGE_V1", "TRADE_V2", "SIGNAL", "admin", "my.strategy"]
+)
+async def test_a_strategy_that_only_resembles_a_system_subject_is_sent(strategy):
+  service, publisher, _, _, _ = _make_service()
+
+  result = await service.handle_enqueued(payload=_payload(strategy=strategy))
+
+  assert result["status"] == "accepted"
+  assert [signal.strategy for signal in publisher.published] == [strategy]
+
+
 @pytest.mark.parametrize("action", [SignalActionEnum.LONG, SignalActionEnum.SHORT])
 async def test_a_stale_entry_is_rejected_and_persisted(action):
   """A refusal is a row, not a dropped message: the operator channel is a
