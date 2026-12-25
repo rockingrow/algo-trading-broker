@@ -1,4 +1,4 @@
-.PHONY: help install install-dev update lock fix format lint check run simulate-nats \
+.PHONY: help install install-dev update lock lock-check fix format lint check run simulate-nats \
         status tailscale-status tailscale-serve-config db-upgrade db-downgrade db-history db-current db-revision
 
 # Tailscale is opt-in: .env sets TAILSCALE_ENABLED=true (default false). That
@@ -56,10 +56,11 @@ help:
 	@echo "  make install-dev   - Install all dependencies including dev"
 	@echo "  make update        - Update dependencies and regenerate lock file"
 	@echo "  make lock          - Regenerate uv.lock"
+	@echo "  make lock-check    - Fail if uv.lock or bot/uv.lock is stale"
 	@echo "  make fix           - Run ruff format and check --fix"
 	@echo "  make format        - Run ruff format"
 	@echo "  make lint          - Run ruff check"
-	@echo "  make check         - Alias for lint"
+	@echo "  make check         - lock-check, then lint"
 	@echo "  make run           - Run the broker locally"
 	@echo "  make dev           - Run docker compose locally with hot module reload on code change"
 	@echo "  make status        - Containers, then every link: Postgres, NATS, JetStream, API, engine, workers"
@@ -87,6 +88,11 @@ update:
 lock:
 	uv lock
 
+# --check fails instead of rewriting a stale lockfile. bot/ is its own uv project.
+lock-check:
+	uv lock --check
+	uv lock --check --directory bot
+
 fix:
 	uv run ruff format .
 	uv run ruff check --fix .
@@ -97,7 +103,10 @@ format:
 lint:
 	uv run ruff check .
 
-check: lint
+# lint is a recipe line, not a second prerequisite, so that `make -j` cannot run
+# its `uv run` first: that relocks and hides what lock-check looks for.
+check: lock-check
+	$(MAKE) lint
 
 run:
 	uv run python -m broker.main

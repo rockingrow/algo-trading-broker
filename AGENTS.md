@@ -49,6 +49,10 @@ two readings of the request would lead to different work.
 - Make the smallest change that does what was asked and fits the architecture.
   Report other problems you notice instead of fixing them.
 - Do not add or upgrade a production dependency unless the task needs it; say why.
+- After changing the version or dependencies in a `pyproject.toml`, relock
+  (`make lock`; `cd bot && uv lock` for the bot) and commit its `uv.lock` in the same
+  commit. `uv run` and `uv sync` (`make install-dev`) relock silently: run
+  `make lock-check` before them, or commit the `uv.lock` they rewrite.
 - **A payload change is a contract change.** A field in `broker/schemas/` is a promise
   to TradingView alert templates, to QTE and to every worker: update `examples/`,
   `bruno/`, the `docs/` page that documents it (usually `docs/api.md` or
@@ -84,7 +88,7 @@ two readings of the request would lead to different work.
 ```bash
 make install-dev                         # uv sync with ruff and pytest
 uv run pytest tests/test_schemas.py -q   # one file while iterating
-uv run ruff check . && uv run pytest -q  # before handing back a code change
+make check && uv run pytest -q           # before handing back a code change
 cd bot && uv run pytest -q               # also, when bot/ changed
 make format                              # ruff format
 make dev                                 # docker stack with hot reload
