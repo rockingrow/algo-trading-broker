@@ -227,6 +227,8 @@ services:
           target: /app/app
         - action: rebuild
           path: ./bot/pyproject.toml
+        - action: rebuild
+          path: ./bot/uv.lock
     image: algo-trading-bot:latest
     container_name: algo_trading_broker_bot
     restart: always
