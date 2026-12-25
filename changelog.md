@@ -37,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Image builds fail on a stale lockfile.** The broker and bot images run
+  `uv sync --locked`, so an `uv.lock` that no longer matches its
+  `pyproject.toml` stops the build instead of being relocked inside the image.
 - **A new closed-message lifetime reaches trades already closed.** Setting it
   with `/admin_closed_ttl` or `POST /admin/settings/closed-message-ttl` used to
   apply only to later closes. It now also moves the deadline of closed trades

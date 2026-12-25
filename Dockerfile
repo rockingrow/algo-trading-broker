@@ -18,8 +18,9 @@ ENV PATH="/root/.local/bin:${PATH}"
 # Copy dependency files first (layer cache)
 COPY pyproject.toml uv.lock ./
 
-# Install only production dependencies (no dev group)
-RUN uv sync --no-dev --no-install-project
+# Install only production dependencies (no dev group). `--locked` fails the
+# build when uv.lock is stale, rather than relocking inside the image.
+RUN uv sync --no-dev --no-install-project --locked
 
 # Copy application source
 COPY README.md ./
@@ -32,7 +33,7 @@ COPY scripts/ scripts/
 RUN chmod +x /app/scripts/docker-entrypoint.sh
 
 # Install the project itself
-RUN uv sync --no-dev
+RUN uv sync --no-dev --locked
 
 ARG WEBHOOK_PORT=80
 EXPOSE ${WEBHOOK_PORT}
