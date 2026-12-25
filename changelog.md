@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`make lock-check` catches a stale lockfile.** It fails when `uv.lock` or
+  `bot/uv.lock` no longer matches its `pyproject.toml`, and `make check` now
+  runs it before the linter.
 - **`/admin_signal` says where each public message stands.** Every public copy
   gets a `Status` line: `opened`, `closed` (with when it is due to be collapsed)
   or `cleaned` (with when it was). `GET /admin/broadcast-messages/{signal_uxid}`

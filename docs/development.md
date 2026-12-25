@@ -18,7 +18,8 @@
 | `make simulate-nats` | Replay an example NATS payload against the running stack |
 | `make format` | Format code with Ruff |
 | `make lint` | Run Ruff check |
-| `make check` | Alias for `make lint` |
+| `make lock-check` | Fail if `uv.lock` or `bot/uv.lock` is stale |
+| `make check` | `make lock-check`, then `make lint` |
 | `make fix` | Format and auto-fix linting issues |
 
 ## `make status`
