@@ -1,10 +1,22 @@
 {
   "signal_id": "sig_123456789_tp2",
-  "signal_uxid": "9f2c4b7e18a3d605",
+  "signal_uxid": "9F2C4B7E18A3D605",
   "timestamp": "2026-04-18T21:55:00Z",
   "strategy": "MT5_GOLD_M5_V1",
   "action": "TP2",
   "symbol": "XAUUSD",
   "price": 2390.0,
-  "quantity": 0.05
+  "quantity": 0.05,
+  "sl": null,
+  "tp1": null,
+  "tp2": null,
+  "tp": null,
+  "tp1_percent": null,
+  "move_sl_to_be": null,
+  "is_running": false,
+  "risk_percent": 1.0,
+  "use_equity_sizing": null,
+  "is_scale_position": null,
+  "scale_strategy": null,
+  "scaling": null
 }

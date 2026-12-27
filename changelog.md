@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The sample messages are checked field by field.** `examples/nats/` now holds
+  what the broker and the worker really send, `null` fields included, and the same
+  files are kept in `algo-trading-worker`; the webhook, chart and drill samples are
+  the same in `quant-trading-engine`. A test fails when a field is renamed or added
+  on one side only. No message changed.
+- **`scaling` is documented as what it is: multipliers.** `docs/api.md` and the
+  scale-in sample described price levels and lots; every sender and the worker use
+  factors, such as `0.5` for half.
 - **`make lock-check` catches a stale lockfile.** It fails when `uv.lock` or
   `bot/uv.lock` no longer matches its `pyproject.toml`, and `make check` now
   runs it before the linter.

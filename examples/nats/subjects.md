@@ -37,6 +37,19 @@ others:
 Its strategies are chosen on the broker, not by what it subscribes to or
 announces. See [docs/nats.md](../../docs/nats.md#worker-keys).
 
+**These files are shared, byte for byte.** `algo-trading-worker/examples/nats/`
+holds the same `entry`, `close`, `admin`, `system` and `trade` files, and
+`quant-trading-engine/examples/algo-trading-broker/` the same `chart_*` and drill
+files. Each one is written exactly as its sender's model sends it, `null` fields
+included. Change one here and copy it there; `tests/test_message_contracts.py`
+checks this side, and compares the copies when it is told where they are:
+
+```bash
+ALGO_TRADING_WORKER_DIR=../algo-trading-worker \
+QUANT_TRADING_ENGINE_DIR=../quant-trading-engine \
+  uv run pytest tests/test_message_contracts.py -q
+```
+
 ---
 
 # Broker → Worker
@@ -53,8 +66,11 @@ only to the strategies it handles, so it never sees another strategy's traffic.
   optional `sl` / `tp1` / `tp2` / `tp` / `risk_percent` risk levels and the
   optional `use_equity_sizing` flag (size off account equity instead of
   balance). A **scale-in**
-  additionally sets `is_scale_position: true`, `scale_strategy`, and a `scaling`
-  block (`tp` / `sl` / `quantity`) describing the add.
+  additionally sets `is_scale_position: true`, `scale_strategy`, and a
+  `scaling` block of **multipliers** (`tp` / `sl` / `quantity`, `0.5` = half).
+  The sender has already applied them: the payload's own levels and quantity are
+  final, and a worker re-applies only `scaling.quantity`, when it sizes the entry
+  itself.
 - **The FLAT directive** is a lighter payload carrying only `signal_id`,
   `signal_uxid`, `strategy`, `timestamp`, `action`, `symbol` — no
   price/quantity, because it means "close everything on this strategy".
@@ -190,18 +206,24 @@ echoes back the id the worker was given on the SIGNAL payload, which ties the
 event to the originating signal — and, through that signal's `signal_uxid`, to
 the broadcast message the broker renders for the trade.
 
+What the events carry is worth knowing before reading them: `volume` is always the
+entry's, also after a partial close. `sl` / `tp1` / `tp2` / `tp`, `risk_percent` and
+`signal_id` come from the last signal that acted on the position, so they are `null`
+or the close's own once a close signal arrived, and still the entry's after a close
+by the platform or an `ADMIN` `FLAT`. Times are UTC, written without an offset.
+
 `status` is the **worker** position status; the broker maps it onto its own
 trade lifecycle state via `broker/domain/trade_status.py` (shown in the last
-column). A `REJECTED` event carries a `reject_reason` explaining why the worker
-refused the SIGNAL — e.g. its MAX ORDER limit was hit, or it already holds an
-open position for that symbol/strategy so the broker's new SIGNAL cannot be
-taken.
+column). A `REJECTED` event says in `comment` why the worker refused the SIGNAL —
+e.g. its MAX ORDER limit was hit, or it already holds an open position for that
+symbol/strategy so the broker's new SIGNAL cannot be taken. The broker also accepts
+a `reject_reason`, which `algo-trading-worker` does not send.
 
 | `event` | `status` | → Broker trade status | Example |
 | ------- | -------- | --------------------- | ------- |
 | `CREATED` | `OPENED` | `OPENED` | [`trade.created.opened.json`](trade.created.opened.json) |
-| `CREATED` | `REJECTED` | `REJECTED` (MAX ORDER limit, has `reject_reason`) | [`trade.created.rejected.json`](trade.created.rejected.json) |
-| `CREATED` | `REJECTED` | `REJECTED` (open position exists, has `reject_reason`) | [`trade.created.rejected.open_position.json`](trade.created.rejected.open_position.json) |
+| `CREATED` | `REJECTED` | `REJECTED` (MAX ORDER limit, reason in `comment`) | [`trade.created.rejected.json`](trade.created.rejected.json) |
+| `CREATED` | `REJECTED` | `REJECTED` (open position exists, reason in `comment`) | [`trade.created.rejected.open_position.json`](trade.created.rejected.open_position.json) |
 | `UPDATED` | `TP1` | `PARTIALLY_CLOSED` | [`trade.updated.tp1.json`](trade.updated.tp1.json) |
 | `UPDATED` | `TP2` | `CLOSED` | [`trade.updated.tp2.json`](trade.updated.tp2.json) |
 | `UPDATED` | `TP` | `CLOSED` | [`trade.updated.tp.json`](trade.updated.tp.json) |
