@@ -9,13 +9,17 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from nats.errors import ConnectionClosedError, FlushTimeoutError
 
 import broker.nats as nats_module
+import broker.services.nats_service as nats_service
 from broker.nats import NatsClient
 from broker.nats_recovery import ConnectionRecovery
 from broker.services.demo_signal_service import DemoSignalConsumer
 from broker.services.jetstream_service import JetStreamPullWorker
+from broker.services.nats_service import NatsPublisher
 from tests.fake_nats_server import FakeNatsServer
+from tests.test_nats_publisher import _signal
 
 REFUSED = "Authorization Violation"
 
@@ -386,3 +390,61 @@ async def test_the_pauses_grow_and_failing_notices_do_not_end_the_recovery(monke
   await recovery.stop()
 
   assert [pause for pause in pauses if pause >= 1.0] == [1.0, 2.0, 4.0, 4.0]
+
+
+# ── a signal is only sent when the server has it ────────────────────
+
+
+async def test_a_signal_the_server_has_is_sent(server, client):
+  await NatsPublisher(connection=client).publish(_signal())
+
+  assert [subject for subject, _ in server.published] == ["my-strat"]
+
+
+async def test_nothing_is_sent_or_kept_while_the_connection_is_down(server, client):
+  await server.stop()
+  await until(lambda: not client.is_connected)
+
+  with pytest.raises(ConnectionError):
+    await NatsPublisher(connection=client).publish(_signal())
+
+  assert client.nc.pending_data_size == 0
+
+
+async def test_a_server_that_stops_answering_fails_the_signal(
+  server, client, monkeypatch
+):
+  monkeypatch.setattr(nats_service, "SIGNAL_CONFIRM_TIMEOUT_SECONDS", 0.1)
+  server.silent = True
+
+  with pytest.raises(FlushTimeoutError):
+    await NatsPublisher(connection=client).publish(_signal())
+
+  # A late answer to the first signal is not taken for one to the next.
+  server.resume()
+  await NatsPublisher(connection=client).publish(_signal())
+  assert len(server.published) == 2
+
+
+async def test_a_connection_lost_before_the_confirmation_fails_the_signal(
+  server, client, monkeypatch
+):
+  """``flush`` returns normally while nats-py reconnects."""
+  publish = client.nc.publish
+
+  async def publish_then_drop(*args):
+    await publish(*args)
+    server.drop()
+    await until(lambda: not client.is_connected)
+
+  monkeypatch.setattr(client.nc, "publish", publish_then_drop)
+
+  with pytest.raises(ConnectionError, match="was lost"):
+    await NatsPublisher(connection=client).publish(_signal())
+
+
+async def test_a_closed_client_fails_the_signal(server, client):
+  await client.close()
+
+  with pytest.raises((ConnectionError, ConnectionClosedError)):
+    await NatsPublisher(connection=client).publish(_signal())

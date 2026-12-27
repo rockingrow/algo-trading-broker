@@ -14,6 +14,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import create_engine, text
 from sqlalchemy.dialects import postgresql
 
 from broker.db import repository as repo_mod
@@ -176,13 +177,19 @@ async def test_list_recent_by_strategies_replays_only_sent_or_in_flight_rows(
 
   assert envelopes == [{"signal_id": str(row_id), "payload": {"strategy": "S"}}]
   sql, params = _compiled(session.statements[0])
-  assert "signals.status IN" in sql
-  status_values = [value for value in params.values() if isinstance(value, list)]
-  assert [SignalStatusEnum.PUBLISHED, SignalStatusEnum.QUEUED] in status_values
-  assert not any(SignalStatusEnum.FAILED in values for values in status_values)
+  # Nor is an entry whose publish failed: the retry job sends it, once it has
+  # passed the gates. An exit in the same state is replayed.
+  where = " ".join(sql.split("WHERE")[1].split())
+  assert (
+    "(signals.status = %(status_1)s OR signals.status = %(status_2)s AND "
+    "(signals.last_attempt IS NULL OR (signals.action NOT IN" in where
+  )
+  assert SignalStatusEnum.PUBLISHED in params.values()
+  assert SignalStatusEnum.QUEUED in params.values()
+  assert SignalStatusEnum.FAILED not in params.values()
   # A REJECTED row is a signal the broker decided not to send; replaying it on
   # reconnect would hand a worker exactly what a gate refused.
-  assert not any(SignalStatusEnum.REJECTED in values for values in status_values)
+  assert SignalStatusEnum.REJECTED not in params.values()
   # Only the two columns the replay needs, not the JSONB-heavy row.
   assert sql.split("\n")[0].strip() == "SELECT signals.id, signals.raw"
 
@@ -349,6 +356,126 @@ async def test_cycle_entry_was_rejected_raises_rather_than_guessing(monkeypatch)
   with pytest.raises(RuntimeError, match="database unavailable"):
     await SqlAlchemySignalRepository().cycle_entry_was_rejected(
       strategy="strat", signal_uxid="9F2C4B7E18A3D605"
+    )
+
+
+async def test_cycle_exited_since_asks_for_accepted_exits_after_the_entry(monkeypatch):
+  since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+  session = FakeSession(results=[[("9F2C4B7E18A3D605", "XAUUSD")], []])
+  _patch_session(monkeypatch, session)
+  cycle = dict(
+    strategy="strat", signal_uxid="9F2C4B7E18A3D605", symbol="XAUUSD", since=since
+  )
+
+  assert await SqlAlchemySignalRepository().cycle_exited_since(**cycle) is True
+  assert await SqlAlchemySignalRepository().cycle_exited_since(**cycle) is False
+
+  sql, params = _compiled(session.statements[0])
+  assert "NOT IN" in sql and "signals.status !=" in sql
+  assert '"createdAt" >' in sql
+  assert [SignalActionEnum.LONG, SignalActionEnum.SHORT] in params.values()
+  assert SignalStatusEnum.REJECTED in params.values() and since in params.values()
+
+
+ENTRY_CYCLE, OTHER_CYCLE, NO_CYCLE = "A" * 16, "B" * 16, "C" * 16
+
+
+@pytest.mark.parametrize(
+  ("exits", "exited"),
+  [
+    # The entry's own cycle, whatever the spelling of the symbol.
+    ([(ENTRY_CYCLE, "XAUUSD", "TP1", "QUEUED", 1)], True),
+    ([(ENTRY_CYCLE, "XAUUSD", "FLAT", "REJECTED", 1)], False),
+    ([(ENTRY_CYCLE, "XAUUSD", "FLAT", "PUBLISHED", -1)], False),
+    # Another trade that has an entry of its own.
+    ([(OTHER_CYCLE, "OANDA:XAUUSD", "FLAT", "PUBLISHED", 1)], False),
+    # An exit no entry belongs to: its producer names no cycles.
+    ([(NO_CYCLE, "OANDA:XAUUSD", "FLAT", "PUBLISHED", 1)], True),
+    ([(NO_CYCLE, "xauusd", "SL", "PUBLISHED", 1)], True),
+    ([(None, "OANDA:XAUUSD", "FLAT", "PUBLISHED", 1)], True),
+    ([(NO_CYCLE, "OANDA:EURUSD", "FLAT", "PUBLISHED", 1)], False),
+    ([(NO_CYCLE, "OANDA:XAUUSD", "FLAT", "REJECTED", 1)], False),
+    ([(NO_CYCLE, "OANDA:XAUUSD", "FLAT", "PUBLISHED", -1)], False),
+    ([], False),
+  ],
+)
+async def test_which_exits_rule_out_sending_an_entry_again(monkeypatch, exits, exited):
+  """Run on SQLite, because which rows match is the whole point here."""
+  since = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+  rows = [
+    (ENTRY_CYCLE, "OANDA:XAUUSD", "LONG", "QUEUED", 0),
+    (OTHER_CYCLE, "OANDA:XAUUSD", "SHORT", "PUBLISHED", -5),
+    *exits,
+  ]
+  engine = create_engine("sqlite://")
+  with engine.begin() as connection:
+    connection.execute(
+      text(
+        "CREATE TABLE signals (id INTEGER PRIMARY KEY, strategy TEXT, "
+        "signal_uxid TEXT, symbol TEXT, action TEXT, status TEXT, "
+        '"createdAt" TIMESTAMP)'
+      )
+    )
+    for uxid, symbol, action, status, seconds in rows:
+      connection.execute(
+        text("INSERT INTO signals VALUES (NULL, 'strat', :u, :s, :a, :st, :at)"),
+        {
+          "u": uxid,
+          "s": symbol,
+          "a": action,
+          "st": status,
+          "at": f"{since + timedelta(seconds=seconds):%Y-%m-%d %H:%M:%S.%f}",
+        },
+      )
+
+    class SqliteSession(FakeSession):
+      async def execute(self, stmt):
+        return connection.execute(stmt)
+
+    _patch_session(monkeypatch, SqliteSession(results=[]))
+    repository = SqlAlchemySignalRepository()
+    entry = dict(signal_uxid=ENTRY_CYCLE, symbol="OANDA:XAUUSD", since=since)
+
+    assert await repository.cycle_exited_since(strategy="strat", **entry) is exited
+    assert await repository.cycle_exited_since(strategy="other", **entry) is False
+  engine.dispose()
+
+
+async def test_owed_exits_are_the_retry_jobs_exits_of_one_strategy(monkeypatch):
+  row = object()
+  session = FakeSession(results=[[row]])
+  _patch_session(monkeypatch, session)
+
+  assert await SqlAlchemySignalRepository().list_owed_exits("strat") == [row]
+
+  sql, params = _compiled(session.statements[0])
+  assert "NOT IN" in sql and "last_attempt IS NOT NULL" in sql
+  assert "signals.attempts >" in sql
+  assert 'ORDER BY signals."createdAt" ASC' in sql
+  assert [SignalActionEnum.LONG, SignalActionEnum.SHORT] in params.values()
+  assert SignalStatusEnum.QUEUED in params.values() and "strat" in params.values()
+
+
+async def test_owed_exits_raise_on_a_failed_read(monkeypatch):
+  class BrokenSession(FakeSession):
+    async def execute(self, stmt):
+      raise RuntimeError("database unavailable")
+
+  _patch_session(monkeypatch, BrokenSession(results=[]))
+  with pytest.raises(RuntimeError, match="database unavailable"):
+    await SqlAlchemySignalRepository().list_owed_exits("strat")
+
+
+async def test_cycle_exited_since_raises_on_a_failed_read(monkeypatch):
+  class BrokenSession(FakeSession):
+    async def execute(self, stmt):
+      raise RuntimeError("database unavailable")
+
+  _patch_session(monkeypatch, BrokenSession(results=[]))
+  since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+  with pytest.raises(RuntimeError, match="database unavailable"):
+    await SqlAlchemySignalRepository().cycle_exited_since(
+      strategy="strat", signal_uxid="9F2C4B7E18A3D605", symbol="XAUUSD", since=since
     )
 
 

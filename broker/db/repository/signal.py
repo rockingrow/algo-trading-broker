@@ -9,17 +9,20 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import select, true
+from sqlalchemy import and_, or_, select, true
+from sqlalchemy.orm import aliased
 
 from broker.db.models import Signal
 from broker.db.repository import _session
-from broker.helpers.signal_helper import payload_idempotency_key
+from broker.helpers.signal_helper import bare_symbol, payload_idempotency_key
 from broker.logger import get_logger
 from broker.schemas.core import SignalActionEnum, SignalStatusEnum
 from broker.schemas.webhook_schema import WebhookPayload
 from broker.settings import settings
 
 log = get_logger(__name__)
+
+_ENTRY_ACTIONS = [SignalActionEnum.LONG, SignalActionEnum.SHORT]
 
 
 class SqlAlchemySignalRepository:
@@ -160,6 +163,74 @@ class SqlAlchemySignalRepository:
     return bool(statuses) and all(
       status == SignalStatusEnum.REJECTED for status in statuses
     )
+
+  async def cycle_exited_since(
+    self, *, strategy: str, signal_uxid: str, symbol: str, since: datetime
+  ) -> bool:
+    """Whether a TP, SL or FLAT of this trade was taken on after *since*.
+
+    Asked before an entry stored at *since* is sent again. The exits of a cycle
+    are sent once, so an entry that goes out behind one opens a position nothing
+    will close. Any exit counts, a partial one too: the entry's levels belong to
+    a trade that has already moved past it.
+
+    An exit belongs to the trade when it carries its *signal_uxid*. A producer
+    may leave that out, and then every payload is given one of its own, so an
+    exit whose id no entry carries belongs to whatever is open on *symbol*. That
+    is also how a worker holding one position per symbol reads it.
+
+    Bounded by *since* rather than asking for any exit of the cycle, so that a
+    producer reusing a ``signal_uxid`` is not refused over an older trade. A
+    ``REJECTED`` exit reached nobody and does not count.
+
+    Raises on a database error, like :meth:`cycle_entry_was_rejected`: "could
+    not look" must not be read as "still open".
+    """
+    entry = aliased(Signal)
+    has_an_entry = (
+      select(entry.id)
+      .where(entry.strategy == strategy)
+      .where(entry.signal_uxid == Signal.signal_uxid)
+      .where(entry.action.in_(_ENTRY_ACTIONS))
+      .exists()
+    )
+    async with _session.get_session() as session:
+      result = await session.execute(
+        select(Signal.signal_uxid, Signal.symbol)
+        .where(Signal.strategy == strategy)
+        .where(Signal.action.not_in(_ENTRY_ACTIONS))
+        .where(Signal.status != SignalStatusEnum.REJECTED)
+        .where(Signal.createdAt > since)
+        .where(or_(Signal.signal_uxid == signal_uxid, ~has_an_entry))
+      )
+      exits = list(result.all())
+    # Compared here, because the column holds the symbol as the producer spelled it.
+    return any(
+      exit_uxid == signal_uxid or bare_symbol(exit_symbol) == bare_symbol(symbol)
+      for exit_uxid, exit_symbol in exits
+    )
+
+  async def list_owed_exits(self, strategy: str) -> list[Signal]:
+    """The exits of *strategy* whose publish failed so far, oldest first.
+
+    The rows :meth:`list_retryable` would hand out for it, without the wait
+    between two attempts. By strategy and not by symbol: the column holds the
+    symbol exactly as the producer spelled it.
+
+    Raises on a database error, like :meth:`cycle_entry_was_rejected`: "could
+    not look" must not be read as "nothing owed".
+    """
+    async with _session.get_session() as session:
+      result = await session.execute(
+        select(Signal)
+        .where(Signal.strategy == strategy)
+        .where(Signal.action.not_in(_ENTRY_ACTIONS))
+        .where(Signal.status == SignalStatusEnum.QUEUED)
+        .where(Signal.attempts > 0)
+        .where(Signal.last_attempt.is_not(None))
+        .order_by(Signal.createdAt.asc())
+      )
+      return list(result.scalars().all())
 
   async def mark_published(self, signal_id: str) -> bool:
     """Flip a row from QUEUED to PUBLISHED once the JetStream handler is done.
@@ -400,8 +471,10 @@ class SqlAlchemySignalRepository:
     same code path the JetStream handler uses to produce the SIGNAL payload.
 
     Only rows the broker sent, or still means to send, are replayed:
-    ``PUBLISHED``, and ``QUEUED`` (a fan-out in flight or owned by the retry
-    job — workers de-duplicate it by ``signal_id``). A ``FAILED`` row is never
+    ``PUBLISHED``, and ``QUEUED`` (a first fan-out in flight, or an exit owned
+    by the retry job — workers de-duplicate it by ``signal_id``). An *entry* the
+    retry job owns is left to it: it may only go out after the gates of
+    ``retry_signal``, and none of them runs here. A ``FAILED`` row is never
     replayed: it is a signal the broker gave up on or refused, including a
     redelivery the block gate dropped, and replaying it on reconnect would let
     a worker execute what the gate stopped.
@@ -420,7 +493,16 @@ class SqlAlchemySignalRepository:
           .where(of_strategies)
           .where(Signal.createdAt >= since_dt)
           .where(
-            Signal.status.in_([SignalStatusEnum.PUBLISHED, SignalStatusEnum.QUEUED])
+            or_(
+              Signal.status == SignalStatusEnum.PUBLISHED,
+              and_(
+                Signal.status == SignalStatusEnum.QUEUED,
+                or_(
+                  Signal.last_attempt.is_(None),
+                  Signal.action.not_in(_ENTRY_ACTIONS),
+                ),
+              ),
+            )
           )
           .order_by(Signal.createdAt.asc())
         )

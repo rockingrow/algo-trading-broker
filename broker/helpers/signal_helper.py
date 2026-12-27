@@ -64,15 +64,14 @@ def is_entry_action(action: SignalActionEnum) -> bool:
 _STABLECOIN_QUOTES = ("USDT", "USDC", "FDUSD", "BUSD")
 
 
-def _bare_symbol(symbol: str) -> str:
+def bare_symbol(symbol: str) -> str:
+  """*symbol* without the exchange prefix, to compare two spellings of it."""
   return symbol.split(":")[-1].strip().upper().replace("/", "")
 
 
 def crypto_symbols(raw: str | None) -> frozenset[str]:
   """The ``crypto_allowed_symbol`` setting as something to compare against."""
-  return frozenset(
-    _bare_symbol(name) for name in (raw or "").split(",") if name.strip()
-  )
+  return frozenset(bare_symbol(name) for name in (raw or "").split(",") if name.strip())
 
 
 def is_crypto_symbol(symbol: str, listed: frozenset[str]) -> bool:
@@ -83,7 +82,7 @@ def is_crypto_symbol(symbol: str, listed: frozenset[str]) -> bool:
   crypto symbols (*listed*, from :func:`crypto_symbols`). The name has to match
   as it is: ``XAUUSDT`` on an exchange must not claim MT5's ``XAUUSD``.
   """
-  name = _bare_symbol(symbol)
+  name = bare_symbol(symbol)
   return name.endswith((".P", *_STABLECOIN_QUOTES)) or name in listed
 
 
