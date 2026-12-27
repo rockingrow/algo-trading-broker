@@ -50,8 +50,9 @@ API_KEY = "test-api-key"
 
 
 class FakeBroadcastRepo:
-  """The card service only asks who to send to; the opt-in endpoints are
-  covered against their own fake in ``test_telegram_endpoints.py``."""
+  """The card service only asks who to send to and who may keep a card; the
+  opt-in endpoints are covered against their own fake in
+  ``test_telegram_endpoints.py``, lost access in ``test_trade_card_access.py``."""
 
   def __init__(self, targets: list[str] | None = None):
     self._targets = targets or []
@@ -60,6 +61,9 @@ class FakeBroadcastRepo:
   async def list_broadcast_targets(self, account_id, market, gateway, platform=None):
     self.target_calls.append((account_id, market, gateway))
     return list(self._targets)
+
+  async def list_users_with_access(self, account_id, market, gateway, platform=None):
+    return {"111", "222", "999"}
 
 
 class FakeCardRepo:

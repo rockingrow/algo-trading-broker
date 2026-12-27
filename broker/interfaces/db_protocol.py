@@ -252,6 +252,15 @@ class TradeBroadcastRepository(Protocol):
     platform: BotPlatformTypeEnum = BotPlatformTypeEnum.TELEGRAM,
   ) -> list[str]: ...
 
+  # ``None`` means the lookup failed, which is not "nobody has access".
+  async def list_users_with_access(
+    self,
+    account_id: str,
+    market: MarketTypeEnum | None,
+    gateway: str | None,
+    platform: BotPlatformTypeEnum = BotPlatformTypeEnum.TELEGRAM,
+  ) -> set[str] | None: ...
+
 
 @runtime_checkable
 class BroadcastMessageRepository(Protocol):
