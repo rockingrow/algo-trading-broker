@@ -48,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The docs say that no worker is needed.** The broker is a complete signal
+  publisher to Telegram on its own, so a signal that no worker takes is a normal
+  outcome and not a delivery failure. Nothing in the broker changed.
 - **The Telegram message no longer waits for the workers.** A signal appears in
   the channel on the first attempt even when it could not be handed to NATS; it
   used to wait for a retry, and never appeared when every retry failed. The

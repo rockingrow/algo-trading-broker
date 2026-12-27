@@ -50,6 +50,10 @@ Both producers speak the same [`WebhookPayload`](api.md#post-secretwebhook); the
 
 QTE pins what it relies on in its own [`docs/broker-contract.md`](https://github.com/rockingrow/quant-trading-engine/blob/master/docs/broker-contract.md); this repo's schema stays the source of truth, so a field added here (e.g. `position.use_equity_sizing`) is what that page tracks.
 
+## Running without workers
+
+Workers are optional consumers. With none connected, the broker is still a complete signal publisher: it accepts and stores signals and broadcasts them on Telegram as usual, and the row ends as `PUBLISHED`. A signal that no worker takes is therefore a normal outcome, not a delivery failure, and nothing on the broadcast path waits for one. Such a cycle keeps the strategy's view, see [Telegram](telegram.md).
+
 ---
 
 ## Project Structure
