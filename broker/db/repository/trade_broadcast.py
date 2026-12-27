@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import literal, select, update
 
 from broker.db.models import (
   Account,
   AccountBotLink,
 )
 from broker.db.repository import _session
+from broker.db.repository._ownership import account_owns_trade
 from broker.logger import get_logger
 from broker.schemas.account_schema import MarketTypeEnum
 from broker.schemas.core import BotPlatformTypeEnum
@@ -191,29 +192,25 @@ class SqlAlchemyTradeBroadcastRepository:
     platform: BotPlatformTypeEnum = BotPlatformTypeEnum.TELEGRAM,
   ) -> list[str]:
     """Return the platform user ids that should receive a trade card for
-    the account identified by ``(account_id, market, gateway)``: those whose
-    link to a matching account has trade cards switched on.
-
-    Scoped by ``account_id`` + ``market`` + ``gateway`` (with a NULL-gateway
-    fallback, mirroring the trade/account upsert path) so a bare id reused
-    across gateways doesn't leak a completion to the wrong owner.
+    a trade reported as ``(account_id, market, gateway)``: those whose link to
+    the account that owns it (``account_owns_trade``) has trade cards switched
+    on. A trade nobody can be shown to own gets no new card.
     """
     try:
       async with _session.get_session() as session:
-        account_filters = [Account.account_id == account_id]
-        if market is not None:
-          account_filters.append(Account.market == market)
-        if gateway is not None:
-          account_filters.append(
-            or_(Account.gateway == gateway, Account.gateway.is_(None))
-          )
         result = await session.execute(
           select(AccountBotLink.platform_user_id)
           .join(Account, Account.id == AccountBotLink.account_id)
           .where(
             AccountBotLink.platform == platform,
             AccountBotLink.trade_cards_enabled.is_(True),
-            *account_filters,
+            account_owns_trade(
+              literal(account_id, Account.account_id.type),
+              literal(market, Account.market.type),
+              literal(gateway, Account.gateway.type),
+              platform=AccountBotLink.platform,
+              platform_user_id=AccountBotLink.platform_user_id,
+            ),
           )
         )
         # dict.fromkeys de-dupes while keeping order — a user linked to two

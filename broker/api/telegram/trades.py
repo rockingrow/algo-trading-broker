@@ -37,6 +37,7 @@ router = APIRouter()
   responses={**AUTH_RESPONSES, **NOT_LINKED_RESPONSE},
 )
 async def list_trades(
+  telegram_user_id: int,
   limit: int = Query(20, ge=1, le=100),
   offset: int = Query(0, ge=0),
   order: Literal["asc", "desc"] = Query("desc"),
@@ -53,9 +54,13 @@ async def list_trades(
       order_by=order_by,
       market=account.market,
       gateway=account.gateway,
+      telegram_user_id=telegram_user_id,
     ),
     trades_repo.count_by_account(
-      account.account_id, market=account.market, gateway=account.gateway
+      account.account_id,
+      market=account.market,
+      gateway=account.gateway,
+      telegram_user_id=telegram_user_id,
     ),
   )
   return TradeListResponse(
@@ -73,11 +78,15 @@ async def list_trades(
   responses={**AUTH_RESPONSES, **NOT_LINKED_RESPONSE},
 )
 async def list_open_positions(
+  telegram_user_id: int,
   account: Account = Depends(get_linked_account),
   trades_repo: TradeRepository = Depends(get_trade_repository),
 ) -> OpenPositionsResponse:
   trades = await trades_repo.list_open_by_account(
-    account.account_id, market=account.market, gateway=account.gateway
+    account.account_id,
+    market=account.market,
+    gateway=account.gateway,
+    telegram_user_id=telegram_user_id,
   )
   return OpenPositionsResponse(
     count=len(trades), data=[TradeResponse.model_validate(t) for t in trades]

@@ -423,6 +423,7 @@ class TradeRepository(Protocol):
     *,
     market: MarketTypeEnum | None = None,
     gateway: str | None = None,
+    telegram_user_id: int | None = None,
   ) -> list[Trade]: ...
 
   async def get_for_telegram_user(
@@ -438,6 +439,7 @@ class TradeRepository(Protocol):
     *,
     market: MarketTypeEnum | None = None,
     gateway: str | None = None,
+    telegram_user_id: int | None = None,
   ) -> int: ...
 
   async def list_open_by_account(
@@ -446,6 +448,7 @@ class TradeRepository(Protocol):
     *,
     market: MarketTypeEnum | None = None,
     gateway: str | None = None,
+    telegram_user_id: int | None = None,
   ) -> list[Trade]: ...
 
   async def list_open_strategies(

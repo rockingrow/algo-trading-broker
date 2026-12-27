@@ -129,14 +129,25 @@ class FakeTradeRepo:
     self._open_trades = open_trades if open_trades is not None else trades
 
   async def list_by_account(
-    self, account_id, *, limit, offset, order, order_by, market, gateway
+    self,
+    account_id,
+    *,
+    limit,
+    offset,
+    order,
+    order_by,
+    market,
+    gateway,
+    telegram_user_id,
   ):
     return self._trades
 
-  async def count_by_account(self, account_id, *, market, gateway):
+  async def count_by_account(self, account_id, *, market, gateway, telegram_user_id):
     return self._total
 
-  async def list_open_by_account(self, account_id, *, market, gateway):
+  async def list_open_by_account(
+    self, account_id, *, market, gateway, telegram_user_id
+  ):
     return self._open_trades
 
 
