@@ -308,9 +308,17 @@ def get_telegram_router() -> APIRouter:
   ) -> TradeListResponse:
     trades, total = await asyncio.gather(
       trades_repo.list_by_account(
-        account.account_id, limit=limit, offset=offset, order=order, order_by=order_by
+        account.account_id,
+        limit=limit,
+        offset=offset,
+        order=order,
+        order_by=order_by,
+        market=account.market,
+        gateway=account.gateway,
       ),
-      trades_repo.count_by_account(account.account_id),
+      trades_repo.count_by_account(
+        account.account_id, market=account.market, gateway=account.gateway
+      ),
     )
     return TradeListResponse(
       data=[TradeResponse.model_validate(t) for t in trades],
@@ -329,7 +337,9 @@ def get_telegram_router() -> APIRouter:
     account: Account = Depends(get_linked_account),
     trades_repo: TradeRepository = Depends(get_trade_repository),
   ) -> OpenPositionsResponse:
-    trades = await trades_repo.list_open_by_account(account.account_id)
+    trades = await trades_repo.list_open_by_account(
+      account.account_id, market=account.market, gateway=account.gateway
+    )
     return OpenPositionsResponse(
       count=len(trades), data=[TradeResponse.model_validate(t) for t in trades]
     )

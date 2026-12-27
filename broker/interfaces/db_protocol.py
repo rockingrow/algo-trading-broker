@@ -420,6 +420,9 @@ class TradeRepository(Protocol):
     offset: int,
     order: str = "desc",
     order_by: str = "updatedAt",
+    *,
+    market: MarketTypeEnum | None = None,
+    gateway: str | None = None,
   ) -> list[Trade]: ...
 
   async def get_for_telegram_user(
@@ -429,9 +432,21 @@ class TradeRepository(Protocol):
     platform: BotPlatformTypeEnum = BotPlatformTypeEnum.TELEGRAM,
   ) -> Trade | None: ...
 
-  async def count_by_account(self, account_id: str) -> int: ...
+  async def count_by_account(
+    self,
+    account_id: str,
+    *,
+    market: MarketTypeEnum | None = None,
+    gateway: str | None = None,
+  ) -> int: ...
 
-  async def list_open_by_account(self, account_id: str) -> list[Trade]: ...
+  async def list_open_by_account(
+    self,
+    account_id: str,
+    *,
+    market: MarketTypeEnum | None = None,
+    gateway: str | None = None,
+  ) -> list[Trade]: ...
 
   async def list_open_strategies(
     self, *, followed_only: bool = False

@@ -53,6 +53,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **A linked Telegram user only sees the trades of their own account.** Two
+  accounts on different markets or gateways can have the same account id, and
+  `/trades`, `/status` and the endpoints behind them (`GET
+  /v1/telegram/{telegram_user_id}/trades` and `/positions`) then showed each
+  owner the trades of both. They now match on market and gateway as well. A
+  trade stored without a gateway is still shown, unless another account with the
+  same id and market could own it. An account whose gateway was never recorded
+  still matches every gateway of its market. No database change is required.
 - **NATS can give everybody a login of their own, and workers get theirs from
   Telegram.** One `NATS_TOKEN` shared by the broker, QTE and every worker meant
   that a token leaked from one worker host could flatten every account, send
