@@ -135,9 +135,9 @@ The wait for that ack is capped at `WEBHOOK_ENQUEUE_TIMEOUT`: past it the respon
     "is_running": true,
     "is_scale_position": true,
     "scaling": {
-      "tp": 1925.0,
-      "sl": 1895.0,
-      "quantity": 0.05
+      "tp": 0.5,
+      "sl": 0.5,
+      "quantity": 0.5
     }
   },
   "indicators": {
@@ -246,9 +246,9 @@ To support this, the `position` block carries two sets of exit levels:
 | `use_equity_sizing` | `true` when the worker should size the position off account **equity** (balance + floating P/L) instead of the plain balance. Optional — omitted (or `null`) leaves the worker's own default in place. Forwarded as-is on the NATS `SIGNAL` payload. |
 | `is_scale_position` | `true` when a sub-strategy wants to **scale into** an existing open position rather than open a new one. |
 | `scale_strategy` | Name of the sub-strategy that triggered the scale-in (e.g. `LOW_RR_TIER`). Lets workers apply sub-strategy-specific position sizing or risk rules. |
-| `scaling.tp`, `scaling.sl`, `scaling.quantity` | **Override** levels and size for the scale-in leg. These replace `tp1`/`sl`/`quantity` for the additional entry — they are forwarded on the NATS `SIGNAL` payload only when `is_scale_position` is `true`. |
+| `scaling.tp`, `scaling.sl`, `scaling.quantity` | **Multipliers** the scale-in leg was built with (`0.5` = half the distance or size), never price levels or lots. The sender has already applied them, so `tp1`/`tp2`/`sl`/`quantity` in the same payload are final and a worker trades them as sent. The one exception is a worker that sizes entries from risk itself: it multiplies its own volume by `scaling.quantity`. Forwarded on the NATS `SIGNAL` payload only when `is_scale_position` is `true`. |
 
-**Example flow:** the main strategy fires a `LONG` signal with `tp1=1950, sl=1890`. At the same bar, the embedded `LOW_RR_TIER` sub-strategy decides to add to the position with a tighter target (`tp=1925`) and smaller size (`quantity=0.05`). The webhook sets `is_scale_position=true`, `scale_strategy="LOW_RR_TIER"`, and populates the `scaling` block accordingly. Workers that receive the signal can read `scale_strategy` to decide whether to apply the scale-in and by how much.
+**Example flow:** a full-size `LONG` at `1900` would carry `tp1=1950, sl=1890, quantity=0.1`. The embedded `LOW_RR_TIER` sub-strategy adds to the position with half of each: the webhook sends `tp1=1925, sl=1895, quantity=0.05`, sets `is_scale_position=true` and `scale_strategy="LOW_RR_TIER"`, and states `scaling={"tp": 0.5, "sl": 0.5, "quantity": 0.5}`.
 
 ---
 
