@@ -168,8 +168,14 @@ async def test_a_dropped_connection_is_left_to_nats_py(server, client, refused):
   assert client._recovery.recovering is False
 
 
-async def test_each_outage_is_logged_as_an_error_once(server, client, caplog):
-  """ERROR records are forwarded to Telegram, and nats-py reports every attempt."""
+async def test_each_error_of_an_outage_is_logged_as_an_error_once(
+  server, client, caplog
+):
+  """ERROR records are forwarded to Telegram, and nats-py reports every attempt.
+
+  The refusal counts apart from the drop before it: without it the operator only
+  learns that the connection is gone, not that waiting will not bring it back.
+  """
 
   def errors(level):
     return [r for r in caplog.records if r.levelname == level and "error" in r.message]
@@ -183,13 +189,14 @@ async def test_each_outage_is_logged_as_an_error_once(server, client, caplog):
       await until(lambda: len(errors("WARNING")) >= warnings + 2)
       server.refuse_with = None
       await until(lambda: client._notifier.titles.count("NATS Reconnected") == outage)
-      assert len(errors("ERROR")) == outage
+      assert len(errors("ERROR")) == 2 * outage
+      assert "uthorization" in errors("ERROR")[-1].message
 
     # A problem on a working connection is no outage, however often it occurs.
     for _ in range(2):
       server.send_error('Permissions Violation for Publish to "x"')
     await client.nc.flush(timeout=1)
-  assert len(errors("ERROR")) == 4
+  assert len(errors("ERROR")) == 6
 
 
 async def test_a_server_that_accepts_and_closes_again_is_one_outage(server, client):

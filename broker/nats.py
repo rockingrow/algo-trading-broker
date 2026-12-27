@@ -170,7 +170,8 @@ class NatsClient:
     self._js: Optional[JetStreamContext] = None
     self._notifier: Optional[Notifier] = notifier
     self._closing = False
-    self._outage_logged = False
+    # Errors of the current outage that were logged at ERROR.
+    self._outage_errors: set[str] = set()
     self._new_client_hooks: list[Callable[[], Awaitable[None]]] = []
     self._recovery = ConnectionRecovery(
       loss=self._loss,
@@ -251,7 +252,7 @@ class NatsClient:
       await self._nc.close()
       self._nc = None
       raise
-    self._outage_logged = False
+    self._outage_errors.clear()
     self._recovery.start()
 
   async def _open(self, timeout: float | None = None) -> NATSClient:
@@ -425,7 +426,7 @@ class NatsClient:
 
   async def _on_reconnected(self) -> None:
     log.info("NATS reconnected to %s", settings.nats_url)
-    self._outage_logged = False
+    self._outage_errors.clear()
     if not self._recovery.recovering:
       await self._announce_reconnected()
 
@@ -435,7 +436,7 @@ class NatsClient:
       # reconnecting it, and ``_on_reconnected`` tells the operator when it has.
       log.warning("NATS client replaced, but it is reconnecting")
       return
-    self._outage_logged = False
+    self._outage_errors.clear()
     await self._announce_reconnected()
 
   async def _announce_reconnected(self) -> None:
@@ -463,13 +464,16 @@ class NatsClient:
 
   async def _on_error(self, exc: Exception) -> None:
     # Every failed attempt to connect reports here, and an ERROR is forwarded to
-    # Telegram, so an outage gets one. A recovery has an alarm of its own. The
-    # error that ends a connection arrives while it still counts as connected.
+    # Telegram, so an outage gets each distinct one once: the first is only the
+    # lost connection, and a login refused after it is what somebody has to fix. A
+    # recovery has an alarm of its own. The error that ends a connection arrives
+    # while it still counts as connected.
     lost = not self.is_connected or isinstance(exc, (UnexpectedEOF, ConnectionError))
-    if self._recovery.recovering or (lost and self._outage_logged):
+    if self._recovery.recovering or (lost and repr(exc) in self._outage_errors):
       log.warning("NATS error: %r", exc)
       return
-    self._outage_logged = lost
+    if lost:
+      self._outage_errors.add(repr(exc))
     log.error("NATS error: %r", exc)
 
 
