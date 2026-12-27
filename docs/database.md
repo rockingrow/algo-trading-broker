@@ -19,10 +19,10 @@
 | `risk_percent` | Numeric(10,4) | Risk percentage for position sizing |
 | `is_scale_position` | Boolean | Whether this signal scales into an existing position |
 | `scale_strategy` | String(50) (Nullable) | Scale-in strategy name (e.g. `add_on_pullback`) |
-| `status` | Enum | Delivery state: `QUEUED` on insert, `PUBLISHED` after a successful fan-out, `FAILED` once every attempt has been exhausted — or at once when the payload cannot be parsed into a `TradingSignal` — and `REJECTED` for a signal the broker decided not to deliver at all (a strategy named after a system subject, a stale entry, or a close whose cycle's entry was itself rejected; see [the rejection gates](nats.md#jetstream-signal-pipeline)). Both terminal states are excluded from the reconnect replay, and a `REJECTED` row carries `attempts = 0` so the retry job never picks it up |
+| `status` | Enum | Delivery state: `QUEUED` on insert, `PUBLISHED` once the NATS server has the signal, `FAILED` once every attempt has been exhausted — or at once when the payload cannot be parsed into a `TradingSignal`, or when an entry may no longer be sent again (blocked, too old, or an exit of its cycle came first) — and `REJECTED` for a signal the broker decided not to deliver at all (a strategy named after a system subject, a stale entry, or a close whose cycle's entry was itself rejected; see [the rejection gates](nats.md#jetstream-signal-pipeline)). Both terminal states are excluded from the reconnect replay, and a `REJECTED` row carries `attempts = 0` so the retry job never picks it up |
 | `attempts` | Integer | Remaining fan-out attempts (seeded from `settings.signal.MAX_ATTEMPTS`, default `3`). Decremented on failure; `0` marks the row `FAILED`. |
 | `last_attempt` | DateTime (Nullable) | Timestamp of the most recent fan-out attempt (`NULL` before the first attempt). Drives the retry job's minimum-gap filter. |
-| `broadcast_at` | DateTime (Nullable) | When this signal's line was written onto its broadcast cycle. The two halves of a fan-out settle separately — the publish to the workers cannot be taken back, the cycle write can fail on its own — so `status = PUBLISHED` with `NULL` here means "the workers have it, the cycle record is still owed". That is the one state a redelivery resumes, and it retries the cycle write alone rather than publishing again. Backfilled for rows that were already `PUBLISHED` when the column appeared. |
+| `broadcast_at` | DateTime (Nullable) | When this signal's line was written onto its broadcast cycle. The two halves of a fan-out settle separately — the publish to the workers cannot be taken back, the cycle write can fail on its own — so `status = PUBLISHED` with `NULL` here means "the NATS server has it, the cycle record is still owed". That is the one state a redelivery resumes, and it retries the cycle write alone rather than publishing again. Also set on a row that is still `QUEUED`: the cycle write does not wait for the publish. Backfilled for rows that were already `PUBLISHED` when the column appeared. |
 | `delivery_key` | String(128) (Nullable, unique) | Identity of the JetStream message the row was persisted from (`seq:<stream>:<sequence>@<stored-at>` — unchanged by a redelivery; a producer-chosen `Nats-Msg-Id` is not used, since JetStream only de-duplicates it inside its window). A redelivery of the same message finds this row instead of creating a second `signal_id`. `NULL` on rows that predate the column. |
 | `idempotency_key` | String(64) (Nullable, unique) | Identity of the *alert* rather than of its delivery: SHA-256 over the payload with `token` excluded and object keys sorted. `delivery_key` above only recognises the same stored JetStream message coming back; this recognises one alert arriving as two separate messages (a producer re-publishing to `SIGNALS.<strategy>`, a replayed request), which otherwise minted two `signal_id` values and so opened two positions. Looked up on every delivery. `NULL` on rows that predate the column, which an equality lookup never matches. |
 | `indicators` | JSONB (Nullable) | Full technical indicator snapshot |
@@ -224,6 +224,18 @@ Every `TRADE` event, after the `trades` upsert, goes to `TradeCardService`:
 3. **Terminal status** — the card is edited one last time and its buttons are
    dropped, since there is nothing left to act on. That final state *is* the
    completed-trade notification.
+
+**Losing access** ends a card early. On every `TRADE` event the broker checks
+which of the chats holding a card may still see the trade, by the same rule as
+`/trades` and the card's buttons (`account_owns_trade`). Where the answer is no
+— the user unlinked, the token was rotated, or the trade turned out to be
+another owner's — the card's text becomes "This trade is no longer available.",
+its buttons go, and the row is deleted. An edit Telegram did not accept is tried
+again on the next event, or twice more after short pauses when the trade has
+just ended and no event will follow. A card that already shows a terminal status
+is left as it is. `/unsubscribe` is not a loss of access: the card keeps updating.
+A failed check is also tried twice more; if it still fails, no card is edited or
+deleted, and the next event tries again.
 
 Nothing Telegram-shaped happens on the `TRADE` path. nats-py awaits the
 consumer's callback before pulling the next message, so `handle_event` only

@@ -226,6 +226,7 @@ async def lifespan(app: FastAPI):
         service=signal_service,
         signal_repository=signal_repo,
         interval_seconds=settings.signal.RETRY_INTERVAL_SECONDS,
+        connection=nats_client,
       ),
     ]
     if workers is not None:

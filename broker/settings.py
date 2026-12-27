@@ -286,7 +286,8 @@ class SignalSettings(BaseSettings):
   # or stamped further in the future than this, which only a wrong producer
   # clock explains — is dropped before it is persisted: an entry that late is
   # priced for a market that has moved on. Closes are never gated. ``0`` turns
-  # the gate off.
+  # the gate off. An entry sent again after a failed publish is held to the same
+  # limit, whichever path it came by.
   MAX_AGE_SECONDS: float = Field(default=60.0, ge=0)
   # Whether that limit also covers alerts delivered through
   # ``POST /secret/webhook``. Off by default: the limit was introduced for

@@ -11,6 +11,8 @@ from broker.nats import BROKER_CLIENT_NAME, NatsClient
 class FakeConnection:
   def __init__(self):
     self.closed = False
+    self.is_closed = False
+    self.is_connected = False
 
   async def close(self):
     self.closed = True
@@ -23,9 +25,9 @@ def fake_connect(monkeypatch):
 
   async def connect(**options):
     calls.append(options)
-    return connection
 
-  monkeypatch.setattr(nats_module.nats_lib, "connect", connect)
+  connection.connect = connect
+  monkeypatch.setattr(nats_module, "NATSClient", lambda: connection)
   return calls, connection
 
 

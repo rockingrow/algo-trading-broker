@@ -166,6 +166,12 @@ trade rather than on whichever account is active.
 A card that was already posted keeps updating even after you `/unsubscribe`;
 the opt-in only decides whether *new* trades get one.
 
+Losing access to the account is different. After `/unlink` or an
+`/admin_rotate`, the next report on a trade that is still open replaces its card
+with "This trade is no longer available." and removes the buttons. Linking the
+account again does not bring that card back. Cards of finished trades stay as
+they are.
+
 > ⚠️ `PREVENT`/`ALLOW` publish a `BLOCK_SIGNAL`/`ALLOW_SIGNAL` admin command
 > over NATS (via the broker). The **worker** must be updated to honor it —
 > worker code lives outside this repo.

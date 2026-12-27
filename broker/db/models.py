@@ -896,7 +896,8 @@ class TradeNotification(Base):
   the same id as the user), as text for the same reason ``AccountBotLink``
   stores ids as text. Rows are deleted with their trade, and dropped
   individually when Telegram reports the message as permanently unreachable
-  (user deleted it, or blocked the bot).
+  (user deleted it, or blocked the bot) or the recipient may no longer see the
+  trade.
   """
 
   __tablename__ = "trade_notifications"

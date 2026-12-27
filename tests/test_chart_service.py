@@ -61,6 +61,7 @@ from broker.services.notification_service import (
   SendOutcome,
   SendResult,
 )
+from tests.fake_nats_server import NewClientHooks
 from tests.test_broadcast_service import (
   FakeBroadcastRepository,
   FakeListener,
@@ -272,6 +273,11 @@ class FakeNC:
     return SimpleNamespace(unsubscribe=_unsubscribe)
 
 
+class FakeConn(NewClientHooks):
+  def __init__(self):
+    self.nc = FakeNC()
+
+
 class FakeAttacher:
   def set_chart_retry(self, callback):
     self.retry = callback
@@ -289,7 +295,7 @@ def _consumer(tmp_path, attacher, **keywords):
   return PositionChartConsumer(
     attacher=attacher,
     store=ChartStore(tmp_path),
-    connection=SimpleNamespace(nc=FakeNC()),
+    connection=FakeConn(),
     retry_delays=(0.01,),
     retry_seconds=keywords.pop("retry_seconds", 5.0),
   )

@@ -5,6 +5,7 @@ import pytest
 from broker.schemas.trade_event_schema import PositionEvent
 from broker.services.broadcast_service import BroadcastRecordError
 from broker.services.nats_service import TradeEventConsumer, TradeOutcome
+from tests.fake_nats_server import NewClientHooks
 
 
 class FakeTradeRepo:
@@ -196,7 +197,7 @@ class FakeJetStream:
     return self._sub
 
 
-class FakeConn:
+class FakeConn(NewClientHooks):
   def __init__(self):
     self.js = FakeJetStream()
 
@@ -312,6 +313,11 @@ class BrokenJetStream:
     raise NotFoundError()
 
 
+class TimingOutJetStream:
+  async def pull_subscribe(self, **kwargs):
+    raise TimeoutError("no answer")
+
+
 class CoreNC:
   def __init__(self):
     self.subscribed: list[str] = []
@@ -322,7 +328,7 @@ class CoreNC:
     return self.sub
 
 
-class ConnWithoutStream:
+class ConnWithoutStream(NewClientHooks):
   def __init__(self):
     self.js = BrokenJetStream()
     self.nc = CoreNC()
@@ -334,5 +340,38 @@ async def test_start_falls_back_to_core_nats_when_the_stream_is_unusable():
   # The broker must still start: TRADE durability is not a precondition.
   await consumer.start()
   assert conn.nc.subscribed == ["TRADE"]
+  # And it listens again on a client that replaces this one.
+  (subscribe_again,) = conn.hooks
+  await subscribe_again()
+  assert conn.nc.subscribed == ["TRADE", "TRADE"]
   await consumer.stop()
   assert conn.nc.sub.unsubscribed is True
+  assert conn.hooks == ()
+
+
+async def test_a_stream_refused_on_a_new_client_does_not_keep_the_broker_offline():
+  """The rebuild is repeated when a hook fails, so this one must not fail over
+  TRADE alone: signals would not get through either."""
+  conn = FakeConn()
+  conn.nc, working = CoreNC(), conn.js
+  consumer = TradeEventConsumer(trade_repository=FakeTradeRepo(), connection=conn)
+  await consumer.start()
+  (subscribe_again,) = conn.hooks
+
+  conn.js = BrokenJetStream()
+  await subscribe_again()
+  assert conn.nc.subscribed == ["TRADE"]
+
+  # The next new client tries the stream first, and core is not needed.
+  conn.js = working
+  await subscribe_again()
+  assert conn.nc.subscribed == ["TRADE"] and consumer._core_sub is None
+
+  # No answer is a problem of the connection: that rebuild has to be repeated,
+  # or one slow moment would cost the reports their durability.
+  conn.js = TimingOutJetStream()
+  with pytest.raises(TimeoutError):
+    await subscribe_again()
+  assert conn.nc.subscribed == ["TRADE"]
+  await consumer.stop()
+  assert conn.hooks == ()

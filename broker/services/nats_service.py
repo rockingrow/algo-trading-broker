@@ -101,6 +101,7 @@ if TYPE_CHECKING:
 
 from nats.aio.subscription import Subscription
 from nats.js import api
+from nats.js.errors import APIError
 from pydantic import ValidationError
 
 from broker.constants import (
@@ -248,6 +249,11 @@ def parse_strategy_magic_map(raw: Optional[str]) -> dict[str, int]:
 # forever.
 TRADE_MAX_DELIVERIES = 720
 
+# Longest a signal waits for the NATS server to confirm it has been received.
+# The server answers in milliseconds, and signals are handled one at a time, so
+# this is what one signal can cost the next when the connection has gone quiet.
+SIGNAL_CONFIRM_TIMEOUT_SECONDS = 2.0
+
 
 class TradeOutcome(Enum):
   """What happened to one TRADE report — decides ack, NAK or term."""
@@ -308,18 +314,40 @@ class TradeEventConsumer(JetStreamPullWorker):
     try:
       await super().start()
     except Exception as exc:
-      log.error(
-        "%s stream unavailable (%s) — consuming %s over core NATS; "
-        "reports that fail to persist will be lost",
-        self.STREAM,
-        exc,
-        self.REPORT_SUBJECT,
-      )
-      self._core_sub = await self._conn.nc.subscribe(
-        self.REPORT_SUBJECT, cb=self.handle_subject_trade
-      )
+      self._log_core_fallback(exc)
+      await self._subscribe_core()
+      self._conn.on_new_client(self._subscribe_core)
+
+  async def _resubscribe(self) -> None:
+    """The same choice on a new client, or one stream would keep the broker off.
+
+    Only a refusal counts here. No answer at all is a problem of the connection,
+    which is rebuilt; falling back over it would cost the reports their
+    durability until the next restart.
+    """
+    self._core_sub = None
+    try:
+      await super()._resubscribe()
+    except APIError as exc:
+      self._log_core_fallback(exc)
+      await self._subscribe_core()
+
+  def _log_core_fallback(self, exc: Exception) -> None:
+    log.error(
+      "%s stream unavailable (%s) — consuming %s over core NATS; "
+      "reports that fail to persist will be lost",
+      self.STREAM,
+      exc,
+      self.REPORT_SUBJECT,
+    )
+
+  async def _subscribe_core(self) -> None:
+    self._core_sub = await self._conn.nc.subscribe(
+      self.REPORT_SUBJECT, cb=self.handle_subject_trade
+    )
 
   async def stop(self) -> None:
+    self._conn.off_new_client(self._subscribe_core)
     if self._core_sub is not None:
       try:
         await self._core_sub.unsubscribe()
@@ -535,6 +563,10 @@ class SystemEventConsumer:
 
   async def start(self) -> None:
     """Subscribe to the SYSTEM subject using the shared NATS connection."""
+    await self._subscribe()
+    self._conn.on_new_client(self._subscribe)
+
+  async def _subscribe(self) -> None:
     self._sub = await self._conn.nc.subscribe(
       self.SUBJECT.value, cb=self.handle_subject_system
     )
@@ -549,6 +581,7 @@ class SystemEventConsumer:
 
   async def stop(self) -> None:
     """Unsubscribe from the SYSTEM subject and the workers' own."""
+    self._conn.off_new_client(self._subscribe)
     for subscription in (self._sub, self._worker_sub):
       if subscription is None:
         continue
@@ -1086,21 +1119,53 @@ class NatsPublisher:
     With the shared token that is a broadcast on the strategy's own subject. A
     worker with a login is not told which strategies exist: the broker sends it
     its signals one by one.
+
+    A signal nobody is to receive is normal, not a failure: the broker also runs
+    as a signal channel with no worker. It needs no connection either.
     """
     if self._workers is None:
-      await self._conn.nc.publish(strategy, payload)
+      await self._send_confirmed([strategy], payload)
       return "broadcast"
     logins = await self._workers.signal_recipients(strategy, action, symbol)
-    for login in logins:
-      await self._conn.nc.publish(worker_subject(login, WORKER_SIGNAL_KIND), payload)
     if not logins:
-      log.warning(
+      log.info(
         "No worker is to receive %s %s on %s — signal sent to nobody",
         strategy,
         action,
         symbol,
       )
-    return ",".join(logins) or "nobody"
+      return "nobody"
+    await self._send_confirmed(
+      [worker_subject(login, WORKER_SIGNAL_KIND) for login in logins], payload
+    )
+    return ",".join(logins)
+
+  async def _send_confirmed(self, subjects: list[str], payload: bytes) -> None:
+    """Publish *payload* on *subjects* and return once the server has it.
+
+    Raises when that cannot be confirmed. Without this, a publish made while the
+    client is reconnecting returns normally and waits in nats-py's memory, and
+    the signal is recorded as ``PUBLISHED`` although nobody was sent it.
+
+    It confirms the server, not the workers: core NATS never says who listened.
+
+    The connection is compared before and after because ``flush`` alone is not
+    proof. It returns normally, having sent nothing, when the connection is down,
+    and after a reconnect it vouches for the new connection only.
+
+    A failure does not mean that nothing arrived — the answer may be what was
+    lost. Sending again is safe because the retry carries the same ``signal_id``,
+    which a worker does not execute twice.
+    """
+    if not self._conn.is_connected:
+      raise ConnectionError("NATS connection is not established")
+    client = self._conn.nc
+    reconnects = client.stats["reconnects"]
+    for subject in subjects:
+      await client.publish(subject, payload)
+    await client.flush(timeout=SIGNAL_CONFIRM_TIMEOUT_SECONDS)
+    if not client.is_connected or client.stats["reconnects"] != reconnects:
+      raise ConnectionError("NATS connection was lost while the signal was sent")
 
   async def publish_webhook_event(
     self,

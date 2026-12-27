@@ -6,6 +6,9 @@ from broker.schemas.core import SignalStatusEnum
 from broker.services.signal_retry_job import SignalRetryJob
 
 
+CONNECTED = SimpleNamespace(is_connected=True)
+
+
 class FakeSignalRepo:
   def __init__(self, rows: list[SimpleNamespace] | None = None):
     self.rows = list(rows or [])
@@ -61,6 +64,7 @@ async def test_tick_forwards_each_retryable_row_to_service():
     service=service,  # type: ignore[arg-type]
     signal_repository=repo,
     interval_seconds=15,
+    connection=CONNECTED,  # type: ignore[arg-type]
   )
   await job._tick_once()
 
@@ -74,9 +78,58 @@ async def test_tick_is_a_noop_when_nothing_is_retryable():
     service=service,  # type: ignore[arg-type]
     signal_repository=FakeSignalRepo(rows=[]),
     interval_seconds=15,
+    connection=CONNECTED,  # type: ignore[arg-type]
   )
   await job._tick_once()
   assert service.retried == []
+
+
+async def test_a_tick_is_skipped_while_nats_is_down():
+  """An attempt that cannot succeed is not spent: a FLAT has only a few, and
+  would be out of them before the server is back."""
+  row = _row("11111111-1111-1111-1111-111111111111")
+  repo = FakeSignalRepo(rows=[row])
+  service = FakeService()
+  connection = SimpleNamespace(is_connected=False)
+  job = SignalRetryJob(
+    service=service,  # type: ignore[arg-type]
+    signal_repository=repo,
+    interval_seconds=15,
+    connection=connection,  # type: ignore[arg-type]
+  )
+
+  await job._tick_once()
+  assert repo.calls == [] and service.retried == []
+
+  connection.is_connected = True
+  await job._tick_once()
+  assert service.retried == [str(row.id)]
+
+
+async def test_a_connection_lost_during_a_tick_ends_it():
+  """The rows not reached yet keep their attempts."""
+  rows = [
+    _row("11111111-1111-1111-1111-111111111111"),
+    _row("22222222-2222-2222-2222-222222222222"),
+  ]
+  connection = SimpleNamespace(is_connected=True)
+
+  class DropsAfterOne(FakeService):
+    async def retry_signal(self, signal_id):
+      connection.is_connected = False
+      return await super().retry_signal(signal_id)
+
+  service = DropsAfterOne()
+  job = SignalRetryJob(
+    service=service,  # type: ignore[arg-type]
+    signal_repository=FakeSignalRepo(rows=rows),
+    interval_seconds=15,
+    connection=connection,  # type: ignore[arg-type]
+  )
+
+  await job._tick_once()
+
+  assert service.retried == [str(rows[0].id)]
 
 
 async def test_one_bad_row_does_not_break_the_batch():
@@ -102,6 +155,7 @@ async def test_one_bad_row_does_not_break_the_batch():
     service=service,  # type: ignore[arg-type]
     signal_repository=FakeSignalRepo(rows=rows),
     interval_seconds=15,
+    connection=CONNECTED,  # type: ignore[arg-type]
   )
   await job._tick_once()
   # The first row raised; the second one still got processed.
@@ -116,6 +170,7 @@ async def test_start_stop_runs_the_loop_and_exits_cleanly():
     service=service,  # type: ignore[arg-type]
     signal_repository=repo,
     interval_seconds=1,
+    connection=CONNECTED,  # type: ignore[arg-type]
   )
   await job.start()
   # Give the loop a chance to run at least one tick.

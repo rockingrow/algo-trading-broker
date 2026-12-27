@@ -122,10 +122,17 @@ async def test_flat_sample_is_exactly_what_the_publisher_sends():
   published = []
 
   class Connection:
+    is_connected = True
+    stats = {"reconnects": 0}
+
     async def publish(self, _subject, payload):
       published.append(json.loads(payload))
 
+    async def flush(self, timeout):
+      pass
+
   class Client:
+    is_connected = True
     nc = Connection()
 
   document = _load(FLAT)

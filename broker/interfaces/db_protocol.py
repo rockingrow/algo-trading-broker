@@ -80,6 +80,12 @@ class SignalRepository(Protocol):
     self, *, strategy: str, signal_uxid: str | None
   ) -> bool: ...
 
+  async def cycle_exited_since(
+    self, *, strategy: str, signal_uxid: str, symbol: str, since: datetime
+  ) -> bool: ...
+
+  async def list_owed_exits(self, strategy: str) -> list[Signal]: ...
+
   async def get_by_delivery_key(self, delivery_key: str) -> Signal | None: ...
 
   async def get_by_idempotency_key(self, idempotency_key: str) -> Signal | None: ...
@@ -245,6 +251,15 @@ class TradeBroadcastRepository(Protocol):
     gateway: str | None,
     platform: BotPlatformTypeEnum = BotPlatformTypeEnum.TELEGRAM,
   ) -> list[str]: ...
+
+  # ``None`` means the lookup failed, which is not "nobody has access".
+  async def list_users_with_access(
+    self,
+    account_id: str,
+    market: MarketTypeEnum | None,
+    gateway: str | None,
+    platform: BotPlatformTypeEnum = BotPlatformTypeEnum.TELEGRAM,
+  ) -> set[str] | None: ...
 
 
 @runtime_checkable
