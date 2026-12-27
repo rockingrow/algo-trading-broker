@@ -351,9 +351,8 @@ class PositionChartConsumer:
     if not settings.chart.ENABLED:
       log.info("Position charts are off (CHART_ENABLED=false)")
       return
-    self._sub = await self._conn.nc.subscribe(
-      CHART_SUBJECT_FILTER, cb=self.handle_chart
-    )
+    await self._subscribe()
+    self._conn.on_new_client(self._subscribe)
     self._attacher.set_chart_retry(self.schedule)
     log.info(
       "NATS chart listener subscribed to '%s' (stored in %s)",
@@ -361,7 +360,13 @@ class PositionChartConsumer:
       self._store.root,
     )
 
+  async def _subscribe(self) -> None:
+    self._sub = await self._conn.nc.subscribe(
+      CHART_SUBJECT_FILTER, cb=self.handle_chart
+    )
+
   async def stop(self) -> None:
+    self._conn.off_new_client(self._subscribe)
     self._attacher.set_chart_retry(None)
     if self._sub is not None:
       try:

@@ -709,6 +709,26 @@ def format_rejected_signal_message(payload: WebhookPayload, *, reason: str) -> s
   )
 
 
+def format_abandoned_entry_message(payload: WebhookPayload, *, reason: str) -> str:
+  """Operator-channel line for an entry the broker stopped trying to send.
+
+  Unlike a rejection, an earlier attempt was made and its outcome is unknown: a
+  publish that timed out may still have arrived. The message says so instead of
+  promising that no worker has the entry.
+  """
+  position = payload.position
+  return (
+    f"{em.BLOCKED} <b>Broker entry not sent again</b>\n"
+    f"Strategy: <code>{payload.strategy}</code>\n"
+    f"Symbol: <b>{payload.symbol}</b> ({format_timeframe(payload.timeframe)})\n"
+    f"Action: <b>{_enum_value(position.action)}</b>\n"
+    f"Cycle: <code>{payload.signal_uxid}</code>\n"
+    f"Reason: {reason}\n"
+    f"An earlier attempt was not confirmed, so check the workers; the signal is "
+    f"stored as <code>FAILED</code>."
+  )
+
+
 def format_demo_signal_message(payload: WebhookPayload) -> str:
   """Operator-channel line for a drill that arrived on the demo subject.
 

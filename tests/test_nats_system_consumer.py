@@ -12,6 +12,7 @@ from broker.constants import (
 from broker.schemas.account_schema import MarketTypeEnum
 from broker.schemas.publisher_schema import PublishTopicEnum
 from broker.services.nats_service import SystemEventConsumer
+from tests.fake_nats_server import NewClientHooks
 
 
 class FakeAccountRepo:
@@ -1005,7 +1006,7 @@ class FakeConnNC:
     return self._sub
 
 
-class FakeConn:
+class FakeConn(NewClientHooks):
   def __init__(self):
     self.nc = FakeConnNC()
 

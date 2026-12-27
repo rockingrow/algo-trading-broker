@@ -19,6 +19,11 @@ fan-out still in flight, or one interrupted before it recorded anything).
 Picking those up would let this job re-run a fan-out the ``SignalWorker`` is
 still performing and send the Telegram notification twice; a first attempt
 that crashed before recording is replayed by JetStream redelivery instead.
+
+A tick does nothing while NATS is down. An attempt that cannot succeed would
+still be spent, and a FLAT would run out of them within a minute's outage and
+never be sent; left alone, it goes out on the first tick after the reconnect.
+A connection lost during a tick ends it for the same reason.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ from typing import Optional
 
 from broker.interfaces import SignalRepository
 from broker.logger import get_logger
+from broker.nats import NatsClient, nats_client
 from broker.services.signal_processing_service import SignalProcessingService
 
 log = get_logger(__name__)
@@ -42,10 +48,12 @@ class SignalRetryJob:
     service: SignalProcessingService,
     signal_repository: SignalRepository,
     interval_seconds: int,
+    connection: NatsClient | None = None,
   ) -> None:
     self._service = service
     self._signals = signal_repository
     self._interval = interval_seconds
+    self._conn = connection or nats_client
     self._task: Optional[asyncio.Task] = None
     self._stop = asyncio.Event()
 
@@ -83,11 +91,17 @@ class SignalRetryJob:
 
   async def _tick_once(self) -> None:
     """One poll cycle. Public-ish so tests can drive it deterministically."""
+    if not self._conn.is_connected:
+      log.debug("Signal retry tick skipped: NATS is not connected")
+      return
     rows = await self._signals.list_retryable(self._interval)
     if not rows:
       return
     log.info("Signal retry tick: %d row(s) to re-fire", len(rows))
     for row in rows:
+      if not self._conn.is_connected:
+        log.info("Signal retry tick ended early: NATS connection lost")
+        return
       try:
         await self._service.retry_signal(str(row.id))
       except Exception as exc:

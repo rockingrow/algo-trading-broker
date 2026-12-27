@@ -2,7 +2,10 @@
 broker/nats.py — Core NATS connection manager and module-level singleton.
 
 Owns the raw NATSClient lifecycle: connect, drain, close, and the
-disconnected/reconnected/error callbacks. It depends only on the ``Notifier``
+disconnected/reconnected/error callbacks. A client nats-py has closed for good is
+replaced by a new one (``broker/nats_recovery.py``). It carries none of the old
+one's subscriptions, so whoever holds one registers with ``on_new_client`` to
+subscribe again. The module depends only on the ``Notifier``
 abstraction for lifecycle alerts (injected via ``set_notifier``), not on any
 concrete channel. Domain logic (publish, subscribe) lives in
 ``broker/services/nats_service.py``.
@@ -10,10 +13,13 @@ concrete channel. Domain logic (publish, subscribe) lives in
 
 from __future__ import annotations
 
+import asyncio
+import html
+from collections.abc import Awaitable, Callable
 from typing import Optional
 
-import nats as nats_lib
 from nats.aio.client import Client as NATSClient
+from nats.errors import UnexpectedEOF
 from nats.js import JetStreamContext
 from nats.js.api import RetentionPolicy, StorageType, StreamConfig
 from nats.js.errors import BadRequestError
@@ -21,6 +27,7 @@ from nats.js.errors import BadRequestError
 from broker.helpers import emoji_constants as em
 from broker.interfaces import Notifier
 from broker.logger import get_logger
+from broker.nats_recovery import ALARM_AFTER_SECONDS, ConnectionRecovery
 from broker.schemas.publisher_schema import PublishTopicEnum
 from broker.settings import settings
 
@@ -146,6 +153,10 @@ def is_reserved_subject(subject: str) -> bool:
 # always spelled out here.
 JETSTREAM_DUPLICATE_WINDOW_SECONDS = 120.0
 
+# How long one attempt to replace a closed client may take. nats-py would keep
+# trying on its own for ever, and neither the backoff nor the alarm would run.
+REBUILD_CONNECT_TIMEOUT_SECONDS = 10.0
+
 
 class NatsClient:
   """Manages the NATS connection and its lifecycle callbacks."""
@@ -158,6 +169,15 @@ class NatsClient:
     self._nc: Optional[NATSClient] = None
     self._js: Optional[JetStreamContext] = None
     self._notifier: Optional[Notifier] = notifier
+    self._closing = False
+    self._outage_logged = False
+    self._new_client_hooks: list[Callable[[], Awaitable[None]]] = []
+    self._recovery = ConnectionRecovery(
+      loss=self._loss,
+      rebuild=self._rebuild,
+      on_recovered=self._on_recovered,
+      on_overdue=self._on_recovery_overdue,
+    )
 
   @property
   def nc(self) -> NATSClient:
@@ -201,8 +221,41 @@ class NatsClient:
     if self._notifier is not None:
       await self._notifier.send_message(message)
 
+  def on_new_client(self, hook: Callable[[], Awaitable[None]]) -> None:
+    """Have *hook* called for every client that replaces a closed one.
+
+    An ordinary reconnect replays the subscriptions; a new client starts with
+    none. Hooks run in the order they were added, after the streams exist. One
+    that raises fails the whole attempt, which is then repeated on yet another
+    client: a broker that is connected but deaf on one subject looks healthy.
+    """
+    self._new_client_hooks.append(hook)
+
+  def off_new_client(self, hook: Callable[[], Awaitable[None]]) -> None:
+    """Undo :meth:`on_new_client`; unknown hooks are ignored."""
+    if hook in self._new_client_hooks:
+      self._new_client_hooks.remove(hook)
+
   async def connect(self) -> None:
-    """Establish connection to the NATS server."""
+    """Establish connection to the NATS server and keep it from then on."""
+    self._closing = False
+    self._nc = await self._open()
+    log.info("NATS connected to %s", settings.nats_url)
+
+    try:
+      await self._ensure_streams()
+    except BaseException:
+      # The socket is open and nats-py would keep reconnecting it forever; a
+      # caller whose startup failed here has nothing left to close it with.
+      self._closing = True
+      await self._nc.close()
+      self._nc = None
+      raise
+    self._outage_logged = False
+    self._recovery.start()
+
+  async def _open(self, timeout: float | None = None) -> NATSClient:
+    """A new connected client, or an exception and nothing left open."""
     opts: dict = {
       "servers": [settings.nats_url],
       "name": BROKER_CLIENT_NAME,
@@ -215,20 +268,49 @@ class NatsClient:
       **settings.nats.auth_options,
     }
 
-    self._nc = await nats_lib.connect(**opts)
-    log.info("NATS connected to %s", settings.nats_url)
-
+    client = NATSClient()
     try:
-      await self.ensure_signal_stream()
-      await self.ensure_trade_stream()
-      if settings.nats.has_logins:
-        await self.ensure_worker_trade_stream()
+      async with asyncio.timeout(timeout):
+        await client.connect(**opts)
+    except TimeoutError as exc:
+      # nats-py retries inside ``connect``, so its last error is the reason.
+      reason = client.last_error
+      await client.close()
+      raise ConnectionError(
+        f"no NATS connection within {timeout}s: {reason!r}"
+      ) from exc
     except BaseException:
-      # The socket is open and nats-py would keep reconnecting it forever; a
-      # caller whose startup failed here has nothing left to close it with.
-      await self._nc.close()
-      self._nc = None
+      await client.close()
       raise
+    return client
+
+  def _loss(self) -> Exception | None:
+    """Why the client is closed for good, unless the broker closed it itself."""
+    if self._closing or self._nc is None or not self._nc.is_closed:
+      return None
+    return self._nc.last_error or ConnectionError("closed without a reason")
+
+  async def _rebuild(self) -> None:
+    """Replace the closed client and restore everything that hung on it."""
+    client = await self._open(timeout=REBUILD_CONNECT_TIMEOUT_SECONDS)
+    self._nc = client
+    # Bound to the old client; built again on first use.
+    self._js = None
+    try:
+      await self._ensure_streams()
+      for hook in list(self._new_client_hooks):
+        await hook()
+      if client.is_closed:
+        raise ConnectionError(f"closed again at once: {client.last_error!r}")
+    except BaseException:
+      await client.close()
+      raise
+
+  async def _ensure_streams(self) -> None:
+    await self.ensure_signal_stream()
+    await self.ensure_trade_stream()
+    if settings.nats.has_logins:
+      await self.ensure_worker_trade_stream()
 
   async def ensure_signal_stream(self) -> None:
     """Idempotently create the JetStream stream that backs webhook events.
@@ -313,9 +395,15 @@ class NatsClient:
       )
 
   async def close(self) -> None:
-    """Drain pending messages and close the connection."""
+    """Drain pending messages and close the connection, for good."""
+    self._closing = True
+    await self._recovery.stop()
     if self._nc is not None and not self._nc.is_closed:
-      await self._nc.drain()
+      try:
+        await self._nc.drain()
+      except Exception as exc:
+        # Raised while nats-py is reconnecting: there is nobody to drain to.
+        log.warning("NATS connection closed without draining: %r", exc)
       await self._nc.close()
     self._js = None
     log.info("NATS connection closed.")
@@ -323,7 +411,12 @@ class NatsClient:
   # ── Lifecycle callbacks ───────────────────────────────────────────
 
   async def _on_disconnected(self) -> None:
+    if self._closing:
+      return
     log.warning("NATS disconnected")
+    if self._recovery.recovering:
+      # Still the same outage, which the operator has been told about.
+      return
     await self._notify(
       f"{em.NATS_DISCONNECTED} <b>NATS Disconnected</b>\n"
       f"{em.PUBLISH} Publishing: <code>{self.subjects_line()}</code> + dynamic (by strategy & per-account ADMIN)\n"
@@ -332,6 +425,20 @@ class NatsClient:
 
   async def _on_reconnected(self) -> None:
     log.info("NATS reconnected to %s", settings.nats_url)
+    self._outage_logged = False
+    if not self._recovery.recovering:
+      await self._announce_reconnected()
+
+  async def _on_recovered(self) -> None:
+    if not self.is_connected:
+      # The new client held, but the network dropped meanwhile. nats-py is
+      # reconnecting it, and ``_on_reconnected`` tells the operator when it has.
+      log.warning("NATS client replaced, but it is reconnecting")
+      return
+    self._outage_logged = False
+    await self._announce_reconnected()
+
+  async def _announce_reconnected(self) -> None:
     await self._notify(
       f"{em.NATS_RECONNECTED} <b>NATS Reconnected</b>\n"
       f"{em.PUBLISH} Publishing: <code>{self.subjects_line()}</code> + dynamic (by strategy & per-account ADMIN)\n"
@@ -339,10 +446,31 @@ class NatsClient:
     )
 
   async def _on_closed(self) -> None:
-    log.info("NATS connection closed")
+    if self._closing:
+      log.info("NATS connection closed")
+      return
+    log.warning("NATS client closed for good — building a new one")
+    self._recovery.wake()
+
+  async def _on_recovery_overdue(self, exc: Exception) -> None:
+    await self._notify(
+      f"{em.NATS_DISCONNECTED} <b>NATS Still Down</b>\n"
+      f"The server closed the connection and it has not come back for good in "
+      f"{ALARM_AFTER_SECONDS:.0f}s. Meanwhile no signal reaches a worker and no "
+      f"report is read. The broker keeps trying.\n"
+      f"Last error: <code>{html.escape(str(exc))}</code>"
+    )
 
   async def _on_error(self, exc: Exception) -> None:
-    log.error("NATS error: %s", exc)
+    # Every failed attempt to connect reports here, and an ERROR is forwarded to
+    # Telegram, so an outage gets one. A recovery has an alarm of its own. The
+    # error that ends a connection arrives while it still counts as connected.
+    lost = not self.is_connected or isinstance(exc, (UnexpectedEOF, ConnectionError))
+    if self._recovery.recovering or (lost and self._outage_logged):
+      log.warning("NATS error: %r", exc)
+      return
+    self._outage_logged = lost
+    log.error("NATS error: %r", exc)
 
 
 nats_client = NatsClient()

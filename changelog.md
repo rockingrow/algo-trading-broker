@@ -48,6 +48,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The Telegram message no longer waits for the workers.** A signal appears in
+  the channel on the first attempt even when it could not be handed to NATS; it
+  used to wait for a retry, and never appeared when every retry failed. The
+  channel can therefore show an entry that no worker received, and the
+  `Attempt: N` line is now rare.
+- **A signal that no worker is to receive is logged at `info`.** It is normal
+  for a broker that only feeds Telegram.
 - **Image builds fail on a stale lockfile.** The broker and bot images run
   `uv sync --locked`, so an `uv.lock` that no longer matches its
   `pyproject.toml` stops the build instead of being relocked inside the image.
@@ -66,6 +73,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that edits the Telegram messages is in `broadcast_dispatcher.py`, with
   `broadcast_chat_delivery.py`, `broadcast_collapse.py` and `broadcast_charts.py`
   beside it. Messages are unchanged; log lines carry the new module names.
+
+### Fixed
+
+- **An entry is no longer sent after its own FLAT.** An entry whose first
+  publish failed was sent again up to three times whatever had happened since,
+  and nothing closed the position it opened. It is now given up on when signals
+  are blocked, when an exit of its cycle has been handled, or when it is past
+  `SIGNAL_MAX_AGE_SECONDS`; the row ends `FAILED` and the operator is told why.
+  Alerts that carry no `signal_uxid` are matched by strategy and symbol.
+  Exits are still retried unconditionally. A worker that connects meanwhile is
+  not handed such an entry in its replay either.
+- **A late exit no longer closes the next trade.** An exit whose publish failed
+  went out up to half a minute later, possibly behind the next entry of the same
+  strategy, and a worker that closes by symbol then closed the new position. The
+  broker now sends owed exits first and holds the entry back while that fails.
+- **A signal counts as `PUBLISHED` only once the NATS server has it.** While the
+  broker was reconnecting, signals were recorded as sent although they were only
+  waiting in memory. They now fail and are retried, and an outage does not use
+  up the attempts of an exit.
+- **The broker recovers when NATS closes its connection for good.** After an
+  error such as a refused login it stayed up without NATS until it was
+  restarted. It now builds a new connection, restores its subscriptions and
+  tells the operator once if that takes more than a minute.
+- **A NATS outage is one error, not one per attempt.** With
+  `TELEGRAM_LOG_ERRORS_ENABLED` the same error arrived about once a minute for
+  as long as the server was away. Repeats are now logged as warnings.
+- **Stopping the broker while NATS is reconnecting no longer raises**, and an
+  ordinary stop no longer announces `NATS Disconnected`.
 
 ### Security
 
