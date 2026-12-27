@@ -53,7 +53,7 @@ from broker.schemas.webhook_schema import (
   PositionSchema,
   WebhookPayload,
 )
-from broker.services import broadcast_dispatcher as bd
+from broker.services import broadcast_chat_delivery as bd
 from broker.services import broadcast_service as bs
 from broker.services.broadcast_dispatcher import BroadcastDispatcher
 from broker.services.broadcast_service import (

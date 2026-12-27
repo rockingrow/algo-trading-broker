@@ -34,7 +34,7 @@ from broker.services.broadcast_clean_service import (
   CleanInProgressError,
   CleanUnavailableError,
 )
-from broker.services.broadcast_dispatcher import CollapseOutcome, CycleCollapse
+from broker.services.broadcast_collapse import CollapseOutcome, CycleCollapse
 from broker.services.notification_service import (
   EditOutcome,
   SendOutcome,
