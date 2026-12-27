@@ -870,7 +870,8 @@ async def test_upsert_gateway_prefers_the_exact_gateway_row(monkeypatch):
   )
 
   sql, _ = _compiled(session.statements[0])
-  assert "ORDER BY accounts.gateway IS NULL" in sql
+  order_by = sql.split("ORDER BY")[1]
+  assert "accounts.gateway" in order_by and order_by.endswith("IS NULL")
 
 
 async def test_upsert_gateway_retries_once_when_another_writer_inserts_first(

@@ -69,7 +69,7 @@
 | `account_name` | String(255) | Display name of the account (nullable) |
 | `account_balance` | Numeric(20,8) | Most recent account balance (nullable) |
 | `market` | Enum | `FOREX` or `CRYPTO` |
-| `gateway` | String(50) | Exchange the account trades through, e.g. `MT5`, `BINANCE` (nullable) |
+| `gateway` | String(50) | Exchange the account trades through, e.g. `MT5`, `BINANCE` (nullable). Where it is missing, it is filled in when a worker on the only gateway the broker supports for that market connects or reports a trade; a worker on any other gateway gets a row of its own |
 | `last_activity_at` | DateTime | Timestamp of the last TRADE event received |
 | `settings` | JSONB | What the owner set from the bot — `{"signal_blocked": true}` from `/prevent`, `{"max_open_orders": 3}` from `/maxorders`. `NOT NULL`, defaults to `{}`; sent to the worker in the `settings` block of every `WORKER_CONNECTED_ACK` — see [Account settings](nats.md#account-settings). A key absent (or `null`) means the account inherits the broker-wide default for that setting |
 | `createdAt` | DateTime | Record insertion time |

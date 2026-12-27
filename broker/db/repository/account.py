@@ -20,8 +20,13 @@ from broker.db.models import (
   BotSession,
 )
 from broker.db.repository import _session
+from broker.db.repository._ownership import select_worker_account
 from broker.logger import get_logger
-from broker.schemas.account_schema import AccountLinkSummary, MarketTypeEnum
+from broker.schemas.account_schema import (
+  AccountLinkSummary,
+  MarketTypeEnum,
+  clean_gateway,
+)
 from broker.schemas.core import BotPlatformTypeEnum
 
 log = get_logger(__name__)
@@ -53,9 +58,13 @@ class SqlAlchemyAccountRepository:
 
     Scoped by ``account_id`` + ``market`` (not ``account_id`` alone — that no
     longer identifies a single row, see ``uq_accounts_market_gateway_account_id``),
-    matching either the exact gateway already on file or a legacy row whose
-    gateway is still NULL (predates this column, being backfilled now).
+    matching the exact gateway already on file. A legacy row whose gateway is
+    still NULL is filled in only when *gateway* is the one gateway of its market;
+    any other worker gets a new row (see ``select_worker_account``). A blank
+    *gateway* leaves nothing to record.
     """
+    if clean_gateway(gateway) is None:
+      return
     # Read-then-insert, so two writers can both find nothing and both insert.
     # That is not hypothetical: this runs on the SYSTEM subscription while
     # ``TradeRepository._upsert_account`` runs on the TRADES consumer, and a
@@ -67,17 +76,7 @@ class SqlAlchemyAccountRepository:
       try:
         async with _session.get_session() as session:
           result = await session.execute(
-            select(Account)
-            .where(
-              Account.account_id == account_id,
-              Account.market == market,
-              or_(Account.gateway == gateway, Account.gateway.is_(None)),
-            )
-            # An exact-gateway row wins over a legacy NULL one. Without an
-            # order the choice is up to Postgres, so repeated calls could pick
-            # different rows and write the gateway onto the legacy row —
-            # leaving two rows for one logical account.
-            .order_by(Account.gateway.is_(None))
+            select_worker_account(account_id, market, gateway)
           )
           row: Optional[Account] = result.scalars().first()
 
@@ -770,9 +769,10 @@ class SqlAlchemyAccountRepository:
     """Return the ``settings`` blob of a worker's account row.
 
     Read on every ``WORKER_CONNECTED`` handshake to fill the ``settings`` block
-    of the ACK. Scoped by ``account_id`` + ``market`` + ``gateway`` — the same
-    (gateway or legacy NULL) match ``upsert_gateway`` uses, since that call runs
-    first on the handshake and may just have inserted the row.
+    of the ACK. Finds the row the way ``upsert_gateway`` does
+    (``select_worker_account``), since that call runs first on the handshake and
+    may just have inserted it. It may also have failed, so a legacy row without a
+    gateway still counts where it is certain to be this worker's.
 
     Returns ``{}`` for an unknown account or a failed read: a worker gets the
     schema defaults rather than no configuration at all.
@@ -780,10 +780,8 @@ class SqlAlchemyAccountRepository:
     try:
       async with _session.get_session() as session:
         result = await session.execute(
-          select(Account.settings).where(
-            Account.account_id == account_id,
-            Account.market == market,
-            or_(Account.gateway == gateway, Account.gateway.is_(None)),
+          select_worker_account(account_id, market, gateway).with_only_columns(
+            Account.settings
           )
         )
         raw = result.scalars().first()

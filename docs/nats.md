@@ -100,7 +100,7 @@ If NATS does not come up, `docker logs algo_trading_broker_nats` names the missi
 
 ## `TRADE` events
 
-Workers publish a `TRADE` message (a `PositionEvent`) whenever a row in their local `positions` table is inserted or updated. The broker upserts it into the `trades` table keyed by `(market, gateway, account_id, ref_id)` — not `account_id` alone, since the same bare `account_id` can exist under a different market/gateway (see [`accounts` table](database.md#accounts-table)) — translating the worker's position status into a broker trade `status`:
+Workers publish a `TRADE` message (a `PositionEvent`) whenever a row in their local `positions` table is inserted or updated. The broker upserts it into the `trades` table keyed by `(market, gateway, account_id, ref_id)` — not `account_id` alone, since the same bare `account_id` can exist under a different market/gateway (see [`accounts` table](database.md#accounts-table)). A blank `gateway` is read as a missing one. The worker's position status becomes a broker trade `status`:
 
 | Worker position status | Broker trade `status` | Running? |
 | ---------------------- | --------------------- | -------- |
