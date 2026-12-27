@@ -96,9 +96,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   error such as a refused login it stayed up without NATS until it was
   restarted. It now builds a new connection, restores its subscriptions and
   tells the operator once if that takes more than a minute.
-- **A NATS outage is one error, not one per attempt.** With
-  `TELEGRAM_LOG_ERRORS_ENABLED` the same error arrived about once a minute for
-  as long as the server was away. Repeats are now logged as warnings.
+- **A NATS outage reports each error once, not once per attempt.** With
+  `TELEGRAM_LOG_ERRORS_ENABLED` on, Telegram repeated the same one about once a
+  minute. A login that is refused after the connection was lost is reported too,
+  as the reason why waiting does not bring it back.
 - **Stopping the broker while NATS is reconnecting no longer raises**, and an
   ordinary stop no longer announces `NATS Disconnected`.
 
