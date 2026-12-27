@@ -227,7 +227,7 @@ async def test_every_account_picker_turns_its_page(prefix):
 
   first = _callbacks(call.message.keyboards[-1])[0]
   account = broker.accounts[paged.page_size]
-  by_uuid = prefix in ("alink", "ainv")
+  by_uuid = prefix != "atrp"
   assert first == f"{prefix}:{account['id' if by_uuid else 'account_id']}"
 
 

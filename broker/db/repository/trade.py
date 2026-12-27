@@ -316,7 +316,7 @@ class SqlAlchemyTradeRepository:
 
     KNOWN LIMITATION: without them this filters by bare ``account_id``, which
     can match trades from more than one account if the id was reused across
-    gateways (see ``rotate_link_token``'s docstring). The admin-facing callers
+    gateways (``uq_accounts_market_gateway_account_id``). The admin-facing callers
     (bot ``/atrades``, ``GET /v1/{account_id}/trades``) still do that.
     """
     _sortable = {

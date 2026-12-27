@@ -44,6 +44,9 @@ async def init_db() -> None:
     pool_size=5,
     max_overflow=10,
     pool_pre_ping=True,
+    # Otherwise a failed statement's error text repeats its parameters, link
+    # tokens included, in the log and the operator chat.
+    hide_parameters=True,
   )
 
   _session_factory = async_sessionmaker(

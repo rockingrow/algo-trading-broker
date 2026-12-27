@@ -436,11 +436,11 @@ async def test_admin_rotate_settings_toggle_paths():
     return httpx.Response(200, json={"account_id": "acc-1", "link_token": "t"})
 
   client = _admin_client(handler)
-  await client.admin_rotate_token("acc-1")
+  await client.admin_rotate_token("3fa85f64-5717-4562-b3fc-2c963f66afa6")
   await client.admin_get_settings()
   await client.admin_toggle_setting("block-signal")
   assert seen == [
-    "/admin/accounts/acc-1/link-token/rotate",
+    "/admin/accounts/3fa85f64-5717-4562-b3fc-2c963f66afa6/link-token/rotate",
     "/admin/settings",
     "/admin/settings/block-signal",
   ]

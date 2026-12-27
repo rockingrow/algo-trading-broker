@@ -435,7 +435,7 @@ class BrokerClientAdmin(BrokerClient):
     ACCOUNTS = "accounts"
     FLAT = "flat"
     STRATEGIES = "strategies"
-    ROTATE_TOKEN = "accounts/{account_id}/link-token/rotate"
+    ROTATE_TOKEN = "accounts/{account_uuid}/link-token/rotate"
     LINK_TELEGRAM = "accounts/{account_uuid}/link-telegram"
     SETTINGS = "settings"
     SETTINGS_TOGGLE = "settings/{slug}"
@@ -530,14 +530,15 @@ class BrokerClientAdmin(BrokerClient):
       await self._request("GET", self._path(self.ENDPOINTS.STRATEGIES))
     )
 
-  async def admin_rotate_token(self, account_id: str) -> Optional[dict[str, Any]]:
-    """Rotate an account's Telegram link token; returns the new token.
+  async def admin_rotate_token(self, account_uuid: str) -> Optional[dict[str, Any]]:
+    """Rotate the Telegram link token of an account (by its row UUID); returns
+    the new token with the account's id, market and gateway.
 
     Rotating also unlinks every Telegram user currently bound to the account
     (broker-side), so the new token is the only way back in."""
     return self._json_or_none(
       await self._request(
-        "POST", self._path(self.ENDPOINTS.ROTATE_TOKEN, account_id=account_id)
+        "POST", self._path(self.ENDPOINTS.ROTATE_TOKEN, account_uuid=account_uuid)
       )
     )
 

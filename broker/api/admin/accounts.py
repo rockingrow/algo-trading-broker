@@ -67,32 +67,43 @@ async def create_account(
 
 
 @router.post(
-  "/accounts/{account_id}/link-token/rotate",
+  "/accounts/{account_uuid}/link-token/rotate",
   tags=["accounts"],
   summary="Rotate an account's bot link token",
   description=(
     "Issue a fresh link token for the account, revoking every token that "
-    "was still valid. Hand the new token to the end-user so they can link "
-    "the bot. Already-linked users keep their access — a token only grants "
-    "the initial claim."
+    "was still valid and unlinking every bot user currently linked to it: the "
+    "new token is the only way back in, so hand it to whoever should have "
+    "access now. The account is addressed by its row UUID (``accounts.id``, "
+    "the ``id`` in ``GET /v1/accounts``) because a bare ``account_id`` may "
+    "belong to more than one account."
   ),
   responses={
     **AUTH_RESPONSES,
     404: {"description": "Account not found."},
+    422: {"description": "account_uuid is not a UUID."},
   },
 )
 async def rotate_link_token(
-  account_id: str,
+  account_uuid: uuid_lib.UUID,
   account_repo: AccountRepository = Depends(get_account_repository),
 ) -> RotateTokenResponse:
-  new_token = await account_repo.rotate_link_token(account_id)
-  if new_token is None:
+  rotated = await account_repo.rotate_link_token(account_uuid)
+  if rotated is None:
     raise HTTPException(
       status_code=status.HTTP_404_NOT_FOUND,
       detail="Account not found",
     )
-  log.info("Link token rotated for account_id=%s", account_id)
-  return RotateTokenResponse(account_id=account_id, link_token=new_token)
+  account, new_token = rotated
+  log.info(
+    "Link token rotated for account_id=%s (uuid=%s)", account.account_id, account.id
+  )
+  return RotateTokenResponse(
+    account_id=account.account_id,
+    market=account.market,
+    gateway=account.gateway,
+    link_token=new_token,
+  )
 
 
 @router.post(

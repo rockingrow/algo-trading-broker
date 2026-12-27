@@ -194,7 +194,9 @@ class AccountRepository(Protocol):
     platform: BotPlatformTypeEnum = BotPlatformTypeEnum.TELEGRAM,
   ) -> bool: ...
 
-  async def rotate_link_token(self, account_id: str) -> uuid.UUID | None: ...
+  async def rotate_link_token(
+    self, account_uuid: uuid.UUID
+  ) -> tuple[Account, uuid.UUID] | None: ...
 
   # Per-account settings blob (``accounts.settings``). Read by the
   # WORKER_CONNECTED handshake, written by the bot command that changed one.

@@ -25,7 +25,7 @@ docs:
 
     `url_prefix` maps to `BROKER_API_PREFIX` in the broker's `.env`. All request URLs are expressed as `{{url}}/v1/...` etc. — the prefix is baked into `{{url}}` so no individual request needs to be changed. Leave `url_prefix` empty (or omit it from `.env`) to use the default paths without a prefix.
 
-    A handful of additional values are read straight from `process.env.*` without being promoted to the environment file (matching `strategy`, `symbol`, `account_id`): `account_uuid` (an account's row UUID, used by `telegram/user/Set Active Account` and `admin/Accounts/Link Telegram`), `telegram_user_id`, and `link_token` (an `account_link_tokens.token` value, used by `telegram/user/Link`).
+    A handful of additional values are read straight from `process.env.*` without being promoted to the environment file (matching `strategy`, `symbol`, `account_id`): `account_uuid` (an account's row UUID, used by `telegram/user/Set Active Account`, `admin/Accounts/Rotate Link Token` and `admin/Accounts/Link Telegram`), `telegram_user_id`, and `link_token` (an `account_link_tokens.token` value, used by `telegram/user/Link`).
 
     ---
 
@@ -132,7 +132,7 @@ docs:
     | 1 | [List Accounts](bruno/admin/Accounts/List%20Accounts.yml) | `GET {{url}}/v1/accounts` | Every registered account, each with its current link token and linked bot users |
     | 2 | [Trades](bruno/admin/Accounts/Trades.yml) | `GET {{url}}/v1/{account_id}/trades` | Paginated trade list for any account_id; query params: `offset` (default `0`), `limit` (optional, default `20`) |
     | 3 | [Create Account](bruno/admin/Accounts/Create%20Account.yml) | `POST {{url}}/admin/accounts` | Pre-register an account before it has traded. Body: `market`, `gateway`, `account_id`, `account_name` |
-    | 4 | [Rotate Link Token](bruno/admin/Accounts/Rotate%20Link%20Token.yml) | `POST {{url}}/admin/accounts/{account_id}/link-token/rotate` | Issues a fresh link token, revoking every still-valid one. No body |
+    | 4 | [Rotate Link Token](bruno/admin/Accounts/Rotate%20Link%20Token.yml) | `POST {{url}}/admin/accounts/{account_uuid}/link-token/rotate` | Issues a fresh link token, revoking every still-valid one and unlinking every bot user of that account. No body |
     | 5 | [Link Telegram](bruno/admin/Accounts/Link%20Telegram.yml) | `POST {{url}}/admin/accounts/{account_uuid}/link-telegram` | Admin-bind a Telegram user to an account directly, skipping the token flow. Body: `telegram_user_id` |
 
     `Trades` response shape: `{ data: Trade[], page: { total, limit, offset, order, order_by } }`.
