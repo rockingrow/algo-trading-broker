@@ -32,7 +32,7 @@ from broker.domain.broadcast_expiry import is_expiry_enabled
 from broker.helpers.timezone_helper import parse_offset_hours
 from broker.interfaces import BroadcastMessageRepository, SettingRepository
 from broker.logger import get_logger
-from broker.services.broadcast_service import BroadcastDispatcher, CollapseOutcome
+from broker.services.broadcast_dispatcher import BroadcastDispatcher, CollapseOutcome
 from broker.settings import settings
 
 log = get_logger(__name__)

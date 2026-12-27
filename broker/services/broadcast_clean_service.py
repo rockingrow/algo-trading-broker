@@ -36,7 +36,7 @@ from broker.interfaces import BroadcastMessageRepository, Notifier
 from broker.interfaces.db_protocol import TelegramMessageCount
 from broker.logger import get_logger
 from broker.schemas.core import BroadcastCleanRunStateEnum, BroadcastCleanScopeEnum
-from broker.services.broadcast_service import BroadcastDispatcher, CollapseOutcome
+from broker.services.broadcast_dispatcher import BroadcastDispatcher, CollapseOutcome
 from broker.settings import settings
 
 log = get_logger(__name__)

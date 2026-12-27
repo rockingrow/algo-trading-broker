@@ -28,13 +28,13 @@ from broker.schemas.core import (
   SignalActionEnum,
 )
 from broker.services import broadcast_clean_service as clean_module
-from broker.services import broadcast_service as bs
+from broker.services import broadcast_dispatcher as bs
 from broker.services.broadcast_clean_service import (
   BroadcastCleanService,
   CleanInProgressError,
   CleanUnavailableError,
 )
-from broker.services.broadcast_service import CollapseOutcome, CycleCollapse
+from broker.services.broadcast_dispatcher import CollapseOutcome, CycleCollapse
 from broker.services.notification_service import (
   EditOutcome,
   SendOutcome,

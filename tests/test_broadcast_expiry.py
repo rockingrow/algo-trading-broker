@@ -56,9 +56,9 @@ from broker.schemas.core import (
 )
 from broker.schemas.trade_schema import TradeStatusEnum
 from broker.services import broadcast_expiry_job as job_module
-from broker.services import broadcast_service as bs
+from broker.services import broadcast_dispatcher as bs
 from broker.services.broadcast_expiry_job import BroadcastExpiryJob, next_midnight
-from broker.services.broadcast_service import BroadcastDispatcher, CollapseOutcome
+from broker.services.broadcast_dispatcher import BroadcastDispatcher, CollapseOutcome
 from broker.services.chart_service import ChartImage
 from broker.services import notification_service as ns
 from broker.services.notification_service import (
