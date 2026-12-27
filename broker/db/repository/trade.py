@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import ColumnElement, and_, func, or_, select, update
+from sqlalchemy import ColumnElement, func, literal, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +20,7 @@ from broker.db.models import (
 )
 from broker.domain.trade_status import TradeStatusPolicy
 from broker.db.repository import _session
+from broker.db.repository._ownership import account_owns_trade
 from broker.logger import get_logger
 from broker.schemas.account_schema import MarketTypeEnum, compose_worker_id
 from broker.schemas.core import BotPlatformTypeEnum
@@ -30,48 +31,46 @@ log = get_logger(__name__)
 
 
 def _account_scope(
-  account_id: str, market: MarketTypeEnum | None, gateway: str | None
+  account_id: str,
+  market: MarketTypeEnum | None,
+  gateway: str | None,
+  telegram_user_id: int | None,
 ) -> list[ColumnElement[bool]]:
   """The filters that narrow ``trades`` to one account's rows.
 
   ``account_id`` alone may name several accounts, so a caller answering for one
-  of them passes its ``market`` and ``gateway`` too. ``None`` leaves that column
-  unfiltered, which is also the rule for a legacy account whose ``gateway`` is
-  still NULL: it matches any gateway within its market, as in
-  ``get_for_telegram_user``.
+  of them passes its ``market`` and ``gateway`` too, the latter ``None`` when
+  that account has none on file. ``account_owns_trade`` then decides which
+  trades are its own for *telegram_user_id*, the owner asking. With neither,
+  every account carrying the id matches.
 
-  A trade stored without a gateway (written before the column existed, or by a
-  worker that left it out) counts as the account's own only while no other
-  account could claim it, so it never reaches the wrong owner. Another account
-  can when it is on a different gateway, or has none on file and is linked to a
-  bot user. An unlinked account without a gateway is not another account but a
-  leftover: ``_upsert_account`` adds one next to the real row for each worker
-  that reports trades without a gateway.
+  Only an account linked to *telegram_user_id* is considered: market and gateway
+  do not name one account when the gateway is NULL, and judging somebody else's
+  row on this user's behalf would hand them that account's trades.
   """
   clauses: list[ColumnElement[bool]] = [Trade.account_id == account_id]
-  if market is not None:
-    clauses.append(Trade.market == market)
-  if gateway is not None:
-    other_claimant = select(Account.id).where(
-      Account.account_id == account_id,
-      or_(
-        Account.gateway != gateway,
-        and_(
-          Account.gateway.is_(None),
-          select(AccountBotLink.id)
-          .where(AccountBotLink.account_id == Account.id)
-          .exists(),
+  if market is not None or gateway is not None:
+    platform = BotPlatformTypeEnum.TELEGRAM
+    platform_user_id = None if telegram_user_id is None else str(telegram_user_id)
+    owner = select(Account.id).where(
+      Account.market == market,
+      Account.gateway == gateway,
+      account_owns_trade(
+        Trade.account_id,
+        Trade.market,
+        Trade.gateway,
+        platform=literal(platform, AccountBotLink.platform.type),
+        platform_user_id=literal(
+          platform_user_id, AccountBotLink.platform_user_id.type
         ),
       ),
     )
-    if market is not None:
-      other_claimant = other_claimant.where(Account.market == market)
-    clauses.append(
-      or_(
-        Trade.gateway == gateway,
-        and_(Trade.gateway.is_(None), ~other_claimant.exists()),
+    if platform_user_id is not None:
+      owner = owner.join(AccountBotLink, AccountBotLink.account_id == Account.id).where(
+        AccountBotLink.platform == platform,
+        AccountBotLink.platform_user_id == platform_user_id,
       )
-    )
+    clauses.append(owner.exists())
   return clauses
 
 
@@ -307,11 +306,12 @@ class SqlAlchemyTradeRepository:
     *,
     market: MarketTypeEnum | None = None,
     gateway: str | None = None,
+    telegram_user_id: int | None = None,
   ) -> list[Trade]:
     """Return trades for an account with offset/limit pagination and configurable sort.
 
-    Pass the account's *market* and *gateway* whenever the answer goes to its
-    owner (see ``_account_scope``).
+    Pass the account's *market* and *gateway*, and the *telegram_user_id*
+    asking, whenever the answer goes to its owner (see ``_account_scope``).
 
     KNOWN LIMITATION: without them this filters by bare ``account_id``, which
     can match trades from more than one account if the id was reused across
@@ -330,7 +330,7 @@ class SqlAlchemyTradeRepository:
       async with _session.get_session() as session:
         result = await session.execute(
           select(Trade)
-          .where(*_account_scope(account_id, market, gateway))
+          .where(*_account_scope(account_id, market, gateway, telegram_user_id))
           .order_by(sort_expr)
           .offset(offset)
           .limit(limit)
@@ -348,11 +348,10 @@ class SqlAlchemyTradeRepository:
   ) -> Trade | None:
     """Return the trade *trade_id* only if the bot user may see it.
 
-    "May see it" means the trade's owning account — matched on
-    ``account_id`` + ``market`` + ``gateway`` the way
-    ``list_broadcast_targets`` does — is one this user is linked to. Any of
-    their linked accounts qualifies, not just the active one: a trade card
-    stays actionable after the owner has switched to another account.
+    "May see it" means the trade's owning account (``account_owns_trade``) is
+    one this user is linked to. Any of their linked accounts qualifies, not
+    just the active one: a trade card stays actionable after the owner has
+    switched to another account.
 
     Returning None for both "no such trade" and "not yours" is deliberate —
     the endpoint answers 404 either way rather than confirming that some other
@@ -362,17 +361,19 @@ class SqlAlchemyTradeRepository:
       async with _session.get_session() as session:
         result = await session.execute(
           select(Trade)
-          .join(
-            Account,
-            (Account.account_id == Trade.account_id)
-            & (Account.market == Trade.market)
-            & (or_(Account.gateway == Trade.gateway, Account.gateway.is_(None))),
-          )
+          .join(Account, Account.account_id == Trade.account_id)
           .join(AccountBotLink, AccountBotLink.account_id == Account.id)
           .where(
             Trade.id == trade_id,
             AccountBotLink.platform == platform,
             AccountBotLink.platform_user_id == str(telegram_user_id),
+            account_owns_trade(
+              Trade.account_id,
+              Trade.market,
+              Trade.gateway,
+              platform=AccountBotLink.platform,
+              platform_user_id=AccountBotLink.platform_user_id,
+            ),
           )
         )
         return result.scalars().first()
@@ -391,6 +392,7 @@ class SqlAlchemyTradeRepository:
     *,
     market: MarketTypeEnum | None = None,
     gateway: str | None = None,
+    telegram_user_id: int | None = None,
   ) -> int:
     """Return the total number of trades for an account.
 
@@ -401,7 +403,7 @@ class SqlAlchemyTradeRepository:
         result = await session.execute(
           select(func.count())
           .select_from(Trade)
-          .where(*_account_scope(account_id, market, gateway))
+          .where(*_account_scope(account_id, market, gateway, telegram_user_id))
         )
         return result.scalar_one()
     except Exception as exc:
@@ -414,6 +416,7 @@ class SqlAlchemyTradeRepository:
     *,
     market: MarketTypeEnum | None = None,
     gateway: str | None = None,
+    telegram_user_id: int | None = None,
   ) -> list[Trade]:
     """Return currently running (``is_running``) trades for an account, most
     recently updated first. Unpaginated — the number of positions a single
@@ -426,7 +429,7 @@ class SqlAlchemyTradeRepository:
       async with _session.get_session() as session:
         result = await session.execute(
           select(Trade)
-          .where(*_account_scope(account_id, market, gateway))
+          .where(*_account_scope(account_id, market, gateway, telegram_user_id))
           .where(Trade.is_running.is_(True))
           .order_by(Trade.updatedAt.desc())
         )
@@ -448,9 +451,9 @@ class SqlAlchemyTradeRepository:
     whether a worker still needs an exit signal, and "nothing open" is the one
     answer that must not be made up.
     """
-    query = select(
-      Trade.market, Trade.gateway, Trade.account_id, Trade.strategy
-    ).where(Trade.is_running.is_(True))
+    query = select(Trade.market, Trade.gateway, Trade.account_id, Trade.strategy).where(
+      Trade.is_running.is_(True)
+    )
     if followed_only:
       query = query.where(Trade.follow_exits.is_(True))
     async with _session.get_session() as session:
