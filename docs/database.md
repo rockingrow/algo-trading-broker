@@ -225,6 +225,18 @@ Every `TRADE` event, after the `trades` upsert, goes to `TradeCardService`:
    dropped, since there is nothing left to act on. That final state *is* the
    completed-trade notification.
 
+**Losing access** ends a card early. On every `TRADE` event the broker checks
+which of the chats holding a card may still see the trade, by the same rule as
+`/trades` and the card's buttons (`account_owns_trade`). Where the answer is no
+— the user unlinked, the token was rotated, or the trade turned out to be
+another owner's — the card's text becomes "This trade is no longer available.",
+its buttons go, and the row is deleted. An edit Telegram did not accept is tried
+again on the next event, or twice more after short pauses when the trade has
+just ended and no event will follow. A card that already shows a terminal status
+is left as it is. `/unsubscribe` is not a loss of access: the card keeps updating.
+A failed check is also tried twice more; if it still fails, no card is edited or
+deleted, and the next event tries again.
+
 Nothing Telegram-shaped happens on the `TRADE` path. nats-py awaits the
 consumer's callback before pulling the next message, so `handle_event` only
 *queues* the trade and a single background drain task does the lookups and the

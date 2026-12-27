@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import literal, select, update
+from sqlalchemy import Select, literal, select, update
 
 from broker.db.models import (
   Account,
@@ -22,9 +22,33 @@ from broker.schemas.core import BotPlatformTypeEnum
 log = get_logger(__name__)
 
 
+def _users_who_may_see(
+  account_id: str,
+  market: MarketTypeEnum | None,
+  gateway: str | None,
+  platform: BotPlatformTypeEnum,
+) -> Select[tuple[str]]:
+  """The users linked to the account that owns a trade reported as
+  ``(account_id, market, gateway)``, as ``account_owns_trade`` judges it."""
+  return (
+    select(AccountBotLink.platform_user_id)
+    .join(Account, Account.id == AccountBotLink.account_id)
+    .where(
+      AccountBotLink.platform == platform,
+      account_owns_trade(
+        literal(account_id, Account.account_id.type),
+        literal(market, Account.market.type),
+        literal(gateway, Account.gateway.type),
+        platform=AccountBotLink.platform,
+        platform_user_id=AccountBotLink.platform_user_id,
+      ),
+    )
+  )
+
+
 class SqlAlchemyTradeBroadcastRepository:
   """Manages the per-account opt-in for live trade-card DMs, and resolves which
-  users should be sent one for a given account.
+  users should be sent one for a given account and which may keep theirs.
 
   The opt-in is ``AccountBotLink.trade_cards_enabled``: one flag per
   ``(user, account)`` link. The API layer points it at the user's *active*
@@ -199,18 +223,8 @@ class SqlAlchemyTradeBroadcastRepository:
     try:
       async with _session.get_session() as session:
         result = await session.execute(
-          select(AccountBotLink.platform_user_id)
-          .join(Account, Account.id == AccountBotLink.account_id)
-          .where(
-            AccountBotLink.platform == platform,
-            AccountBotLink.trade_cards_enabled.is_(True),
-            account_owns_trade(
-              literal(account_id, Account.account_id.type),
-              literal(market, Account.market.type),
-              literal(gateway, Account.gateway.type),
-              platform=AccountBotLink.platform,
-              platform_user_id=AccountBotLink.platform_user_id,
-            ),
+          _users_who_may_see(account_id, market, gateway, platform).where(
+            AccountBotLink.trade_cards_enabled.is_(True)
           )
         )
         # dict.fromkeys de-dupes while keeping order — a user linked to two
@@ -223,3 +237,31 @@ class SqlAlchemyTradeBroadcastRepository:
         exc,
       )
       return []
+
+  async def list_users_with_access(
+    self,
+    account_id: str,
+    market: MarketTypeEnum | None,
+    gateway: str | None,
+    platform: BotPlatformTypeEnum = BotPlatformTypeEnum.TELEGRAM,
+  ) -> set[str] | None:
+    """Return the platform user ids that may see a trade reported as
+    ``(account_id, market, gateway)``, opted in to trade cards or not:
+    unsubscribing stops new cards, it does not take the trade away.
+
+    ``None`` when the lookup failed. That is not an empty set: the caller
+    withdraws the cards of everyone missing from the answer, and a database
+    error must not read as "nobody may see it"."""
+    try:
+      async with _session.get_session() as session:
+        result = await session.execute(
+          _users_who_may_see(account_id, market, gateway, platform)
+        )
+        return set(result.scalars().all())
+    except Exception as exc:
+      log.exception(
+        "Failed to resolve who may see trades of account_id=%s: %s",
+        account_id,
+        exc,
+      )
+      return None

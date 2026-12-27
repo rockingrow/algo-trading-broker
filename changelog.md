@@ -120,6 +120,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gateway that nobody is linked to does not count as another account, so trades
   its worker reports without a gateway still show under the other one. No
   database change is required.
+- **A trade card stops following a trade its reader may no longer see.** A card
+  already in a chat kept receiving the price and status until the trade closed,
+  even after `/unlink` or a token rotation, or when the trade was another
+  owner's and the card had been sent before the rule above. The next report on
+  the trade now replaces the card with "This trade is no longer available.",
+  without buttons. A card is still updated after `/unsubscribe`, and cards of
+  finished trades are left as they are. No database change is required.
 - **NATS can give everybody a login of their own, and workers get theirs from
   Telegram.** One `NATS_TOKEN` shared by the broker, QTE and every worker meant
   that a token leaked from one worker host could flatten every account, send
