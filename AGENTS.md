@@ -141,6 +141,10 @@ only the range you need.
 - **One payload schema, no per-producer branching.** QTE may publish the same
   `WebhookPayload` straight to `SIGNALS.<strategy>`, so whatever only the HTTP path
   does is invisible to it.
+- **No worker is needed.** The producers and the broker are a complete signal service:
+  signals are read on Telegram, workers are optional consumers. A signal sent to no
+  worker is a finished `PUBLISHED`, never a fault to report, alert on or fix, and no
+  broadcast waits for a worker.
 - **Two ids, two jobs, never swapped**: `signal_id` (one persisted signal) is the
   worker's de-duplication key; `signal_uxid` (one trade cycle) ties an entry to its
   TP/SL/FLAT and keys the single Telegram broadcast message.
