@@ -1,6 +1,10 @@
 {
   "action": "FLAT",
-  "timestamp": "2026-06-02T08:00:00+00:00",
+  "timestamp": "2026-06-02T08:00:00Z",
   "strategy": "MT5_GOLD_M5_V1",
-  "symbol": "XAUUSD"
+  "symbol": "XAUUSD",
+  "account_id": null,
+  "market": null,
+  "gateway": null,
+  "ref_id": null
 }

@@ -66,7 +66,9 @@ algo-trading-broker/
 │   ├── schemas/         # Pydantic schemas (webhook, publisher, subscriber, trade, account, admin)
 │   ├── security/        # Auth guard (ensure_api_key — X-API-KEY)
 │   ├── services/        # nats_service, notification_service, jetstream_service (pull loop),
-│   │                    #   signal_processing_service (+ SignalWorker), signal_retry_job
+│   │                    #   signal_processing_service (+ SignalWorker), signal_retry_job,
+│   │                    #   broadcast_service (writer), broadcast_dispatcher (reader; uses
+│   │                    #   broadcast_chat_delivery, broadcast_collapse, broadcast_charts)
 │   ├── app.py           # FastAPI application factory
 │   ├── main.py          # Entrypoint (uvicorn runner)
 │   ├── router.py        # Aggregates sub-routers under /v1, /admin, /secret

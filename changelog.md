@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The sample messages are checked field by field.** `examples/nats/` now holds
+  what the broker and the worker really send, `null` fields included, and the same
+  files are kept in `algo-trading-worker`; the webhook, chart and drill samples are
+  the same in `quant-trading-engine`. A test fails when a field is renamed or added
+  on one side only. No message changed.
+- **`scaling` is documented as what it is: multipliers.** `docs/api.md` and the
+  scale-in sample described price levels and lots; every sender and the worker use
+  factors, such as `0.5` for half.
 - **`make lock-check` catches a stale lockfile.** It fails when `uv.lock` or
   `bot/uv.lock` no longer matches its `pyproject.toml`, and `make check` now
   runs it before the linter.
@@ -54,9 +62,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per subject. Paths, responses and the generated API docs are unchanged. The
   logger names in the broker's log gain the module, e.g.
   `broker.api.admin.trading`.
+- **`broker/services/broadcast_service.py` keeps only the writer.** The dispatcher
+  that edits the Telegram messages is in `broadcast_dispatcher.py`, with
+  `broadcast_chat_delivery.py`, `broadcast_collapse.py` and `broadcast_charts.py`
+  beside it. Messages are unchanged; log lines carry the new module names.
 
 ### Security
 
+- **A linked Telegram user only sees the trades of their own account.** Two
+  accounts on different markets or gateways can have the same account id, and
+  `/trades`, `/status` and the endpoints behind them (`GET
+  /v1/telegram/{telegram_user_id}/trades` and `/positions`) then showed each
+  owner the trades of both. They now match on market and gateway as well. A
+  trade stored without a gateway is still shown, unless another account with the
+  same id and market could own it. An account whose gateway was never recorded
+  still matches every gateway of its market. No database change is required.
 - **NATS can give everybody a login of their own, and workers get theirs from
   Telegram.** One `NATS_TOKEN` shared by the broker, QTE and every worker meant
   that a token leaked from one worker host could flatten every account, send

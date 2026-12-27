@@ -1,5 +1,5 @@
 {
-  "strategy": "MT5_GOLD_STOCH_RSI_M15_V1",
+  "strategy": "EXAMPLE_GOLD_M15_V1",
   "symbol": "OANDA:XAUUSD",
   "timeframe": "15",
   "timestamp": "2026-04-11 15:45:00",

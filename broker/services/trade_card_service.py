@@ -300,7 +300,7 @@ class TradeCardService:
   async def _send(self, chat_id: str, body: str, markup: dict | None) -> SendResult:
     """Post a card, tolerating a notifier that only hands back an id.
 
-    Mirrors ``BroadcastDispatcher._send``: the real notifier reports a
+    Mirrors ``ChatDelivery._send``: the real notifier reports a
     :class:`SendOutcome`, while a double in a test may only offer
     ``send_and_get_message_id``, where an id means OK and its absence FAILED.
     """

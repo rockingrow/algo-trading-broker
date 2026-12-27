@@ -15,7 +15,7 @@ PUBLIC_BROADCAST_CHAT_IDS_KEY = "public_broadcast_chat_ids"
 
 # broker_settings keys toggling whether the dispatcher posts a reply notice
 # under a cycle's message when a new event (TP1, SL, FLAT, ...) arrives — see
-# BroadcastDispatcher._notify_updates in broker/services/broadcast_service.py.
+# ChatDelivery._notify_updates in broker/services/broadcast_chat_delivery.py.
 # An edit alone never notifies Telegram users, so this reply is the only thing
 # that does; unset (or "1") means enabled, "0" turns it off for that audience
 # only — the message itself keeps being edited in place either way. Editable

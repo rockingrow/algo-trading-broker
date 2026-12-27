@@ -53,9 +53,10 @@ from broker.schemas.webhook_schema import (
   PositionSchema,
   WebhookPayload,
 )
+from broker.services import broadcast_chat_delivery as bd
 from broker.services import broadcast_service as bs
+from broker.services.broadcast_dispatcher import BroadcastDispatcher
 from broker.services.broadcast_service import (
-  BroadcastDispatcher,
   BroadcastRecordError,
   SignalBroadcastService,
   build_broadcast_event,
@@ -1103,7 +1104,7 @@ async def test_a_refused_notice_is_not_retried_on_every_pass():
   channel.reply_outcome = SendOutcome.FAILED
   await writer.broadcast(_payload(action=SignalActionEnum.TP1))
   await dispatcher.dispatch(cycle.id)
-  assert repo.chats[cycle.id]["-100"].last_error == bs.NOTICE_REFUSED
+  assert repo.chats[cycle.id]["-100"].last_error == bd.NOTICE_REFUSED
 
   # -200's next delivery hits a 429 and keeps the cycle's entry pending.
   await writer.broadcast(_payload(action=SignalActionEnum.TP2))
@@ -1120,7 +1121,7 @@ async def test_a_refused_notice_is_not_retried_on_every_pass():
 async def test_a_rate_limited_notice_is_marked_on_the_chat_row():
   channel = ReplyLimitedTelegram()
   repo, cycle = await _cycle_with_a_rate_limited_notice(channel)
-  assert repo.chats[cycle.id]["-100"].last_error == bs.NOTICE_RATE_LIMITED
+  assert repo.chats[cycle.id]["-100"].last_error == bd.NOTICE_RATE_LIMITED
 
   channel.window_closes()
   dispatcher, _ = _dispatcher(repo, telegram=channel)
@@ -2168,12 +2169,12 @@ async def test_a_chat_inside_its_window_logs_its_misses_at_debug(monkeypatch):
   dispatcher, _ = _dispatcher(repo, private=("-100", "-200"), telegram=telegram)
   levels: list[tuple[int, str]] = []
   monkeypatch.setattr(
-    bs.log, "log", lambda level, message, *args: levels.append((level, message))
+    bd.log, "log", lambda level, message, *args: levels.append((level, message))
   )
 
   await dispatcher.dispatch(cycle.id)
 
-  assert levels and all(level == bs.logging.DEBUG for level, _ in levels)
+  assert levels and all(level == bd.logging.DEBUG for level, _ in levels)
 
 
 async def test_a_real_miss_is_still_a_warning(monkeypatch):
@@ -2181,11 +2182,11 @@ async def test_a_real_miss_is_still_a_warning(monkeypatch):
   telegram = CoolingTelegram(edit_outcome=EditOutcome.FAILED)
   dispatcher, _ = _dispatcher(repo, private=("-100",), telegram=telegram)
   levels: list[int] = []
-  monkeypatch.setattr(bs.log, "log", lambda level, *args: levels.append(level))
+  monkeypatch.setattr(bd.log, "log", lambda level, *args: levels.append(level))
 
   await dispatcher.dispatch(cycle.id)
 
-  assert levels == [bs.logging.WARNING]
+  assert levels == [bd.logging.WARNING]
 
 
 def test_the_dispatcher_gives_an_event_ten_attempts():

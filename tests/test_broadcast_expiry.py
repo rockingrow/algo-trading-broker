@@ -56,9 +56,11 @@ from broker.schemas.core import (
 )
 from broker.schemas.trade_schema import TradeStatusEnum
 from broker.services import broadcast_expiry_job as job_module
-from broker.services import broadcast_service as bs
+from broker.services import broadcast_collapse as bc
+from broker.services import broadcast_dispatcher as bs
 from broker.services.broadcast_expiry_job import BroadcastExpiryJob, next_midnight
-from broker.services.broadcast_service import BroadcastDispatcher, CollapseOutcome
+from broker.services.broadcast_collapse import CollapseOutcome
+from broker.services.broadcast_dispatcher import BroadcastDispatcher
 from broker.services.chart_service import ChartImage
 from broker.services import notification_service as ns
 from broker.services.notification_service import (
@@ -1383,8 +1385,8 @@ async def test_a_chart_is_not_attached_to_an_expired_cycle(repo, monkeypatch):
     return SimpleNamespace(name="exit.png", png=b"png"), {}, None
 
   monkeypatch.setattr(repo, "find_cycle_id", find_cycle_id, raising=False)
-  monkeypatch.setattr(dispatcher, "_charts_on", lambda: True)
-  monkeypatch.setattr(dispatcher, "_chart_state", chart_state)
+  monkeypatch.setattr(dispatcher._charts, "enabled", lambda: True)
+  monkeypatch.setattr(dispatcher._charts, "state", chart_state)
 
   assert await dispatcher.attach_chart(
     symbol="XAGUSD", strategy="strat", signal_uxid="9F2C4B7E18A3D605"
@@ -1485,14 +1487,14 @@ async def test_an_edit_refusal_keeps_the_message_available_for_retry(
   dispatcher, telegram = _collapsing(repo)
   cycle = await _expired_cycle(repo, dispatcher)
   _http(monkeypatch, status=400, json_body={"ok": False, "description": reason})
-  dispatcher._notifier = notifier
+  dispatcher._delivery._notifier = notifier
   assert await dispatcher.collapse_expired_cycle(cycle.id) is CollapseOutcome.FAILED
   row = repo.chats[cycle.id]["-100"]
   assert row.message_id == "101"
   assert row.telegram_state is BroadcastTelegramStateEnum.ON_TELEGRAM
   assert await repo.list_expired_cycle_ids(now=_now()) == [cycle.id]
 
-  dispatcher._notifier = telegram
+  dispatcher._delivery._notifier = telegram
   assert await dispatcher.collapse_expired_cycle(cycle.id) is CollapseOutcome.OK
   assert telegram.edited[-1] == ("-100", "101", _LINE)
 
@@ -1655,7 +1657,7 @@ async def test_a_chat_nothing_can_address_is_logged_and_left(repo, monkeypatch):
   says so once and moves on; only an operator fixing the setting can help.
   """
   warnings: list[tuple] = []
-  monkeypatch.setattr(bs.log, "warning", lambda *args, **_: warnings.append(args))
+  monkeypatch.setattr(bc.log, "warning", lambda *args, **_: warnings.append(args))
   dispatcher, telegram = _collapsing(repo)
   cycle = await _expired_cycle(repo, dispatcher)
   row = repo.chats[cycle.id].pop("-100")
@@ -1765,8 +1767,8 @@ async def test_a_photo_past_the_deadline_collapses_only_the_public_caption(
     attached = {"-100": "entry.png", "-200": "entry.png"}
     return ChartImage(name="entry.png", png=b"png"), attached, None
 
-  monkeypatch.setattr(dispatcher, "_charts_on", lambda: True)
-  monkeypatch.setattr(dispatcher, "_chart_state", chart_state)
+  monkeypatch.setattr(dispatcher._charts, "enabled", lambda: True)
+  monkeypatch.setattr(dispatcher._charts, "state", chart_state)
 
   late = await _event(repo, SignalActionEnum.TP2, 5, price=44.233)
   late.expires_at = _past()
