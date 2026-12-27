@@ -71,6 +71,7 @@ algo-trading-broker/
 │   ├── router.py        # Aggregates sub-routers under /v1, /admin, /secret
 │   ├── providers.py     # Dependency-injection providers
 │   ├── nats.py          # NATS connection lifecycle (connect/drain/close)
+│   ├── nats_recovery.py # Replaces a NATS client that nats-py closed for good
 │   ├── openapi.py       # Shared OpenAPI response definitions
 │   ├── constants.py     # Broker setting keys
 │   ├── logger.py        # Logging configuration

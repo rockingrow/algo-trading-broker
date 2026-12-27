@@ -51,6 +51,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   carries how many as `rescheduled`. A shorter value can make some due at the
   next midnight. No database change is required.
 
+### Fixed
+
+- **The broker recovers when NATS closes its connection for good.** After an
+  error such as a refused login it stayed up without NATS until it was
+  restarted. It now builds a new connection, restores its subscriptions and
+  tells the operator once if that takes more than a minute.
+- **A NATS outage is one error, not one per attempt.** With
+  `TELEGRAM_LOG_ERRORS_ENABLED` the same error arrived about once a minute for
+  as long as the server was away. Repeats are now logged as warnings.
+- **Stopping the broker while NATS is reconnecting no longer raises**, and an
+  ordinary stop no longer announces `NATS Disconnected`.
+
 ### Security
 
 - **NATS can give everybody a login of their own, and workers get theirs from

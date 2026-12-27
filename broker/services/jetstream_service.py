@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 from typing import Optional
 
+from nats.errors import ConnectionClosedError
 from nats.js.errors import BadRequestError
 
 from broker.logger import get_logger
@@ -67,15 +68,8 @@ class JetStreamPullWorker:
 
   async def start(self) -> None:
     """Create the durable pull consumer and launch the background fetch loop."""
-    try:
-      self._sub = await self._conn.js.pull_subscribe(
-        subject=self._subject,
-        durable=self._durable,
-        stream=self._stream,
-      )
-    except BadRequestError as exc:
-      log.error("Failed to create JetStream pull consumer '%s': %s", self._durable, exc)
-      raise
+    await self._subscribe()
+    self._conn.on_new_client(self._resubscribe)
 
     self._stop.clear()
     self._task = asyncio.create_task(self._run(), name=self.worker_name)
@@ -87,8 +81,29 @@ class JetStreamPullWorker:
       self._subject,
     )
 
+  async def _subscribe(self) -> None:
+    """Attach to the durable consumer on the current client."""
+    try:
+      self._sub = await self._conn.js.pull_subscribe(
+        subject=self._subject,
+        durable=self._durable,
+        stream=self._stream,
+      )
+    except BadRequestError as exc:
+      log.error("Failed to create JetStream pull consumer '%s': %s", self._durable, exc)
+      raise
+
+  async def _resubscribe(self) -> None:
+    """Attach again, on a client that replaced a closed one.
+
+    The fetch loop picks the new subscription up on its next pass. Raising has
+    the whole connection rebuilt once more.
+    """
+    await self._subscribe()
+
   async def stop(self) -> None:
     """Stop the fetch loop and wait for the current message to finish."""
+    self._conn.off_new_client(self._resubscribe)
     self._stop.set()
     if self._task is not None:
       try:
@@ -124,6 +139,11 @@ class JetStreamPullWorker:
         continue
       except asyncio.CancelledError:
         raise
+      except ConnectionClosedError:
+        # The client is being replaced (``NatsClient``), which reports for
+        # itself; an ERROR per second from every consumer would bury that.
+        await asyncio.sleep(1.0)
+        continue
       except Exception as exc:
         log.exception("JetStream fetch failed: %s", exc)
         # Back off briefly on unexpected errors so we don't spin at 100% CPU

@@ -101,6 +101,7 @@ if TYPE_CHECKING:
 
 from nats.aio.subscription import Subscription
 from nats.js import api
+from nats.js.errors import APIError
 from pydantic import ValidationError
 
 from broker.constants import (
@@ -308,18 +309,40 @@ class TradeEventConsumer(JetStreamPullWorker):
     try:
       await super().start()
     except Exception as exc:
-      log.error(
-        "%s stream unavailable (%s) — consuming %s over core NATS; "
-        "reports that fail to persist will be lost",
-        self.STREAM,
-        exc,
-        self.REPORT_SUBJECT,
-      )
-      self._core_sub = await self._conn.nc.subscribe(
-        self.REPORT_SUBJECT, cb=self.handle_subject_trade
-      )
+      self._log_core_fallback(exc)
+      await self._subscribe_core()
+      self._conn.on_new_client(self._subscribe_core)
+
+  async def _resubscribe(self) -> None:
+    """The same choice on a new client, or one stream would keep the broker off.
+
+    Only a refusal counts here. No answer at all is a problem of the connection,
+    which is rebuilt; falling back over it would cost the reports their
+    durability until the next restart.
+    """
+    self._core_sub = None
+    try:
+      await super()._resubscribe()
+    except APIError as exc:
+      self._log_core_fallback(exc)
+      await self._subscribe_core()
+
+  def _log_core_fallback(self, exc: Exception) -> None:
+    log.error(
+      "%s stream unavailable (%s) — consuming %s over core NATS; "
+      "reports that fail to persist will be lost",
+      self.STREAM,
+      exc,
+      self.REPORT_SUBJECT,
+    )
+
+  async def _subscribe_core(self) -> None:
+    self._core_sub = await self._conn.nc.subscribe(
+      self.REPORT_SUBJECT, cb=self.handle_subject_trade
+    )
 
   async def stop(self) -> None:
+    self._conn.off_new_client(self._subscribe_core)
     if self._core_sub is not None:
       try:
         await self._core_sub.unsubscribe()
@@ -535,6 +558,10 @@ class SystemEventConsumer:
 
   async def start(self) -> None:
     """Subscribe to the SYSTEM subject using the shared NATS connection."""
+    await self._subscribe()
+    self._conn.on_new_client(self._subscribe)
+
+  async def _subscribe(self) -> None:
     self._sub = await self._conn.nc.subscribe(
       self.SUBJECT.value, cb=self.handle_subject_system
     )
@@ -549,6 +576,7 @@ class SystemEventConsumer:
 
   async def stop(self) -> None:
     """Unsubscribe from the SYSTEM subject and the workers' own."""
+    self._conn.off_new_client(self._subscribe)
     for subscription in (self._sub, self._worker_sub):
       if subscription is None:
         continue

@@ -18,6 +18,7 @@ from broker.nats import (
   JETSTREAM_SIGNAL_SUBJECT_PREFIX,
 )
 from broker.services.demo_signal_service import DemoSignalConsumer
+from tests.fake_nats_server import NewClientHooks
 
 
 class FakeMsg:
@@ -43,7 +44,7 @@ class FakeNC:
     return FakeSubscription()
 
 
-class FakeConn:
+class FakeConn(NewClientHooks):
   def __init__(self):
     self.nc = FakeNC()
 
@@ -105,7 +106,9 @@ def test_demo_subject_cannot_match_the_jetstream_signal_filter():
   drains and fanned out like any other signal.
   """
   assert DEMO_SIGNAL_SUBJECT_PREFIX != JETSTREAM_SIGNAL_SUBJECT_PREFIX
-  assert not DEMO_SIGNAL_SUBJECT_PREFIX.startswith(f"{JETSTREAM_SIGNAL_SUBJECT_PREFIX}.")
+  assert not DEMO_SIGNAL_SUBJECT_PREFIX.startswith(
+    f"{JETSTREAM_SIGNAL_SUBJECT_PREFIX}."
+  )
   # The JetStream filter's wildcard only follows its first token, so the demo
   # prefix matching it would require the two first tokens to be equal.
   stream_root = JETSTREAM_SIGNAL_SUBJECT_FILTER.split(".")[0]
@@ -219,7 +222,9 @@ async def test_the_cycle_is_recorded_before_telegram_is_called():
 
 async def test_broadcast_failure_still_announces_to_the_operator():
   """Telegram rendering and the operator line fail independently."""
-  consumer, _, notifier = _consumer(broadcaster=FakeBroadcaster(raise_exc=RuntimeError("db")))
+  consumer, _, notifier = _consumer(
+    broadcaster=FakeBroadcaster(raise_exc=RuntimeError("db"))
+  )
   await consumer.handle_demo_signal(FakeMsg(_envelope()))
   assert len(notifier.messages) == 1
 
