@@ -1,7 +1,7 @@
 """
 broker/api/worker_keys.py — ``/admin/worker-keys``: the logins of the workers.
 
-Kept out of ``admin.py`` because it is one subject of its own. A selector may be
+Kept out of ``admin/`` because it is one subject of its own. A selector may be
 a full key, so it travels in a body: a path or a query string ends up in access
 logs.
 """
