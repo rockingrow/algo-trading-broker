@@ -66,7 +66,7 @@ docs:
 
     ## `telegram/` folder — everything the Telegram bot service calls (`/v1/telegram/*`)
 
-    Folder config: [telegram/folder.yml](bruno/telegram/folder.yml) — injects header `X-API-KEY: {{api_key}}` for every request under `telegram/`. Every endpoint here is called by the trusted Telegram bot service only (see `broker/api/telegram.py`'s module docstring); the end-user's own identity is the `telegram_user_id` path/body value the bot forwards from a verified Telegram update, never user-typed text. Split into two subfolders by what the request *does*, not by who's allowed to call it — both still require `X-API-KEY` and both are triggered by any linked Telegram user:
+    Folder config: [telegram/folder.yml](bruno/telegram/folder.yml) — injects header `X-API-KEY: {{api_key}}` for every request under `telegram/`. Every endpoint here is called by the trusted Telegram bot service only (see `broker/api/telegram/__init__.py`'s module docstring); the end-user's own identity is the `telegram_user_id` path/body value the bot forwards from a verified Telegram update, never user-typed text. Split into two subfolders by what the request *does*, not by who's allowed to call it — both still require `X-API-KEY` and both are triggered by any linked Telegram user:
 
     ### `telegram/user/` subfolder — account & info self-service
 
@@ -88,7 +88,7 @@ docs:
 
     ### `telegram/admin/` subfolder — trading control commands
 
-    Folder config: [telegram/admin/folder.yml](bruno/telegram/admin/folder.yml) (auth inherited from `telegram/`). The two requests here both call `publisher.publish_admin_signal(action=AdminActionEnum.*, ...)` — the same publish path `broker/api/admin.py`'s admin endpoints use — scoped to the caller's own account instead of broker-wide.
+    Folder config: [telegram/admin/folder.yml](bruno/telegram/admin/folder.yml) (auth inherited from `telegram/`). The two requests here both call `publisher.publish_admin_signal(action=AdminActionEnum.*, ...)` — the same publish path `broker/api/admin/trading.py`'s FLAT endpoint uses — scoped to the caller's own account instead of broker-wide.
 
     | Seq | Request | Method & Endpoint | Notes |
     | --- | --- | --- | --- |

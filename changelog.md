@@ -58,6 +58,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   close, and the response
   carries how many as `rescheduled`. A shorter value can make some due at the
   next midnight. No database change is required.
+- **`broker/api/admin.py` and `broker/api/telegram.py` are packages**, one module
+  per subject. Paths, responses and the generated API docs are unchanged. The
+  logger names in the broker's log gain the module, e.g.
+  `broker.api.admin.trading`.
 - **`broker/services/broadcast_service.py` keeps only the writer.** The dispatcher
   that edits the Telegram messages is in `broadcast_dispatcher.py`, with
   `broadcast_chat_delivery.py`, `broadcast_collapse.py` and `broadcast_charts.py`

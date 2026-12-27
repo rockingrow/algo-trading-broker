@@ -57,7 +57,8 @@ QTE pins what it relies on in its own [`docs/broker-contract.md`](https://github
 ```text
 algo-trading-broker/
 ├── broker/
-│   ├── api/             # FastAPI routers: api.py (v1), admin.py, telegram.py, webhook.py
+│   ├── api/             # FastAPI routers: api.py (v1), webhook.py, worker_keys.py,
+│   │                    #   admin/ and telegram/ (one module per subject)
 │   ├── db/              # SQLAlchemy models, async engine, repository/ (one module per aggregate)
 │   ├── domain/          # Domain policies (e.g. trade-status state machine)
 │   ├── helpers/         # Signal, timeframe, and message-formatting utilities
