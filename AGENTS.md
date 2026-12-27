@@ -81,7 +81,8 @@ two readings of the request would lead to different work.
   with QTE, none of which this repository can see.
 - `alembic/versions/`: one chain, applied to a live database.
 - `broker/services/broadcast_service.py`: its events are the only source a message is
-  re-rendered from; a missing field stays invisible until an edit drops it.
+  re-rendered from; a missing field stays invisible until an edit drops it. Its reader,
+  `broadcast_{dispatcher,chat_delivery,collapse}.py`: a mistake posts duplicates.
 
 ## Commands
 

@@ -57,7 +57,8 @@ QTE pins what it relies on in its own [`docs/broker-contract.md`](https://github
 ```text
 algo-trading-broker/
 ├── broker/
-│   ├── api/             # FastAPI routers: api.py (v1), admin.py, telegram.py, webhook.py
+│   ├── api/             # FastAPI routers: api.py (v1), webhook.py, worker_keys.py,
+│   │                    #   admin/ and telegram/ (one module per subject)
 │   ├── db/              # SQLAlchemy models, async engine, repository/ (one module per aggregate)
 │   ├── domain/          # Domain policies (e.g. trade-status state machine)
 │   ├── helpers/         # Signal, timeframe, and message-formatting utilities
@@ -65,7 +66,9 @@ algo-trading-broker/
 │   ├── schemas/         # Pydantic schemas (webhook, publisher, subscriber, trade, account, admin)
 │   ├── security/        # Auth guard (ensure_api_key — X-API-KEY)
 │   ├── services/        # nats_service, notification_service, jetstream_service (pull loop),
-│   │                    #   signal_processing_service (+ SignalWorker), signal_retry_job
+│   │                    #   signal_processing_service (+ SignalWorker), signal_retry_job,
+│   │                    #   broadcast_service (writer), broadcast_dispatcher (reader; uses
+│   │                    #   broadcast_chat_delivery, broadcast_collapse, broadcast_charts)
 │   ├── app.py           # FastAPI application factory
 │   ├── main.py          # Entrypoint (uvicorn runner)
 │   ├── router.py        # Aggregates sub-routers under /v1, /admin, /secret

@@ -32,10 +32,8 @@ from broker.interfaces import (
   TradeRepository,
 )
 from broker.services.broadcast_clean_service import BroadcastCleanService
-from broker.services.broadcast_service import (
-  BroadcastDispatcher,
-  SignalBroadcastService,
-)
+from broker.services.broadcast_dispatcher import BroadcastDispatcher
+from broker.services.broadcast_service import SignalBroadcastService
 from broker.services.chart_service import ChartStore
 from broker.services.notification_service import TelegramNotification
 from broker.services.signal_lookup_service import SignalLookupService

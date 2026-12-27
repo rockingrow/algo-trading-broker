@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import ColumnElement, and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +27,52 @@ from broker.schemas.trade_event_schema import PositionEvent
 from broker.schemas.trade_schema import TradeStatusEnum
 
 log = get_logger(__name__)
+
+
+def _account_scope(
+  account_id: str, market: MarketTypeEnum | None, gateway: str | None
+) -> list[ColumnElement[bool]]:
+  """The filters that narrow ``trades`` to one account's rows.
+
+  ``account_id`` alone may name several accounts, so a caller answering for one
+  of them passes its ``market`` and ``gateway`` too. ``None`` leaves that column
+  unfiltered, which is also the rule for a legacy account whose ``gateway`` is
+  still NULL: it matches any gateway within its market, as in
+  ``get_for_telegram_user``.
+
+  A trade stored without a gateway (written before the column existed, or by a
+  worker that left it out) counts as the account's own only while no other
+  account could claim it, so it never reaches the wrong owner. Another account
+  can when it is on a different gateway, or has none on file and is linked to a
+  bot user. An unlinked account without a gateway is not another account but a
+  leftover: ``_upsert_account`` adds one next to the real row for each worker
+  that reports trades without a gateway.
+  """
+  clauses: list[ColumnElement[bool]] = [Trade.account_id == account_id]
+  if market is not None:
+    clauses.append(Trade.market == market)
+  if gateway is not None:
+    other_claimant = select(Account.id).where(
+      Account.account_id == account_id,
+      or_(
+        Account.gateway != gateway,
+        and_(
+          Account.gateway.is_(None),
+          select(AccountBotLink.id)
+          .where(AccountBotLink.account_id == Account.id)
+          .exists(),
+        ),
+      ),
+    )
+    if market is not None:
+      other_claimant = other_claimant.where(Account.market == market)
+    clauses.append(
+      or_(
+        Trade.gateway == gateway,
+        and_(Trade.gateway.is_(None), ~other_claimant.exists()),
+      )
+    )
+  return clauses
 
 
 class SqlAlchemyTradeRepository:
@@ -258,15 +304,19 @@ class SqlAlchemyTradeRepository:
     offset: int,
     order: str = "desc",
     order_by: str = "updatedAt",
+    *,
+    market: MarketTypeEnum | None = None,
+    gateway: str | None = None,
   ) -> list[Trade]:
     """Return trades for an account with offset/limit pagination and configurable sort.
 
-    KNOWN LIMITATION: filters by bare ``account_id`` only, which can now match
-    trades from more than one account if the id was reused across gateways
-    (see ``rotate_link_token``'s docstring). Not scoped to market/gateway
-    here — the admin-facing callers (bot ``/atrades``, ``GET
-    /v1/{account_id}/trades``) would need to pass those too, a wider change
-    than this migration covers.
+    Pass the account's *market* and *gateway* whenever the answer goes to its
+    owner (see ``_account_scope``).
+
+    KNOWN LIMITATION: without them this filters by bare ``account_id``, which
+    can match trades from more than one account if the id was reused across
+    gateways (see ``rotate_link_token``'s docstring). The admin-facing callers
+    (bot ``/atrades``, ``GET /v1/{account_id}/trades``) still do that.
     """
     _sortable = {
       "updatedAt": Trade.updatedAt,
@@ -280,7 +330,7 @@ class SqlAlchemyTradeRepository:
       async with _session.get_session() as session:
         result = await session.execute(
           select(Trade)
-          .where(Trade.account_id == account_id)
+          .where(*_account_scope(account_id, market, gateway))
           .order_by(sort_expr)
           .offset(offset)
           .limit(limit)
@@ -335,34 +385,48 @@ class SqlAlchemyTradeRepository:
       )
       return None
 
-  async def count_by_account(self, account_id: str) -> int:
+  async def count_by_account(
+    self,
+    account_id: str,
+    *,
+    market: MarketTypeEnum | None = None,
+    gateway: str | None = None,
+  ) -> int:
     """Return the total number of trades for an account.
 
-    Same bare-``account_id`` limitation as ``list_by_account``.
+    Same scoping, and same limitation without it, as ``list_by_account``.
     """
     try:
       async with _session.get_session() as session:
         result = await session.execute(
-          select(func.count()).select_from(Trade).where(Trade.account_id == account_id)
+          select(func.count())
+          .select_from(Trade)
+          .where(*_account_scope(account_id, market, gateway))
         )
         return result.scalar_one()
     except Exception as exc:
       log.exception("Failed to count trades for account_id=%s: %s", account_id, exc)
       return 0
 
-  async def list_open_by_account(self, account_id: str) -> list[Trade]:
+  async def list_open_by_account(
+    self,
+    account_id: str,
+    *,
+    market: MarketTypeEnum | None = None,
+    gateway: str | None = None,
+  ) -> list[Trade]:
     """Return currently running (``is_running``) trades for an account, most
     recently updated first. Unpaginated — the number of positions a single
     account can have open at once is small by construction (one per
     symbol/strategy the worker allows).
 
-    Same bare-``account_id`` limitation as ``list_by_account``.
+    Same scoping, and same limitation without it, as ``list_by_account``.
     """
     try:
       async with _session.get_session() as session:
         result = await session.execute(
           select(Trade)
-          .where(Trade.account_id == account_id)
+          .where(*_account_scope(account_id, market, gateway))
           .where(Trade.is_running.is_(True))
           .order_by(Trade.updatedAt.desc())
         )

@@ -47,8 +47,8 @@ from broker.schemas.core import (
   BroadcastTelegramStateEnum,
   SignalActionEnum,
 )
-from broker.services import broadcast_service as bs
-from broker.services.broadcast_service import BroadcastDispatcher
+from broker.services import broadcast_dispatcher as bs
+from broker.services.broadcast_dispatcher import BroadcastDispatcher
 from broker.services.chart_service import (
   UNKNOWN_ATTACHMENT,
   ChartStore,
