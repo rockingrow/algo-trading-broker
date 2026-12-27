@@ -11,9 +11,9 @@ from __future__ import annotations
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
-from broker.schemas.account_schema import MarketTypeEnum
+from broker.schemas.account_schema import MarketTypeEnum, clean_gateway
 
 
 class PositionEventType(str, Enum):
@@ -71,3 +71,5 @@ class PositionEvent(BaseModel):
   # onto the accounts row so the broker can address the worker as
   # <market>-<gateway>-<account_id> on the SYSTEM subject.
   gateway: Optional[str] = None
+
+  _clean_gateway = field_validator("gateway")(clean_gateway)

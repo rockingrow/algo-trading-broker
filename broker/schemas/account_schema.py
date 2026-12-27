@@ -25,10 +25,24 @@ class MarketTypeEnum(str, Enum):
 # Gateways an admin may register an account under, per market. The broker is
 # the source of truth for this mapping — it's mirrored (for keyboard display
 # only) in the bot's app/constants.py, which never validates against it.
+#
+# Before giving a market a second gateway, fill in ``accounts.gateway`` where it is
+# still NULL in that market. Such a row is taken to be on the market's one gateway
+# (``repository._ownership.select_worker_account``); with two, nothing says which,
+# and the row is no longer filled in when its worker connects.
 GATEWAYS_BY_MARKET: dict[MarketTypeEnum, list[str]] = {
   MarketTypeEnum.FOREX: ["MT5"],
   MarketTypeEnum.CRYPTO: ["BINANCE"],
 }
+
+
+def clean_gateway(gateway: str | None) -> str | None:
+  """*gateway* as a worker sent it, or ``None`` when it is missing or blank.
+
+  A blank one kept as it came would name a gateway of its own, and the worker's
+  account and trades would no longer match the rows that have none.
+  """
+  return gateway if gateway and gateway.strip() else None
 
 
 def compose_worker_id(market: str, gateway: str, account_id: str) -> str:

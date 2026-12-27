@@ -1,21 +1,68 @@
 """
-broker/db/repository/_ownership.py — which account a trade belongs to.
+broker/db/repository/_ownership.py — which account a trade, or a worker,
+belongs to.
 
 ``accounts`` is unique on (market, gateway, account_id), but ``gateway`` may be
 missing on either side: on a trade or an account written before the column
 existed, or reported by a worker that leaves it out. This is the one rule for
 that case, shared by every query that shows an owner a trade, lets them close it
 or sends them its card, so those three can never disagree.
+
+``account_owns_trade`` answers it for a stored trade. ``select_worker_account``
+answers it for a worker that connects or reports, whose gateway is written onto
+the row it finds: the wrong row there would hand its trades to another owner,
+and ``account_owns_trade`` could not tell afterwards.
 """
 
 from __future__ import annotations
 
-from sqlalchemy import ColumnElement, and_, or_, select
+from sqlalchemy import ColumnElement, Select, and_, case, func, or_, select
 from sqlalchemy.orm import aliased
 
 from broker.db.models import Account, AccountBotLink
-from broker.schemas.account_schema import MarketTypeEnum
+from broker.schemas.account_schema import (
+  GATEWAYS_BY_MARKET,
+  MarketTypeEnum,
+  clean_gateway,
+)
 from broker.schemas.core import BotPlatformTypeEnum
+
+
+def stored_gateway(column: ColumnElement[str | None]) -> ColumnElement[str | None]:
+  """A ``gateway`` column with a blank value read as NULL. Earlier versions stored
+  the empty string when a worker sent one; nothing writes it any more."""
+  return case((func.trim(column) == "", None), else_=column)
+
+
+def select_worker_account(
+  account_id: str, market: MarketTypeEnum, gateway: str | None
+) -> Select[tuple[Account]]:
+  """The ``Account`` rows a worker on *gateway* may take for its own, best first.
+
+  The row on its exact gateway comes first. A row without a gateway follows only
+  if *gateway* is the one gateway its market has (``GATEWAYS_BY_MARKET``): the
+  account can then be on no other, so this is its own worker filling in what the
+  row never stored. A worker on any other gateway may belong to somebody else who
+  has the same account id, and gets a row of its own. That holds for a row nobody
+  is linked to as well, because its link token may already have been handed out.
+  Workers type the name themselves, so case and outer spaces do not make it another
+  gateway here.
+
+  A worker that names no gateway, or a blank one, matches only rows that have
+  none.
+  """
+  gateway = clean_gateway(gateway)
+  account_gateway = stored_gateway(Account.gateway)
+  on_gateway = account_gateway == gateway
+  if gateway and GATEWAYS_BY_MARKET.get(market) == [gateway.strip().upper()]:
+    on_gateway = or_(on_gateway, account_gateway.is_(None))
+  return (
+    select(Account)
+    .where(Account.account_id == account_id, Account.market == market, on_gateway)
+    # Without an order the choice is up to Postgres, so repeated calls could pick
+    # different rows and leave two of them for one logical account.
+    .order_by(account_gateway.is_(None))
+  )
 
 
 def account_owns_trade(
@@ -50,6 +97,7 @@ def account_owns_trade(
   reports without a gateway are shown to the owner of the other account with
   that id and market.
   """
+  gateway = stored_gateway(gateway)
   # Aliases, because the enclosing query may join ``account_bot_links`` itself
   # and the subqueries would then read that one row instead of the table. The
   # explicit correlation is for the columns that come from further out than the

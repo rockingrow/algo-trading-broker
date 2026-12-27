@@ -20,7 +20,11 @@ from broker.db.models import (
 )
 from broker.domain.trade_status import TradeStatusPolicy
 from broker.db.repository import _session
-from broker.db.repository._ownership import account_owns_trade
+from broker.db.repository._ownership import (
+  account_owns_trade,
+  select_worker_account,
+  stored_gateway,
+)
 from broker.logger import get_logger
 from broker.schemas.account_schema import MarketTypeEnum, compose_worker_id
 from broker.schemas.core import BotPlatformTypeEnum
@@ -86,10 +90,9 @@ class SqlAlchemyTradeRepository:
     last_activity_at.
 
     Scoped by account_id + market (see ``upsert_gateway`` for why
-    account_id alone isn't enough), matching either the exact gateway already
-    on file or a legacy row whose gateway is still NULL. The exact-gateway row
-    is ordered first so repeated events converge on one row rather than
-    sometimes writing onto the legacy one.
+    account_id alone isn't enough). ``select_worker_account`` picks the row:
+    the exact gateway already on file, or a legacy row whose gateway is still
+    NULL when it can only be this worker's.
 
     An insert here can lose a race against ``upsert_gateway`` on the SYSTEM
     subscription; ``upsert_by_position_event`` retries the whole transaction,
@@ -98,13 +101,7 @@ class SqlAlchemyTradeRepository:
     """
     market = MarketTypeEnum(event.market)
     result = await session.execute(
-      select(Account)
-      .where(
-        Account.account_id == event.account_id,
-        Account.market == market,
-        or_(Account.gateway == event.gateway, Account.gateway.is_(None)),
-      )
-      .order_by(Account.gateway.is_(None))
+      select_worker_account(event.account_id, market, event.gateway)
     )
     row: Optional[Account] = result.scalars().first()
     now = datetime.now(timezone.utc)
@@ -113,8 +110,8 @@ class SqlAlchemyTradeRepository:
       if event.account_name is not None:
         row.account_name = event.account_name
       row.market = market
-      if event.gateway is not None:
-        row.gateway = event.gateway
+      # None only ever meets a row without one, and replaces a stored blank.
+      row.gateway = event.gateway
       if event.account_balance is not None:
         row.account_balance = event.account_balance
       row.last_activity_at = now
@@ -201,6 +198,10 @@ class SqlAlchemyTradeRepository:
     follow_exits: bool,
   ) -> Trade | None:
     """One transaction's worth of :meth:`upsert_by_position_event`."""
+    on_gateway = or_(Trade.gateway == event.gateway, Trade.gateway.is_(None))
+    if event.gateway is None:
+      on_gateway = stored_gateway(Trade.gateway).is_(None)
+
     async with _session.get_session() as session:
       await self._upsert_account(session, event)
 
@@ -210,7 +211,7 @@ class SqlAlchemyTradeRepository:
           Trade.account_id == event.account_id,
           Trade.ref_id == event.ref_source_id,
           Trade.market == market,
-          or_(Trade.gateway == event.gateway, Trade.gateway.is_(None)),
+          on_gateway,
         )
         # Exact gateway first, so repeated events for one trade always land on
         # the same row instead of sometimes picking a legacy NULL-gateway one.
@@ -235,8 +236,8 @@ class SqlAlchemyTradeRepository:
         row.price = price
         row.quantity = event.volume
         row.market = market
-        if event.gateway is not None:
-          row.gateway = event.gateway
+        # None only ever meets a row without one, and replaces a stored blank.
+        row.gateway = event.gateway
         if event.reject_reason is not None:
           row.reject_reason = event.reject_reason
         if event.comment is not None:

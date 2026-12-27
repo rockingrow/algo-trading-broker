@@ -127,6 +127,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the trade now replaces the card with "This trade is no longer available.",
   without buttons. A card is still updated after `/unsubscribe`, and cards of
   finished trades are left as they are. No database change is required.
+- **A worker no longer takes over another owner's account that has no gateway on
+  file.** The first worker to connect or report a trade with the same account id
+  and market used to write its own gateway onto that account, whoever was linked
+  to it. The linked user then saw that worker's trades and could close its
+  positions, and the worker was given that user's `/prevent` and `/maxorders`
+  settings. A missing gateway is now filled in only by a worker on the one gateway
+  the broker supports for that market (`MT5` for forex, `BINANCE` for crypto); any
+  other worker gets an account of its own. A blank gateway now counts as a missing
+  one instead of being stored, and rows that already hold one are still found. The
+  takeover could happen only with the shared NATS token, where a worker can name
+  any gateway; one that falsely names the supported gateway is stopped only by a
+  key per worker. Accounts already taken over are not repaired. No database change
+  is required.
 - **NATS can give everybody a login of their own, and workers get theirs from
   Telegram.** One `NATS_TOKEN` shared by the broker, QTE and every worker meant
   that a token leaked from one worker host could flatten every account, send
