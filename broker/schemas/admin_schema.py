@@ -223,9 +223,14 @@ class BroadcastSignalResponse(BaseModel):
 
 
 class RotateTokenResponse(BaseModel):
-  """Result of rotating an account's bot link token."""
+  """Result of rotating an account's bot link token.
+
+  ``market`` and ``gateway`` say whose token this is when another account has the
+  same ``account_id``."""
 
   account_id: str
+  market: MarketTypeEnum
+  gateway: Optional[str]
   link_token: uuid.UUID
 
 

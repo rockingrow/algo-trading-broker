@@ -62,6 +62,9 @@ places no orders of its own.
 links the account immediately, skipping the "paste your UUID" step. That is what
 an `/admin_invite_url` link produces — see [Invite links](#invite-links).
 
+A code is only asked for and accepted in a private chat. In a group, `/link`, and
+`/start` from somebody not linked yet, point there instead.
+
 One linked account is **active** at a time; `/status`, `/trades`, `/flat`,
 `/prevent`, `/allow`, `/maxorders`, `/subscribe`, `/unsubscribe` and `/unlink`
 all act on it. `/myaccounts` lists the linked accounts, `/link` adds one, and
@@ -189,16 +192,16 @@ The handlers also still accept the old un-prefixed names (`/accounts`, `/rotate`
 | ------- | ------ | --------------- |
 | `/admin_help` | List the admin commands (also the menu divider) | — |
 | `/admin_accounts` | Accounts + linked-user count + link token (spoiler), then a second table of row UUIDs | `GET /v1/accounts` |
-| `/admin_newaccount` | Register an account (pick market → gateway → type id) | `POST /admin/accounts` |
+| `/admin_newaccount` | Private chat only. Register an account (pick market → gateway → type id) | `POST /admin/accounts` |
 | `/admin_trades [account_id]` | Trades of any account (picker if no arg) | `GET /v1/{account_id}/trades` |
 | `/admin_flat [account_id]` | Bare: walk strategy → market → gateway pickers (each with **All**) then confirm; with `account_id`: one account (confirm) | `GET /admin/strategies`, `POST /admin/flat` |
-| `/admin_rotate [account_id]` | Rotate a link token — revokes old **and unlinks every linked user** (confirm) | `POST /admin/accounts/{id}/link-token/rotate` |
+| `/admin_rotate [account_id]` | Private chat only. Rotate a link token — revokes old **and unlinks every linked user** (confirm). Picker if no arg, or if several accounts have that id | `POST /admin/accounts/{uuid}/link-token/rotate` |
 | `/admin_worker_add <name> [strategies]` | Private chat only. Issue a worker's NATS key and show the `.env` lines to paste, once, with a button to delete the message. Asks for the strategies (names, **All** or **None**) when they are left out | `POST /admin/worker-keys` |
 | `/admin_worker_list` | Private chat only. Workers with status (`online`, `offline`, `unactivated`), last 4 characters of the key, account and strategies, and a warning for open positions on strategies the worker was not given | `GET /admin/worker-keys` |
 | `/admin_worker_strategies [name] [strategies]` | Private chat only. Change what a worker is sent while it runs (picker if no name); names the open positions left on a strategy it loses | `PUT /admin/worker-keys/{name}/strategies` |
 | `/admin_worker_revoke [key, name, last 4 or all]` | Private chat only. Revoke and disconnect (picker if no arg, confirm). With positions open it offers **FLAT first**, which revokes nothing by itself | `POST /admin/worker-keys/match`, `POST /admin/worker-keys/revoke` |
 | `/admin_linkaccount` | Bind a Telegram user to an account directly (pick account → type user id) | `POST /admin/accounts/{uuid}/link-telegram` |
-| `/admin_invite_url [code]` | One-tap invite link for an account (picker if no arg) | `GET /v1/accounts` (picker only) |
+| `/admin_invite_url [code]` | Private chat only. One-tap invite link for an account (picker if no arg) | `GET /v1/accounts` (picker only) |
 | `/admin_settings` | View + toggle block/silent/include-raw | `GET` + `POST /admin/settings/*` |
 | `/admin_max_orders` | View + set the **default** open-position cap every account inherits unless its owner set their own with `/maxorders` (`0` = no cap) | `GET` + `POST /admin/settings/max-open-orders` |
 | `/admin_magicmap [json]` | View + replace the strategy → magic-number map (paste JSON, or pass it inline) | `GET` + `POST /admin/settings/strategy-magic-map` |
@@ -215,14 +218,18 @@ The handlers also still accept the old un-prefixed names (`/accounts`, `/rotate`
 A link token is a bearer secret: whoever sends it gains access to the account.
 Linking is **additive** — several people can hold the same account (each keeps
 their own active-account selection), and one person can hold several accounts.
-A token stays reusable after a successful link.
+A token stays reusable after a successful link. The commands that show one
+(`/admin_newaccount`, `/admin_rotate`, `/admin_invite_url`) are ignored in a
+group, where every member could read it.
 
 `/admin_rotate` issues a fresh token and revokes every token that was still
 valid, so the old secret stops working immediately. It is now a **full access
 reset**: it also unlinks every Telegram user currently bound to the account and
 clears any active-session pointer at it, so the new token is the only way back
-in. To remove a specific person without rotating, they `/unlink` (or delete
-their `account_bot_links` row).
+in. The account is addressed by its row UUID (`accounts.id`): a typed `account_id`
+that belongs to several accounts is never guessed at, the bot asks which one, by
+market and gateway. To remove a specific person without rotating, they `/unlink`
+(or delete their `account_bot_links` row).
 
 `/admin_linkaccount` binds a Telegram user to an account **without** a token
 (the admin already knows which account row to bind). It addresses the account by

@@ -65,7 +65,7 @@ Missing or invalid keys return `401 Unauthorized`. If `BROKER_API_KEY` is unset,
 | `POST /admin/flat` | `X-API-KEY` |
 | `GET /admin/broadcast-messages` | `X-API-KEY` |
 | `POST /admin/broadcast-messages/clean` | `X-API-KEY` |
-| `POST /admin/accounts/{account_id}/link-token/rotate` | `X-API-KEY` |
+| `POST /admin/accounts/{account_uuid}/link-token/rotate` | `X-API-KEY` |
 | `POST /admin/accounts/{account_uuid}/link-telegram` | `X-API-KEY` |
 | `POST /v1/telegram/link` | `X-API-KEY` |
 | `GET /v1/telegram/{telegram_user_id}` | `X-API-KEY` |

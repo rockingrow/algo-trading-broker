@@ -200,8 +200,8 @@ def accounts_uuid_picker(
 
   Uses the account's row UUID (``id``) rather than the bare ``account_id`` so
   the target is unambiguous when an id is reused across gateways — used by the
-  admin link-account flow. The UUID (36 chars) plus a short prefix stays well
-  under Telegram's 64-byte callback-data limit."""
+  admin link-account, invite and rotate flows. The UUID (36 chars) plus a short
+  prefix stays well under Telegram's 64-byte callback-data limit."""
   paged = paged_lists.ACCOUNT_PICKERS[action_prefix]
   return paged.keyboard(
     paged.page(accounts, offset),

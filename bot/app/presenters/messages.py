@@ -581,7 +581,8 @@ class AdminMessages:
   @staticmethod
   def format_rotate_result(result: dict[str, Any]) -> str:
     return (
-      f"{emojis.KEY} New link token for <code>{_esc(result.get('account_id'))}</code>:\n"
+      f"{emojis.KEY} New link token for <code>{_esc(result.get('account_id'))}</code> "
+      f"({_esc(result.get('market'))}/{_esc(result.get('gateway') or '?')}):\n"
       f"<tg-spoiler><code>{_esc(result.get('link_token'))}</code></tg-spoiler>\n\n"
       "<i>Previous tokens have been revoked and every Telegram user that was "
       "linked to this account has been unlinked. Send this new token to whoever "

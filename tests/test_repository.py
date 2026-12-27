@@ -17,6 +17,7 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.dialects import postgresql
 
+from broker.db import engine as db_engine
 from broker.db import repository as repo_mod
 from broker.db.models import (
   Account,
@@ -1467,8 +1468,10 @@ async def test_rotate_link_token_revokes_old_and_issues_new(monkeypatch):
   session = FakeSession(results=[[account], [old_a, old_b]])
   _patch_session(monkeypatch, session)
 
-  new_token = await SqlAlchemyAccountRepository().rotate_link_token("acc-1")
-  assert new_token is not None
+  rotated = await SqlAlchemyAccountRepository().rotate_link_token(account.id)
+  assert rotated is not None
+  rotated_account, new_token = rotated
+  assert rotated_account is account
   assert new_token not in (old_a.token, old_b.token)
   # Every previously valid token is revoked, not deleted.
   assert old_a.revoked_at is not None
@@ -1483,7 +1486,7 @@ async def test_rotate_link_token_revokes_old_and_issues_new(monkeypatch):
 async def test_rotate_link_token_unknown_account(monkeypatch):
   session = FakeSession(results=[[]])
   _patch_session(monkeypatch, session)
-  assert await SqlAlchemyAccountRepository().rotate_link_token("nope") is None
+  assert await SqlAlchemyAccountRepository().rotate_link_token(uuid.uuid4()) is None
 
 
 async def test_rotate_link_token_unlinks_users_and_clears_active(monkeypatch):
@@ -1504,11 +1507,65 @@ async def test_rotate_link_token_unlinks_users_and_clears_active(monkeypatch):
   )
   _patch_session(monkeypatch, session)
 
-  new_token = await SqlAlchemyAccountRepository().rotate_link_token("acc-1")
-  assert new_token is not None
+  rotated = await SqlAlchemyAccountRepository().rotate_link_token(account.id)
+  assert rotated is not None
   # Old token revoked and the active-session pointer cleared.
   assert old.revoked_at is not None
   assert bot_session.active_account_id is None
+
+
+async def test_a_failed_link_keeps_the_token_out_of_the_log(monkeypatch, caplog):
+  """The rollback leaves the token valid, and errors reach the operator chat."""
+  token = uuid.uuid4()
+
+  @contextlib.asynccontextmanager
+  async def refused():
+    raise ConnectionError("connection refused")
+    yield
+
+  monkeypatch.setattr(repo_mod._session, "get_session", refused)
+  with caplog.at_level("ERROR"):
+    assert await SqlAlchemyAccountRepository().link_telegram(token, 555) is None
+
+  assert "connection refused" in caplog.text
+  assert str(token) not in caplog.text
+
+
+async def test_the_engine_keeps_statement_parameters_out_of_error_texts(monkeypatch):
+  """An error that names its parameters would repeat a link token in the log."""
+  # Put back afterwards, so no later test finds a database to connect to.
+  monkeypatch.setattr(db_engine, "_engine", None)
+  monkeypatch.setattr(db_engine, "_session_factory", None)
+  await db_engine.init_db()  # opens no connection
+  try:
+    assert db_engine._engine.sync_engine.hide_parameters is True
+  finally:
+    await db_engine.close_db()
+
+
+def _lock_clause(statement) -> str:
+  """What follows the WHERE of *statement*, as PostgreSQL gets it."""
+  sql = str(statement.compile(dialect=postgresql.dialect()))
+  return sql.partition(" FOR ")[2]
+
+
+async def test_rotating_and_linking_lock_the_rows_they_both_decide_on(monkeypatch):
+  """Without these, two rotations at once leave two valid tokens, and a token
+  being revoked still links its sender. SQLite and the fake session ignore row
+  locks, so only the statements can be checked here."""
+  account = Account(id=uuid.uuid4(), account_id="acc-1", market=MarketTypeEnum.FOREX)
+  rotation = FakeSession(results=[[account], []])
+  _patch_session(monkeypatch, rotation)
+  await SqlAlchemyAccountRepository().rotate_link_token(account.id)
+  link = FakeSession(results=[[]])
+  _patch_session(monkeypatch, link)
+  await SqlAlchemyAccountRepository().link_telegram(uuid.uuid4(), 555)
+
+  account_read, tokens_read = rotation.statements[:2]
+  # Not a plain UPDATE lock: that deadlocks with the link's foreign key check.
+  assert _lock_clause(account_read) == "NO KEY UPDATE"
+  assert _lock_clause(tokens_read) == "UPDATE"
+  assert _lock_clause(link.statements[0]) == "UPDATE"
 
 
 # ── AccountRepository.admin_link_telegram ───────────────────────────

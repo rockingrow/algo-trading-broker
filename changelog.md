@@ -160,6 +160,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SYSTEM`, `TRADE`, `SIGNALS`, `SIGNALS_DEMO`, `CHARTS`, `CHART_REDRAW`,
   `WORKER` or `WORKER_CONNECTED`, or starts with `$` or `_INBOX`; rename a
   strategy called exactly that.
+- **Rotating a link token always hits the account you chose.** Two accounts on
+  different markets or gateways can have the same account id, and the rotation
+  took whichever the database returned first. It could unlink another owner's
+  Telegram users and give out a token that opens that owner's account.
+  `/admin_rotate` now shows market and gateway, asks which account is meant when
+  the typed id belongs to several, and says before you confirm that every linked
+  user is unlinked. **The endpoint changed**: it is now `POST
+  /admin/accounts/{account_uuid}/link-token/rotate`, with the `id` from `GET
+  /v1/accounts`, and a call with the old account id is refused with `422`. Its
+  answer also carries `market` and `gateway`. Update the broker and the bot
+  together; until both are, a rotation fails and changes nothing. Rotate buttons
+  already in a chat have expired. No database change is required.
+- **Link tokens are only shown in a private chat.** `/admin_rotate`,
+  `/admin_newaccount` and `/admin_invite_url` also answered in a group, where any
+  member could open the spoiler and link themselves to the account. They are now
+  ignored there, like the worker commands.
+- **Users are no longer asked for their link code in a group.** `/link` and
+  `/start` did so, and the code still works for whoever copies it. They now point
+  to a private chat, and a code sent with `/start` in a group is not used.
+- **Link tokens stay out of the logs.** A database error while linking wrote the
+  still valid token to the log and, with `TELEGRAM_LOG_ERRORS_ENABLED`, to the log
+  chat. Database errors no longer show the values of the failed statement.
+- **After a rotation, the new token really is the only way in.** Two rotations of
+  one account at the same moment left two valid tokens, and somebody sending the
+  old token just as it was being revoked could still be linked. Rotations of an
+  account now run one after the other, and a token being revoked is refused.
 
 ## [1.4.0] - 2026-12-18
 

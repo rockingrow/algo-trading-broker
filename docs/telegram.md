@@ -27,10 +27,12 @@ which is not gated on linking.
 
 1. Every account has at least one link token (UUID) in `account_link_tokens`. An
    admin reads it as `link_token` from `GET /v1/accounts` (or rotates it via
-   `POST /admin/accounts/{account_id}/link-token/rotate`) and hands it to the user.
-2. The user sends `/start` to the bot and pastes the token. The bot calls
-   `POST /v1/telegram/link`, which records an `account_bot_links` row joining
-   their Telegram id to the account.
+   `POST /admin/accounts/{account_uuid}/link-token/rotate`, where `account_uuid`
+   is the `id` from the same list) and hands it to the user. Rotating revokes the
+   old tokens and unlinks every user of that account.
+2. The user sends `/start` to the bot in a private chat and pastes the token.
+   The bot calls `POST /v1/telegram/link`, which records an `account_bot_links`
+   row joining their Telegram id to the account.
 3. Linked users can then query trades (`/trades`) and issue control commands.
 
 ### Many-to-many: accounts ↔ bot users
