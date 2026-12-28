@@ -758,6 +758,23 @@ async def test_trade_event_records_the_worker_on_the_cycle():
   assert repo.logs[-1].kind == BroadcastLogKindEnum.EXECUTION
 
 
+@pytest.mark.parametrize("known", [False, True], ids=["insert", "update"])
+async def test_a_long_reject_reason_reaches_the_worker_row_cut(known):
+  """The worker row has the same column length as the trade row, and a write it
+  refuses sends the report back for redelivery just the same."""
+  writer, repo = _writer()
+  await writer.broadcast(_payload())
+  if known:
+    await writer.record_execution(_trade_event())
+
+  await writer.record_execution(
+    _trade_event(status="REJECTED", reject_reason="x" * 284)
+  )
+
+  worker = repo.workers[_cycle_of(repo).id]["FOREX-MT5-12345678"]
+  assert worker.reject_reason == "x" * 254 + "…"
+
+
 async def test_a_trade_event_lands_on_the_cycle_of_its_signals_symbol():
   """The cycle key is read off the ``signals`` row, symbol included, so a
   worker's report cannot land on a same-id cycle of another symbol."""

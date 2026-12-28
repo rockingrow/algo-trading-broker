@@ -15,6 +15,11 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from broker.schemas.account_schema import MarketTypeEnum, clean_gateway
 
+# Length of the columns that keep a worker's free text: ``comment`` and
+# ``reject_reason`` of ``trades``, ``reject_reason`` of
+# ``broadcast_message_workers`` and ``account_name`` of ``accounts``.
+WORKER_TEXT_MAX_LENGTH = 255
+
 
 class PositionEventType(str, Enum):
   """Whether this NATS TRADE event represents a newly opened position or an update to an existing one."""
@@ -73,3 +78,16 @@ class PositionEvent(BaseModel):
   gateway: Optional[str] = None
 
   _clean_gateway = field_validator("gateway")(clean_gateway)
+
+  @field_validator("comment", "reject_reason", "account_name")
+  @classmethod
+  def _cut_to_column(cls, text: str | None) -> str | None:
+    """Cut free text to what its column holds, marked with a closing ``…``.
+
+    Postgres refuses the whole row over one character too many, so the end of a
+    sentence would cost the report. Identifiers are left alone: cut, two of them
+    could become one.
+    """
+    if text is None or len(text) <= WORKER_TEXT_MAX_LENGTH:
+      return text
+    return text[: WORKER_TEXT_MAX_LENGTH - 1] + "…"
