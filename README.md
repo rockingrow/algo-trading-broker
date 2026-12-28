@@ -1,3 +1,5 @@
+![Trading ecosystem: Ingester, QTE, Broker and Worker, with Strategies, Forecast and TradingView](docs/assets/ecosystem-landscape.png)
+
 # Algo Trading Broker
 
 A **trading signal broker** built with FastAPI and NATS. It sits between
