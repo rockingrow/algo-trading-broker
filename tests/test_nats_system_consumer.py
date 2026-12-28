@@ -666,63 +666,36 @@ async def test_ack_settings_fall_back_to_defaults_when_the_blob_is_invalid():
   assert publisher.acks[0]["crypto_leverage_init"].default_leverage == 10
 
 
-async def test_settings_lookup_failure_still_sends_the_rest_of_the_config():
-  class ExplodingSettingsRepo(FakeAccountRepo):
+@pytest.mark.parametrize("market, gateway", [("CRYPTO", "BINANCE"), ("FOREX", "MT5")])
+@pytest.mark.parametrize("unreadable", ["account", "global cap"])
+async def test_unreadable_settings_refuse_the_handshake(market, gateway, unreadable):
+  """The defaults would lift a /prevent, raise the account's cap or drop its risk
+  level. Refused, the worker keeps what it has and asks again."""
+
+  class UnreadableAccounts(FakeAccountRepo):
     async def get_settings(self, account_id, market, gateway) -> dict:
       raise RuntimeError("db down")
 
-  consumer, _repo, publisher = _make_consumer(accounts=ExplodingSettingsRepo())
-  await consumer.handle_subject_system(
-    FakeMsg(_worker_connected_payload(), reply="_INBOX.crypto")
-  )
+  accounts = UnreadableAccounts() if unreadable == "account" else FakeAccountRepo()
+  consumer, repo, publisher = _make_consumer(accounts=accounts)
+  if unreadable == "global cap":
+    read = repo.get_strict
 
-  assert len(publisher.acks) == 1
-  assert publisher.acks[0]["settings"].max_open_orders is not None
-  assert publisher.acks[0]["crypto_leverage_init"].default_leverage == 10
-
-
-@pytest.mark.parametrize("failure", ["none", "raises"])
-async def test_a_failed_settings_read_changes_neither_block_nor_risk_level(failure):
-  """False lifts a /prevent and 0 is a choice ("default"): a running worker would
-  open positions its owner blocked, or leave the level it is on."""
-
-  class UnreadableRepo(FakeAccountRepo):
-    async def get_settings(self, account_id, market, gateway) -> dict | None:
-      if failure == "raises":
+    async def get_strict(key):
+      if key == MAX_OPEN_ORDERS_KEY:
         raise RuntimeError("db down")
-      return None
+      return await read(key)
 
-  consumer, _repo, publisher = _make_consumer(accounts=UnreadableRepo())
-  await consumer.handle_subject_system(
-    FakeMsg(_worker_connected_payload(), reply="_INBOX.crypto")
+    repo.get_strict = get_strict
+  payload = _worker_connected_payload(
+    account_id=f"{market}-{gateway}-1", market=market, gateway=gateway
   )
-  sent = publisher.acks[0]["settings"]
-  assert sent.signal_blocked is None
-  assert sent.risk_level is None
-  assert sent.max_open_orders is not None
+  await consumer.handle_subject_system(FakeMsg(payload, reply="_INBOX.x"))
 
-
-@pytest.mark.parametrize(
-  "stored, sent", [({}, 0), ({"risk_level": 2}, 2), ({"risk_level": None}, 0)]
-)
-async def test_a_readable_account_always_sends_its_risk_level(stored, sent):
-  consumer, _repo, publisher = _make_consumer(accounts=FakeAccountRepo(settings=stored))
-  await consumer.handle_subject_system(
-    FakeMsg(_worker_connected_payload(), reply="_INBOX.crypto")
-  )
-  assert publisher.acks[0]["settings"].risk_level == sent
-
-
-@pytest.mark.parametrize(
-  "stored, sent",
-  [({}, False), ({"signal_blocked": True}, True), ({"signal_blocked": None}, False)],
-)
-async def test_a_readable_account_always_sends_its_block(stored, sent):
-  consumer, _repo, publisher = _make_consumer(accounts=FakeAccountRepo(settings=stored))
-  await consumer.handle_subject_system(
-    FakeMsg(_worker_connected_payload(), reply="_INBOX.crypto")
-  )
-  assert publisher.acks[0]["settings"].signal_blocked is sent
+  assert publisher.acks == []
+  (refusal,) = publisher.errors
+  assert refusal["reason"] == "broker settings unavailable"
+  assert refusal["subject"] == "_INBOX.x"
 
 
 async def test_rejected_crypto_handshake_skips_the_settings_query():

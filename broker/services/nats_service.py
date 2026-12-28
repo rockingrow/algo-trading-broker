@@ -715,10 +715,12 @@ class SystemEventConsumer:
     # the replay of recent signals so a reconnecting worker catches up on what
     # it missed while offline.
     #
-    # The crypto block and the magic map are read strictly: a worker keeps the
-    # ACK until it reconnects, so answering "not configured" or an empty map
-    # because one read failed would leave it misconfigured for good. A failed
-    # read answers WORKER_CONNECTED_ERROR instead, which the worker retries.
+    # The crypto block, the magic map and the account's settings are read strictly:
+    # a worker keeps the ACK until it reconnects, so answering "not configured", an
+    # empty map or "not blocked" because one read failed would leave it
+    # misconfigured for good. A failed read answers WORKER_CONNECTED_ERROR
+    # instead: the worker asks again in 30 seconds, opens nothing before its first
+    # ACK, and trades on with what it has after that.
     crypto_leverage: Optional[CryptoLeverageConfig] = None
     try:
       if event.market == MarketEnum.CRYPTO.value:
@@ -732,6 +734,7 @@ class SystemEventConsumer:
           return
 
       magic_map = await self._build_strategy_magic_map(strategies)
+      account_settings = await self._build_account_settings(event)
     except Exception as exc:
       log.error(
         "SYSTEM handshake account_id=%s: broker settings unreadable, "
@@ -743,7 +746,6 @@ class SystemEventConsumer:
       return
 
     retry_signals = await self._build_retry_signals(event.account_id, strategies, login)
-    account_settings = await self._build_account_settings(event)
 
     await self._reply_ack(
       reply_to,
@@ -796,36 +798,20 @@ class SystemEventConsumer:
     mid-storm. The global ``max_open_orders`` it resolves against is uncached
     for the same reason — see :meth:`_get_global_max_open_orders`.
 
-    Not cached also means not fatal: a failed read logs and hands the worker
-    the schema defaults, same as an account that has never run a command — then
-    still resolves, so the worker is never told ``max_open_orders: null``.
-    ``signal_blocked`` and ``risk_level`` are the exceptions. Their defaults are a
-    choice of their own: sent after a failed read, they would lift a ``/prevent``
-    or replace the level a running worker trades at. They are null then, which a
-    worker leaves as it is. One that has just started has nothing to keep and runs
-    unblocked until the next handshake or command.
+    Raises when either cannot be read, which :meth:`_answer_handshake` turns into
+    a refusal. Defaults instead would lift a ``/prevent``, raise the account's own
+    cap or drop its risk level until the worker connects again.
     """
     account_id = decompose_worker_id(event.account_id, event.market, event.gateway)
-    try:
-      raw = await self._accounts.get_settings(
-        account_id=account_id,
-        market=MarketTypeEnum(event.market),
-        gateway=event.gateway,
-      )
-    except Exception as exc:
-      log.exception(
-        "SYSTEM settings lookup failed account_id=%s: %s — using defaults",
-        account_id,
-        exc,
-      )
-      raw = None
-    resolved = resolve_account_settings(
+    raw = await self._accounts.get_settings(
+      account_id=account_id,
+      market=MarketTypeEnum(event.market),
+      gateway=event.gateway,
+    )
+    return resolve_account_settings(
       parse_account_settings(raw, account_id),
       global_max_open_orders=await self._get_global_max_open_orders(),
     )
-    if raw is None:
-      return resolved.model_copy(update={"signal_blocked": None, "risk_level": None})
-    return resolved
 
   async def _get_global_max_open_orders(self) -> int:
     """Read the broker-wide ``max_open_orders`` default — the cap an account
@@ -841,7 +827,9 @@ class SystemEventConsumer:
     the cost is bounded by reconnects, not by signal traffic, and a reconnect
     storm already does one per-account read per worker anyway.
     """
-    return parse_global_max_open_orders(await self._settings.get(MAX_OPEN_ORDERS_KEY))
+    return parse_global_max_open_orders(
+      await self._settings.get_strict(MAX_OPEN_ORDERS_KEY)
+    )
 
   async def _build_strategy_magic_map(
     self, strategies: list[str] | None

@@ -202,7 +202,7 @@ class AccountRepository(Protocol):
   # WORKER_CONNECTED handshake, written by the bot command that changed one.
   async def get_settings(
     self, account_id: str, market: MarketTypeEnum, gateway: str
-  ) -> dict | None: ...
+  ) -> dict: ...
 
   async def update_settings(
     self, account_uuid: uuid.UUID, patch: dict

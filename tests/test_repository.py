@@ -1055,18 +1055,18 @@ async def test_get_settings_empty_for_unknown_account(monkeypatch):
   assert result == {}
 
 
-async def test_get_settings_swallows_db_error(monkeypatch):
+async def test_get_settings_raises_a_db_error(monkeypatch):
   class BoomSession(FakeSession):
     async def execute(self, _stmt):
       raise RuntimeError("db down")
 
   _patch_session(monkeypatch, BoomSession(results=[]))
 
-  result = await SqlAlchemyAccountRepository().get_settings(
-    "acc-1", MarketTypeEnum.FOREX, "MT5"
-  )
-  # Not {}: that is an owner who set nothing, and it would reset the risk level.
-  assert result is None
+  # Not {}: that is an owner who set nothing, and it would lift a /prevent.
+  with pytest.raises(RuntimeError, match="db down"):
+    await SqlAlchemyAccountRepository().get_settings(
+      "acc-1", MarketTypeEnum.FOREX, "MT5"
+    )
 
 
 async def test_update_settings_returns_the_merged_blob(monkeypatch):

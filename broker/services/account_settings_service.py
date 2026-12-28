@@ -45,7 +45,6 @@ from broker.schemas.account_schema import (
   MarketTypeEnum,
   compose_worker_id,
 )
-from broker.schemas.risk_schema import RISK_LEVEL_DEFAULT
 from broker.schemas.publisher_schema import SystemActionEnum
 
 log = get_logger(__name__)
@@ -91,15 +90,9 @@ def resolve_account_settings(
   to this account too. Only an account that explicitly set its own value is
   pinned to it.
   """
-  unset: dict[str, int] = {}
   if settings.max_open_orders is None:
-    unset["max_open_orders"] = global_max_open_orders
-  # A hand-edited null in the row. On the wire it would mean "keep what you have".
-  if settings.signal_blocked is None:
-    unset["signal_blocked"] = False
-  if settings.risk_level is None:
-    unset["risk_level"] = RISK_LEVEL_DEFAULT
-  return settings.model_copy(update=unset) if unset else settings
+    return settings.model_copy(update={"max_open_orders": global_max_open_orders})
+  return settings
 
 
 def parse_account_settings(raw: object, account_id: str) -> AccountSettings:

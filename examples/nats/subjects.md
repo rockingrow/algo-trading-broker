@@ -161,9 +161,8 @@ travels inside one `WORKER_CONNECTED_ACK`:
   to replay.
 - `settings` — the worker's own `accounts.settings` blob: what its owner set
   from the bot — `signal_blocked` (`/prevent` → `true`, `/allow` → `false`),
-  `max_open_orders` (`/maxorders`) and `risk_level` (`/risk`, `0` = default).
-  `signal_blocked` and `risk_level` are `null` when the broker could not read the
-  account: keep yours. Always present and always complete — an
+  `max_open_orders` (`/maxorders`) and `risk_level` (`/risk`, `0` = default,
+  never `null`). Always present and always complete — an
   account that has never run a command gets the defaults — so a worker
   connecting after a restart, or reconnecting after being offline, honours what
   was set while it was away instead of coming up unblocked. The
