@@ -92,8 +92,14 @@ class FakeSettingRepo:
   def __init__(self):
     self.values = {}
     self.fail_set = False
+    self.fail_reads = False
 
   async def get(self, key):
+    return self.values.get(key)
+
+  async def get_strict(self, key):
+    if self.fail_reads:
+      raise ConnectionError("database unavailable")
     return self.values.get(key)
 
   async def get_many(self, keys):
@@ -174,6 +180,16 @@ class FakeAccountRepo:
 
   async def get_by_market(self, market):
     return [a for a in self.accounts if a.market == market]
+
+  async def get_settings(self, account_id, market, gateway):
+    for account in self.accounts:
+      if (account.account_id, account.market, account.gateway) == (
+        account_id,
+        market,
+        gateway,
+      ):
+        return dict(account.settings or {})
+    return {}
 
   async def update_settings(self, account_uuid, patch):
     for account in self.accounts:
@@ -1275,6 +1291,53 @@ def test_set_max_open_orders_pushes_one_message_per_addressable_account(ctx):
 
   targets = {p["account_id"] for p in ctx["publisher"].settings_updates}
   assert targets == {"FOREX-MT5-acc-1", "CRYPTO-BINANCE-7654321"}
+
+
+def test_set_max_open_orders_does_not_lift_a_prevent_given_during_the_push(ctx):
+  """Every account's block is read when its turn comes, not all at the start."""
+  accounts = ctx["account_repo"].accounts
+  accounts[0].gateway = "MT5"
+  later = _make_account(
+    account_id="7654321", market=MarketTypeEnum.CRYPTO, gateway="BINANCE"
+  )
+  accounts.append(later)
+  publisher = ctx["publisher"]
+  send = publisher.publish_system_settings_update
+
+  async def send_while_the_other_owner_blocks(**kwargs):
+    # A new blob, as a committed row is: the one read at the start does not change.
+    later.settings = {"signal_blocked": True}
+    await send(**kwargs)
+
+  publisher.publish_system_settings_update = send_while_the_other_owner_blocks
+  get_all = ctx["account_repo"].get_all
+
+  async def detached():
+    return [
+      _make_account(account_id=a.account_id, market=a.market, gateway=a.gateway)
+      for a in await get_all()
+    ]
+
+  ctx["account_repo"].get_all = detached
+  ctx["client"].post(
+    "/admin/settings/max-open-orders",
+    json={"max_open_orders": 8},
+    headers={"X-API-KEY": API_KEY},
+  )
+  pushed = {p["account_id"]: p["settings"] for p in publisher.settings_updates}
+  assert pushed["CRYPTO-BINANCE-7654321"].signal_blocked is True
+
+
+def test_set_max_open_orders_pushes_nothing_it_could_not_read(ctx):
+  ctx["account_repo"].accounts[0].gateway = "MT5"
+  ctx["setting_repo"].fail_reads = True
+  resp = ctx["client"].post(
+    "/admin/settings/max-open-orders",
+    json={"max_open_orders": 8},
+    headers={"X-API-KEY": API_KEY},
+  )
+  assert resp.status_code == 200
+  assert ctx["publisher"].settings_updates == []
 
 
 def test_set_max_open_orders_accepts_zero(ctx):

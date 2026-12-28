@@ -357,14 +357,16 @@ class BrokerClientUser(BrokerClient):
     )
 
   async def set_risk_level(
-    self, telegram_user_id: int, risk_level: int
+    self, telegram_user_id: int, risk_level: int, account_uuid: str
   ) -> Optional[dict[str, Any]]:
-    """Set the risk level of the user's active account, ``0`` for the default."""
+    """Set the risk level of the user's active account, ``0`` for the default.
+
+    Fails when that is no longer the account *account_uuid*."""
     return self._json_or_none(
       await self._request(
         "POST",
         self._path(self.ENDPOINTS.RISK_LEVEL, telegram_id=telegram_user_id),
-        json={"risk_level": risk_level},
+        json={"risk_level": risk_level, "account_id": account_uuid},
       )
     )
 

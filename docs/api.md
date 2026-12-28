@@ -493,7 +493,7 @@ Sets the owner's own cap for that account. Requires the `X-API-KEY` header.
 
 A negative value is `422`. The response is the same shape as the `GET`, reporting the effective value after the write.
 
-The value is **persisted before it is published**, like `/commands/prevent`: `accounts.settings` is what every handshake replays, so a DB failure fails the call outright (`500`, nothing published), while a failed push still leaves the intent recorded for the worker to pick up when it reconnects. On success the broker pushes the account's resolved `settings` block as a `SYSTEM.WORKER_SETTINGS_UPDATE` so a running worker applies it right away.
+The value is **persisted before it is published**, like `/commands/prevent`: `accounts.settings` is what every handshake replays, so a DB failure, also one while reading the broker-wide default, fails the call outright (`500`, nothing stored or published), while a failed push still leaves the intent recorded for the worker to pick up when it reconnects. On success the broker pushes the account's resolved `settings` block as a `SYSTEM.WORKER_SETTINGS_UPDATE` so a running worker applies it right away.
 
 ---
 
@@ -511,7 +511,7 @@ The risk level the owner picked for the caller's **active** account. Requires th
 
 ## POST `/v1/telegram/{telegram_user_id}/settings/risk-level`
 
-Sets that level. Same body and same response as the `GET`; anything but a whole number from `0` to `5` is `422`. Persisted first and then pushed as a `SYSTEM.WORKER_SETTINGS_UPDATE`, like the cap above, with the same `500` when it cannot be stored. Open positions are not changed.
+Sets that level. Same body and same response as the `GET`. The body may also name the account it is meant for, `"account_id": "<UUID>"`: when another one is active, nothing is changed and the answer is `409`. The bot always sends it, so a tap cannot reach an account the owner switched to meanwhile. Anything but a whole number from `0` to `5` is `422`. Persisted first and then pushed as a `SYSTEM.WORKER_SETTINGS_UPDATE`, like the cap above, with the same `500` when it cannot be stored. Open positions are not changed.
 
 ---
 

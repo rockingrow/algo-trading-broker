@@ -193,7 +193,7 @@ async def cb_risk(
     await call.answer()
     return
 
-  result = await broker.set_risk_level(call.from_user.id, int(level))
+  result = await broker.set_risk_level(call.from_user.id, int(level), shown_for)
   if result is None:
     # The buttons stay, so that the tap can be repeated.
     await call.answer("Failed to update the risk level. Try again.", show_alert=True)

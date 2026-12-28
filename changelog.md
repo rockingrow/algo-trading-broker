@@ -99,6 +99,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answers `WORKER_CONNECTED_ERROR` ("broker settings unavailable") and the worker
   asks again every 30 seconds. A running worker trades on with the settings it has.
   One that has just started opens nothing until the database answers.
+  `/maxorders` now fails with nothing changed when the broker-wide cap cannot be
+  read, instead of pushing the built-in one.
+- **Settings reach a worker in the order they were given.** `/maxorders`, a change of
+  the broker-wide cap and a handshake each send the account's whole block, and one
+  composed just before a `/prevent` could arrive after it and unblock the worker.
 - **An entry is no longer sent after its own FLAT.** An entry whose first
   publish failed was sent again up to three times whatever had happened since,
   and nothing closed the position it opened. It is now given up on when signals

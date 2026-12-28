@@ -698,6 +698,23 @@ async def test_unreadable_settings_refuse_the_handshake(market, gateway, unreada
   assert refusal["subject"] == "_INBOX.x"
 
 
+async def test_a_command_given_during_the_replay_lookup_is_in_the_ack():
+  """It was pushed already, so an older block in the ACK would undo it."""
+  accounts = FakeAccountRepo(settings={})
+
+  class SlowSignals(FakeSignalRepo):
+    async def list_recent_by_strategies(self, strategies, since_seconds):
+      accounts._settings = {"signal_blocked": True, "risk_level": 1}
+      return await super().list_recent_by_strategies(strategies, since_seconds)
+
+  consumer, _repo, publisher = _make_consumer(accounts=accounts, signals=SlowSignals())
+  await consumer.handle_subject_system(
+    FakeMsg(_worker_connected_payload(strategies=["S1"]), reply="_INBOX.crypto")
+  )
+  sent = publisher.acks[0]["settings"]
+  assert (sent.signal_blocked, sent.risk_level) == (True, 1)
+
+
 async def test_rejected_crypto_handshake_skips_the_settings_query():
   # Same reason as the signals query: nothing to configure on a worker we are
   # about to reject.

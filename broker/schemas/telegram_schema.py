@@ -158,6 +158,18 @@ class RiskLevelBody(BaseModel):
   )
 
 
+class RiskLevelRequest(RiskLevelBody):
+  """The level to set, and optionally for which account."""
+
+  account_id: Optional[uuid.UUID] = Field(
+    default=None,
+    description=(
+      "UUID of the account the level is meant for. The request is refused with 409 "
+      "when another one is active. Omitted: whichever is active."
+    ),
+  )
+
+
 class CommandResultResponse(BaseModel):
   """Result of publishing a control command on behalf of a user."""
 

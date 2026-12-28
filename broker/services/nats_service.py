@@ -150,6 +150,7 @@ from broker.services.broadcast_service import BroadcastRecordError
 from broker.services.jetstream_service import JetStreamPullWorker, delivery_count
 from broker.services.account_settings_service import (
   parse_account_settings,
+  account_settings_lock,
   parse_global_max_open_orders,
   resolve_account_settings,
 )
@@ -734,28 +735,46 @@ class SystemEventConsumer:
           return
 
       magic_map = await self._build_strategy_magic_map(strategies)
-      account_settings = await self._build_account_settings(event)
     except Exception as exc:
-      log.error(
-        "SYSTEM handshake account_id=%s: broker settings unreadable, "
-        "answering ERROR so the worker retries: %s",
-        event.account_id,
-        exc,
-      )
-      await self._reply_error(reply_to, event.account_id, "broker settings unavailable")
+      await self._refuse_unreadable(reply_to, event.account_id, exc)
       return
 
     retry_signals = await self._build_retry_signals(event.account_id, strategies, login)
 
-    await self._reply_ack(
-      reply_to,
-      event.account_id,
-      strategy_magic_map=magic_map,
-      retry_signals=retry_signals,
-      settings=account_settings,
-      crypto_leverage_init=crypto_leverage,
-      strategies=strategies if login is None else self._workers.strategies_of(login),
+    # Read last and answered under the account's lock: a /prevent, /risk or /maxorders
+    # given meanwhile has been pushed already, and an older block in the ACK would
+    # undo it on the worker.
+    async with account_settings_lock(
+      decompose_worker_id(event.account_id, event.market, event.gateway),
+      event.market,
+      event.gateway,
+    ):
+      try:
+        account_settings = await self._build_account_settings(event)
+      except Exception as exc:
+        await self._refuse_unreadable(reply_to, event.account_id, exc)
+        return
+      await self._reply_ack(
+        reply_to,
+        event.account_id,
+        strategy_magic_map=magic_map,
+        retry_signals=retry_signals,
+        settings=account_settings,
+        crypto_leverage_init=crypto_leverage,
+        strategies=strategies if login is None else self._workers.strategies_of(login),
+      )
+
+  async def _refuse_unreadable(
+    self, reply_to: str, account_id: str, exc: Exception
+  ) -> None:
+    """Answer that the database could not be read. The worker asks again later."""
+    log.error(
+      "SYSTEM handshake account_id=%s: broker settings unreadable, "
+      "answering ERROR so the worker retries: %s",
+      account_id,
+      exc,
     )
+    await self._reply_error(reply_to, account_id, "broker settings unavailable")
 
   async def _remember_worker(self, event: SystemWorkerConnectedSignal) -> None:
     """Store the market/gateway this worker announced on its ``accounts`` row.

@@ -10,6 +10,7 @@ from broker.logger import get_logger
 from broker.schemas.account_schema import MarketTypeEnum, compose_worker_id
 from broker.schemas.publisher_schema import SystemActionEnum
 from broker.services.account_settings_service import (
+  account_settings_lock,
   parse_account_settings,
   parse_global_max_open_orders,
   push_worker_settings_update,
@@ -114,28 +115,48 @@ async def push_max_open_orders(
   about each row twice to save one message on a subject the worker is already
   subscribed to.
 
+  Each block is read and sent under the account's own lock. The rows of one early
+  ``get_all`` would be stale by the last account, and lift a ``/prevent`` sent since.
+
   Best-effort, like the crypto push: the setting is committed and reaches every
   worker on its next handshake regardless, so a failure is logged rather than
-  surfaced to the admin caller.
+  surfaced to the admin caller. An account that cannot be read is skipped, because
+  its worker is better off with the settings it has than with defaults.
   """
-  global_value = parse_global_max_open_orders(
-    await setting_repo.get(MAX_OPEN_ORDERS_KEY)
-  )
-
   accounts = await account_repo.get_all()
   if not accounts:
     log.info("WORKER_SETTINGS_UPDATE push: no accounts to notify")
     return
 
   for account in accounts:
-    resolved = resolve_account_settings(
-      parse_account_settings(account.settings, account.account_id),
-      global_max_open_orders=global_value,
-    )
-    await push_worker_settings_update(
-      publisher,
-      account_id=account.account_id,
-      market=account.market,
-      gateway=account.gateway,
-      settings=resolved,
-    )
+    if not account.gateway:
+      log.info(
+        "WORKER_SETTINGS_UPDATE push skipped for account_id=%s: gateway not set yet",
+        account.account_id,
+      )
+      continue
+    async with account_settings_lock(
+      account.account_id, account.market, account.gateway
+    ):
+      try:
+        raw_cap = await setting_repo.get_strict(MAX_OPEN_ORDERS_KEY)
+        raw_settings = await account_repo.get_settings(
+          account.account_id, account.market, account.gateway
+        )
+      except Exception as exc:
+        log.exception(
+          "WORKER_SETTINGS_UPDATE push skipped for account_id=%s: %s",
+          account.account_id,
+          exc,
+        )
+        continue
+      await push_worker_settings_update(
+        publisher,
+        account_id=account.account_id,
+        market=account.market,
+        gateway=account.gateway,
+        settings=resolve_account_settings(
+          parse_account_settings(raw_settings, account.account_id),
+          global_max_open_orders=parse_global_max_open_orders(raw_cap),
+        ),
+      )

@@ -369,6 +369,10 @@ value *that* account resolves to — so an account with its own cap receives the
 value it already had rather than the new default. Best-effort on the same terms
 as above.
 
+Because every message carries the whole block, the broker sends an account's
+settings, `/prevent` and handshake answers in the order in which they were stored.
+An account that cannot be read is skipped rather than sent defaults.
+
 ### Strategies changed while connected
 
 `/admin_worker_strategies` sends the worker a `WORKER_STRATEGIES_UPDATE` on `WORKER.<login>.SYSTEM`, before the first signal of a new strategy can follow it on the same connection:

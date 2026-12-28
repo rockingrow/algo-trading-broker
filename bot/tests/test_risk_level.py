@@ -48,13 +48,15 @@ class FakeState:
 class FakeBroker:
   def __init__(self, level: Optional[int] = 0, fails: bool = False) -> None:
     self._level, self._fails = level, fails
-    self.set_calls: list[int] = []
+    self.set_calls: list[tuple[int, str]] = []
 
   async def get_risk_level(self, telegram_user_id: int):
     return None if self._level is None else {"risk_level": self._level}
 
-  async def set_risk_level(self, telegram_user_id: int, risk_level: int):
-    self.set_calls.append(risk_level)
+  async def set_risk_level(
+    self, telegram_user_id: int, risk_level: int, account_uuid: str
+  ):
+    self.set_calls.append((risk_level, account_uuid))
     return None if self._fails else {"risk_level": risk_level}
 
 
@@ -87,7 +89,7 @@ async def test_a_tap_sets_the_level(index, expected, label):
   _, buttons = await _buttons(3)
   call, broker = FakeCall(buttons[index].callback_data), FakeBroker()
   await cb_risk(call, ACCOUNT, broker)
-  assert broker.set_calls == [expected]
+  assert broker.set_calls == [(expected, ACCOUNT["id"])]
   assert label in call.message.texts[-1] and "acc-1" in call.message.texts[-1]
 
 
