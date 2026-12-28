@@ -23,6 +23,16 @@ from broker.settings import settings
 # ── In-memory fakes implementing the Protocols ──────────────────────
 
 
+EXITS = [
+  SignalActionEnum.TP1,
+  SignalActionEnum.TP2,
+  SignalActionEnum.TP,
+  SignalActionEnum.SL,
+  SignalActionEnum.R_SL,
+  SignalActionEnum.FLAT,
+]
+
+
 class FakeSignalRepository:
   def __init__(self, return_id: str | None = None, existing: dict | None = None):
     self.return_id = return_id or str(uuid.uuid4())
@@ -38,8 +48,9 @@ class FakeSignalRepository:
     # The status each log_signal call was asked to write, so a test can tell a
     # persisted rejection from a persisted queue entry.
     self.logged_statuses: list[SignalStatusEnum] = []
-    # What cycle_entry_was_rejected answers, and what it was asked about.
-    self.cycle_rejected = False
+    # What cycle_entry_was_rejected answers, and what it was asked about. None
+    # reads the answer off the stored rows, as the real query does.
+    self.cycle_rejected: bool | None = None
     self.cycle_lookup_raises = False
     self.cycle_lookups: list[tuple[str, str | None]] = []
     # Rows keyed by str(uuid). Each row is a SimpleNamespace with attributes
@@ -122,7 +133,16 @@ class FakeSignalRepository:
     self.cycle_lookups.append((strategy, signal_uxid))
     if self.cycle_lookup_raises:
       raise RuntimeError("database unavailable")
-    return self.cycle_rejected
+    if self.cycle_rejected is not None:
+      return self.cycle_rejected
+    entries = [
+      row.status
+      for row in self._rows.values()
+      if row.raw["strategy"] == strategy
+      and row.raw["signal_uxid"] == signal_uxid
+      and row.raw["position"]["action"] in ("LONG", "SHORT")
+    ]
+    return bool(entries) and all(s == SignalStatusEnum.REJECTED for s in entries)
 
   async def get_by_delivery_key(self, delivery_key):
     self.delivery_lookups.append(delivery_key)
@@ -584,18 +604,85 @@ async def test_handle_enqueued_flat_uses_publish_flat():
   assert signal_repo.published_ids == [result["signal_id"]]
 
 
-async def test_handle_enqueued_blocked_signal_notifies_and_drops():
+@pytest.mark.parametrize("action", [SignalActionEnum.LONG, SignalActionEnum.SHORT])
+async def test_a_blocked_entry_is_stored_as_rejected_and_not_sent(action):
   service, publisher, notifier, broadcaster, signal_repo = _make_service(blocked=True)
-  result = await service.handle_enqueued(payload=_payload())
-  assert result["status"] == "blocked"
-  # A blocked signal is not persisted and is not fanned out.
-  assert signal_repo.logged == []
-  assert publisher.published == []
-  assert publisher.flats == []
+  result = await service.handle_enqueued(payload=_payload(action=action))
+  assert result["status"] == "rejected"
+  assert signal_repo.logged_statuses == [SignalStatusEnum.REJECTED]
+  assert signal_repo._rows[result["signal_id"]].attempts == 0
+  assert publisher.sent == []
   # But the operator is still notified — a *block* is an operational event, not
   # a signal, so it stays on the notifier and never reaches the broadcaster.
-  assert len(notifier.messages) == 1
+  assert len(notifier.messages) == 1 and "blocked" in notifier.messages[0]
   assert broadcaster.calls == []
+
+
+@pytest.mark.parametrize("setting", ["on", "unreadable"])
+@pytest.mark.parametrize("action", EXITS)
+async def test_a_block_lets_every_exit_through(action, setting):
+  """The producer sends an exit once, and the position it closes is open."""
+  service, publisher, notifier, broadcaster, signal_repo = _make_service(blocked=True)
+  service._settings.read_fails = setting == "unreadable"
+
+  result = await service.handle_enqueued(payload=_payload(action=action))
+
+  assert result["status"] == "accepted"
+  assert publisher.sent == [result["signal_id"]]
+  assert len(broadcaster.calls) == 1 and notifier.messages == []
+
+
+@pytest.mark.parametrize("lifted", [False, True])
+@pytest.mark.parametrize("action", EXITS)
+async def test_the_exit_of_a_blocked_entry_is_refused(action, lifted):
+  """No worker opened anything for it. One that holds a position per symbol would
+  close an earlier cycle with it, also when the block is gone by then."""
+  service, publisher, _, _, signal_repo = _make_service(blocked=True)
+  await service.handle_enqueued(payload=_payload(signal_uxid="B" * 16))
+  service._settings.values["signal_blocked"] = "0" if lifted else "1"
+
+  signal_repo.return_id = str(uuid.uuid4())
+  result = await service.handle_enqueued(
+    payload=_payload(action=action, signal_uxid="B" * 16)
+  )
+  assert result["status"] == "rejected" and publisher.sent == []
+
+  signal_repo.return_id = str(uuid.uuid4())
+  await service.handle_enqueued(payload=_payload(action=action, signal_uxid="A" * 16))
+  assert len(publisher.sent) == 1
+
+
+async def test_a_blocked_entry_that_cannot_be_stored_goes_back_to_jetstream():
+  service, publisher, notifier, _, _ = _make_service(
+    blocked=True, signal_id="__persist_fail__"
+  )
+  with pytest.raises(RuntimeError):
+    await service.handle_enqueued(payload=_payload())
+  # Told once the decision is on record, not on every one of the redeliveries.
+  assert notifier.messages == [] and publisher.sent == []
+
+
+async def test_a_redelivered_blocked_entry_is_not_reported_or_sent_again():
+  service, publisher, notifier, _, signal_repo = _make_service(blocked=True)
+  await service.handle_enqueued(payload=_payload(), delivery_key="seq:abc")
+  for blocked in ("1", "0"):
+    service._settings.values["signal_blocked"] = blocked
+    result = await service.handle_enqueued(
+      payload=_payload(), delivery_key="seq:abc", redelivered=True
+    )
+    assert result["status"] == "duplicate"
+  assert len(notifier.messages) == 1 and publisher.sent == []
+
+
+async def test_an_interrupted_exit_is_finished_under_a_block():
+  service, publisher, _, _, signal_repo = _make_service(blocked=True)
+  payload = _payload(action=SignalActionEnum.SL)
+  signal_id = await signal_repo.log_signal(payload, delivery_key="seq:abc")
+
+  result = await service.handle_enqueued(
+    payload=payload, delivery_key="seq:abc", redelivered=True
+  )
+  assert result["status"] == "accepted" and publisher.sent == [signal_id]
 
 
 async def test_handle_enqueued_persist_failure_raises_for_jetstream_redelivery():
@@ -1158,10 +1245,12 @@ async def test_a_blocked_redelivery_closes_its_interrupted_row():
     payload=_payload(), delivery_key="seq:abc", redelivered=True
   )
 
-  assert result == {"status": "blocked"}
-  # Not left QUEUED with no attempt, where nothing would ever revisit it.
+  assert result == {"status": "abandoned", "signal_id": signal_id}
+  # Not left QUEUED with no attempt, where nothing would ever revisit it. FAILED
+  # and not REJECTED: the first fan-out may have arrived, so its exits must pass.
   assert signal_repo._rows[signal_id].status == SignalStatusEnum.FAILED
   assert publisher.published == []
+  assert len(notifier.messages) == 1 and "blocked" in notifier.messages[0]
 
 
 async def test_an_unrecorded_publish_failure_is_handed_back_to_jetstream():

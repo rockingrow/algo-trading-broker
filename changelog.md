@@ -96,6 +96,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The broker starts again with `TELEGRAM_LOG_ERRORS_ENABLED=true`.** With that
   and `TELEGRAM_ENABLED` on, the migration step crashed on a circular import
   (`cannot import name 'Account'`) and the container restarted forever.
+- **The block switch no longer drops the exits of open trades.** With
+  `signal_blocked` on (`POST /admin/settings/block-signal`, `/admin_settings`) the
+  broker dropped every signal, the TP, SL and `FLAT` of positions already open
+  included, and nothing sent them later. It now stops `LONG` and `SHORT` only. A
+  blocked entry is stored as `REJECTED` instead of leaving no trace, so the exits
+  of its own cycle are refused, also after the block is lifted: they used to reach
+  the workers then and could close another trade on the symbol. The operator
+  message names the strategy, action and cycle. **If you used the switch to freeze
+  open positions, it no longer does that.** `/prevent` for one account is decided
+  in the worker, which has the same fix. **Update with the switch off**: an entry
+  the old version blocked left no record, so its exits would be sent. The same
+  holds for producers that send no `signal_uxid`, whose exits cannot be tied to
+  the entry they belong to.
 - **A database error no longer lifts `/prevent` or an account's own limits.** When a
   worker connected while the broker could not read its account, it was told the
   defaults: not blocked, the broker-wide cap on open positions. The broker now

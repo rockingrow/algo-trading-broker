@@ -19,7 +19,7 @@
 | `risk_percent` | Numeric(10,4) | Risk percentage for position sizing |
 | `is_scale_position` | Boolean | Whether this signal scales into an existing position |
 | `scale_strategy` | String(50) (Nullable) | Scale-in strategy name (e.g. `add_on_pullback`) |
-| `status` | Enum | Delivery state: `QUEUED` on insert, `PUBLISHED` once the NATS server has the signal, `FAILED` once every attempt has been exhausted — or at once when the payload cannot be parsed into a `TradingSignal`, or when an entry may no longer be sent again (blocked, too old, or an exit of its cycle came first) — and `REJECTED` for a signal the broker decided not to deliver at all (a strategy named after a system subject, a stale entry, or a close whose cycle's entry was itself rejected; see [the rejection gates](nats.md#jetstream-signal-pipeline)). Both terminal states are excluded from the reconnect replay, and a `REJECTED` row carries `attempts = 0` so the retry job never picks it up |
+| `status` | Enum | Delivery state: `QUEUED` on insert, `PUBLISHED` once the NATS server has the signal, `FAILED` once every attempt has been exhausted — or at once when the payload cannot be parsed into a `TradingSignal`, or when an entry may no longer be sent again (blocked, too old, or an exit of its cycle came first) — and `REJECTED` for a signal the broker decided not to deliver at all (a strategy named after a system subject, an entry that is stale or came while `signal_blocked` was on, or a close whose cycle's entry was itself rejected; see [the rejection gates](nats.md#jetstream-signal-pipeline)). Both terminal states are excluded from the reconnect replay, and a `REJECTED` row carries `attempts = 0` so the retry job never picks it up |
 | `attempts` | Integer | Remaining fan-out attempts (seeded from `settings.signal.MAX_ATTEMPTS`, default `3`). Decremented on failure; `0` marks the row `FAILED`. |
 | `last_attempt` | DateTime (Nullable) | Timestamp of the most recent fan-out attempt (`NULL` before the first attempt). Drives the retry job's minimum-gap filter. |
 | `broadcast_at` | DateTime (Nullable) | When this signal's line was written onto its broadcast cycle. The two halves of a fan-out settle separately — the publish to the workers cannot be taken back, the cycle write can fail on its own — so `status = PUBLISHED` with `NULL` here means "the NATS server has it, the cycle record is still owed". That is the one state a redelivery resumes, and it retries the cycle write alone rather than publishing again. Also set on a row that is still `QUEUED`: the cycle write does not wait for the publish. Backfilled for rows that were already `PUBLISHED` when the column appeared. |
@@ -298,7 +298,7 @@ position on the same symbol.
 
 | Key | Default | Admin endpoint | Description |
 | --- | ------- | --------------- | ----------- |
-| `signal_blocked` | `"0"` | `POST /admin/settings/block-signal` | Pause signal forwarding to workers |
+| `signal_blocked` | `"0"` | `POST /admin/settings/block-signal` | Stop forwarding new entries to workers. Exits still go out |
 | `silent_signal` | `"0"` | `POST /admin/settings/silent-signal` | Mute Telegram signal notifications |
 | `notification_include_signal_raw` | `"0"` | `POST /admin/settings/include-signal-raw` | Append indicators/inputs to notifications |
 | `crypto_allowed_symbol` | `"BTC,ETH"` | `POST /admin/settings/crypto-allowed-symbol` | Comma-separated list of crypto symbols pushed to workers via `SYSTEM.CRYPTO_LEVERAGE_INIT` |
