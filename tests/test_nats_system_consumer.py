@@ -677,13 +677,14 @@ async def test_settings_lookup_failure_still_sends_the_rest_of_the_config():
   )
 
   assert len(publisher.acks) == 1
-  assert publisher.acks[0]["settings"].signal_blocked is False
+  assert publisher.acks[0]["settings"].max_open_orders is not None
   assert publisher.acks[0]["crypto_leverage_init"].default_leverage == 10
 
 
 @pytest.mark.parametrize("failure", ["none", "raises"])
-async def test_a_failed_settings_read_does_not_reset_the_risk_level(failure):
-  """0 is a choice ("default"): a running worker on level 1 would take it."""
+async def test_a_failed_settings_read_changes_neither_block_nor_risk_level(failure):
+  """False lifts a /prevent and 0 is a choice ("default"): a running worker would
+  open positions its owner blocked, or leave the level it is on."""
 
   class UnreadableRepo(FakeAccountRepo):
     async def get_settings(self, account_id, market, gateway) -> dict | None:
@@ -696,6 +697,7 @@ async def test_a_failed_settings_read_does_not_reset_the_risk_level(failure):
     FakeMsg(_worker_connected_payload(), reply="_INBOX.crypto")
   )
   sent = publisher.acks[0]["settings"]
+  assert sent.signal_blocked is None
   assert sent.risk_level is None
   assert sent.max_open_orders is not None
 
@@ -709,6 +711,18 @@ async def test_a_readable_account_always_sends_its_risk_level(stored, sent):
     FakeMsg(_worker_connected_payload(), reply="_INBOX.crypto")
   )
   assert publisher.acks[0]["settings"].risk_level == sent
+
+
+@pytest.mark.parametrize(
+  "stored, sent",
+  [({}, False), ({"signal_blocked": True}, True), ({"signal_blocked": None}, False)],
+)
+async def test_a_readable_account_always_sends_its_block(stored, sent):
+  consumer, _repo, publisher = _make_consumer(accounts=FakeAccountRepo(settings=stored))
+  await consumer.handle_subject_system(
+    FakeMsg(_worker_connected_payload(), reply="_INBOX.crypto")
+  )
+  assert publisher.acks[0]["settings"].signal_blocked is sent
 
 
 async def test_rejected_crypto_handshake_skips_the_settings_query():

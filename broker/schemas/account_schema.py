@@ -116,11 +116,13 @@ class AccountSettings(BaseModel):
 
   # Written by POST /v1/telegram/{id}/commands/prevent: /prevent sets it True
   # (the endpoint publishes BLOCK_SIGNAL), /allow sets it False (ALLOW_SIGNAL).
-  signal_blocked: bool = Field(
+  # Null only on the wire, after a failed read of the row: "leave it as it is".
+  signal_blocked: Optional[bool] = Field(
     default=False,
     description=(
       "True when the owner has blocked new entries for this account "
-      "(bot /prevent); False after /allow."
+      "(bot /prevent); False after /allow. Null when the broker could not read "
+      "the account: the worker keeps the state it has."
     ),
   )
 

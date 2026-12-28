@@ -799,9 +799,11 @@ class SystemEventConsumer:
     Not cached also means not fatal: a failed read logs and hands the worker
     the schema defaults, same as an account that has never run a command — then
     still resolves, so the worker is never told ``max_open_orders: null``.
-    ``risk_level`` is the exception: its default is a choice of its own, and
-    sending it would silently replace the level a running worker trades at. After
-    a failed read it is null, which a worker leaves as it is.
+    ``signal_blocked`` and ``risk_level`` are the exceptions. Their defaults are a
+    choice of their own: sent after a failed read, they would lift a ``/prevent``
+    or replace the level a running worker trades at. They are null then, which a
+    worker leaves as it is. One that has just started has nothing to keep and runs
+    unblocked until the next handshake or command.
     """
     account_id = decompose_worker_id(event.account_id, event.market, event.gateway)
     try:
@@ -822,7 +824,7 @@ class SystemEventConsumer:
       global_max_open_orders=await self._get_global_max_open_orders(),
     )
     if raw is None:
-      return resolved.model_copy(update={"risk_level": None})
+      return resolved.model_copy(update={"signal_blocked": None, "risk_level": None})
     return resolved
 
   async def _get_global_max_open_orders(self) -> int:

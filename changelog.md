@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and sent again on every connect. Backed by `GET` and `POST
   /v1/telegram/{telegram_user_id}/settings/risk-level`. No database change is
   required. A handshake that cannot read the account sends `null`, so a running
-  worker keeps its level. Update the workers first: an older one ignores the setting and logs an
-  error about it on every connect.
+  worker keeps its level. Update the workers first: an older one ignores the
+  setting and logs an error about it on every connect.
 - **An entry can carry the same trade at five risks.** `position.risk_levels` is
   optional and holds price, quantity, SL, TP and risk for the levels `"1"` to
   `"5"`. It is forwarded to the workers as it came. The other fields stay the
@@ -94,6 +94,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A database error no longer lifts `/prevent`.** When a worker reconnected while
+  the broker could not read its account, the broker told it that the account was not
+  blocked, and it opened positions again while the block still stood. It now sends
+  `null` and the running worker keeps its state. A worker that has just started has
+  no state to keep and still comes up unblocked.
 - **An entry is no longer sent after its own FLAT.** An entry whose first
   publish failed was sent again up to three times whatever had happened since,
   and nothing closed the position it opened. It is now given up on when signals

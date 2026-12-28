@@ -94,8 +94,10 @@ def resolve_account_settings(
   unset: dict[str, int] = {}
   if settings.max_open_orders is None:
     unset["max_open_orders"] = global_max_open_orders
+  # A hand-edited null in the row. On the wire it would mean "keep what you have".
+  if settings.signal_blocked is None:
+    unset["signal_blocked"] = False
   if settings.risk_level is None:
-    # A hand-edited null. On the wire it would mean "keep the level you have".
     unset["risk_level"] = RISK_LEVEL_DEFAULT
   return settings.model_copy(update=unset) if unset else settings
 
