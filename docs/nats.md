@@ -261,7 +261,7 @@ The `settings` block of the ACK carries what the account's **owner** set from th
 | --- | ---- | ------ | ------- |
 | `signal_blocked` | bool (default `false`) | bot `/prevent` → `true`, `/allow` → `false` | The owner has blocked new entries for this account. Same state the `BLOCK_SIGNAL` / `ALLOW_SIGNAL` ADMIN messages push live |
 | `max_open_orders` | int (never `null` on the wire) | bot `/maxorders`, else the `max_open_orders` `BrokerSetting` | How many positions the account may hold at once; `0` disables the cap. This is what the worker enforces as its `MAX_OPEN_ORDERS` limit |
-| `risk_level` | int `0`–`5` (default `0`, never `null`) | bot `/risk` | The risk of every new entry, for all books: level N takes the signal's `risk_levels[N]`. `0` leaves it to the worker's `.env`, else to the signal. It is a number because a worker reads `null` as "not pushed" and would stay on the old level |
+| `risk_level` | int `0`–`5` (default `0`) or `null` | bot `/risk` | The risk of every new entry, for all books: level N takes the signal's `risk_levels[N]`. `0` leaves it to the worker's `.env`, else to the signal. A worker reads `null` as "not pushed" and keeps its level, so the default is always sent as `0`; `null` is sent only when the broker could not read the account |
 
 **`max_open_orders` has two scopes, and the worker sees one.** The owner's own
 value lives in `accounts.settings`; when they have set none, the account

@@ -799,6 +799,9 @@ class SystemEventConsumer:
     Not cached also means not fatal: a failed read logs and hands the worker
     the schema defaults, same as an account that has never run a command — then
     still resolves, so the worker is never told ``max_open_orders: null``.
+    ``risk_level`` is the exception: its default is a choice of its own, and
+    sending it would silently replace the level a running worker trades at. After
+    a failed read it is null, which a worker leaves as it is.
     """
     account_id = decompose_worker_id(event.account_id, event.market, event.gateway)
     try:
@@ -814,10 +817,13 @@ class SystemEventConsumer:
         exc,
       )
       raw = None
-    return resolve_account_settings(
+    resolved = resolve_account_settings(
       parse_account_settings(raw, account_id),
       global_max_open_orders=await self._get_global_max_open_orders(),
     )
+    if raw is None:
+      return resolved.model_copy(update={"risk_level": None})
+    return resolved
 
   async def _get_global_max_open_orders(self) -> int:
     """Read the broker-wide ``max_open_orders`` default — the cap an account

@@ -37,6 +37,14 @@ class FakeCall:
     self.alerts.append(text)
 
 
+class FakeState:
+  def __init__(self) -> None:
+    self.cleared = 0
+
+  async def clear(self) -> None:
+    self.cleared += 1
+
+
 class FakeBroker:
   def __init__(self, level: Optional[int] = 0, fails: bool = False) -> None:
     self._level, self._fails = level, fails
@@ -52,7 +60,7 @@ class FakeBroker:
 
 async def _buttons(level: int):
   message = FakeMessage()
-  await cmd_risk(message, ACCOUNT, FakeBroker(level))
+  await cmd_risk(message, FakeState(), ACCOUNT, FakeBroker(level))
   return message, [b for row in message.markup.inline_keyboard for b in row]
 
 
@@ -68,7 +76,7 @@ async def test_the_prompt_offers_every_level_and_ticks_the_current_one(level, ti
 
 async def test_a_failed_read_offers_no_buttons():
   message = FakeMessage()
-  await cmd_risk(message, ACCOUNT, FakeBroker(None))
+  await cmd_risk(message, FakeState(), ACCOUNT, FakeBroker(None))
   assert message.markup is None and "Failed" in message.texts[0]
 
 
@@ -97,3 +105,10 @@ async def test_a_failed_write_keeps_the_buttons():
   await cb_risk(call, ACCOUNT, FakeBroker(fails=True))
   assert call.message.texts == []
   assert "Failed" in call.alerts[0]
+
+
+async def test_risk_ends_an_open_maxorders_prompt():
+  """Otherwise a level typed instead of tapped becomes the cap on open orders."""
+  state = FakeState()
+  await cmd_risk(FakeMessage(), state, ACCOUNT, FakeBroker())
+  assert state.cleared == 1

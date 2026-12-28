@@ -32,7 +32,7 @@ def payload_idempotency_key(payload: WebhookPayload) -> str:
   showing a single line. This key is what makes "the same alert" a fact about
   the payload instead.
 
-  The digest covers the whole payload bar ``token`` (the shared secret, which
+  The digest covers the whole payload bar ``risk_levels`` (below) and ``token`` (the shared secret, which
   says nothing about which alert this is), with object keys sorted so field
   order cannot change the key. Covering *every* field is deliberate: it can
   only ever merge two alerts that agree on price, quantity, levels,
@@ -41,15 +41,15 @@ def payload_idempotency_key(payload: WebhookPayload) -> str:
   a trade. A genuine second scale-in on the same bar differs in price or
   quantity and therefore keys differently.
 
-  ``risk_levels`` counts only when it is there. A null key would change the
-  digest of every alert without levels, so one that is resent while a broker is
-  being updated would look new and open a second position.
+  ``risk_levels`` is the one other field left out. Brokers before it dropped the
+  field and hashed the alert without it, so counting it would make an alert that is
+  resent across the update look new and open a second position. Nothing is lost:
+  the levels are derived from the fields that do count.
   """
-  content = payload.model_dump(mode="json", exclude={"token"})
-  if content["position"].get("risk_levels") is None:
-    content["position"].pop("risk_levels", None)
   canonical = json.dumps(
-    content,
+    payload.model_dump(
+      mode="json", exclude={"token": True, "position": {"risk_levels"}}
+    ),
     sort_keys=True,
     separators=(",", ":"),
   )

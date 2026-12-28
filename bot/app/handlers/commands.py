@@ -159,8 +159,13 @@ async def prompt_max_orders_text(message: Message) -> None:
 
 @router.message(Command("risk"))
 async def cmd_risk(
-  message: Message, account: dict[str, Any], broker: BrokerClientUser
+  message: Message,
+  state: FSMContext,
+  account: dict[str, Any],
+  broker: BrokerClientUser,
 ) -> None:
+  # A level typed instead of tapped must not answer an open /maxorders prompt.
+  await state.clear()
   current = await broker.get_risk_level(message.from_user.id)
   if current is None:
     await message.answer(f"{emojis.WARNING} Failed to fetch the current risk level.")

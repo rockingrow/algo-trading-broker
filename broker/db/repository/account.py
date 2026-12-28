@@ -779,7 +779,7 @@ class SqlAlchemyAccountRepository:
 
   async def get_settings(
     self, account_id: str, market: MarketTypeEnum, gateway: str
-  ) -> dict:
+  ) -> dict | None:
     """Return the ``settings`` blob of a worker's account row.
 
     Read on every ``WORKER_CONNECTED`` handshake to fill the ``settings`` block
@@ -788,8 +788,9 @@ class SqlAlchemyAccountRepository:
     may just have inserted it. It may also have failed, so a legacy row without a
     gateway still counts where it is certain to be this worker's.
 
-    Returns ``{}`` for an unknown account or a failed read: a worker gets the
-    schema defaults rather than no configuration at all.
+    Returns ``{}`` for an unknown account and ``None`` for a failed read. A worker
+    gets a configuration either way, but only the first is an owner who set
+    nothing.
     """
     try:
       async with _session.get_session() as session:
@@ -808,7 +809,7 @@ class SqlAlchemyAccountRepository:
         gateway,
         exc,
       )
-      return {}
+      return None
 
   async def update_settings(self, account_uuid: uuid.UUID, patch: dict) -> dict | None:
     """Merge *patch* into an account's ``settings`` and return the new blob.

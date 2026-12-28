@@ -1065,7 +1065,8 @@ async def test_get_settings_swallows_db_error(monkeypatch):
   result = await SqlAlchemyAccountRepository().get_settings(
     "acc-1", MarketTypeEnum.FOREX, "MT5"
   )
-  assert result == {}
+  # Not {}: that is an owner who set nothing, and it would reset the risk level.
+  assert result is None
 
 
 async def test_update_settings_returns_the_merged_blob(monkeypatch):

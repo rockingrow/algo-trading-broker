@@ -139,14 +139,16 @@ class AccountSettings(BaseModel):
   )
 
   # Written by POST /v1/telegram/{id}/settings/risk-level (bot /risk).
-  risk_level: int = Field(
+  # Null only on the wire, after a failed read of the row: "leave it as it is".
+  risk_level: Optional[int] = Field(
     default=RISK_LEVEL_DEFAULT,
     ge=RISK_LEVEL_DEFAULT,
     le=max(RISK_LEVELS),
     description=(
       "Risk level of every new entry of this account (bot /risk): 1-5, where "
       "level N risks N percent. 0 is the default: the worker follows its own "
-      ".env, else the risk of each signal."
+      ".env, else the risk of each signal. Null when the broker could not read "
+      "the account: the worker keeps the level it has."
     ),
   )
 

@@ -681,6 +681,36 @@ async def test_settings_lookup_failure_still_sends_the_rest_of_the_config():
   assert publisher.acks[0]["crypto_leverage_init"].default_leverage == 10
 
 
+@pytest.mark.parametrize("failure", ["none", "raises"])
+async def test_a_failed_settings_read_does_not_reset_the_risk_level(failure):
+  """0 is a choice ("default"): a running worker on level 1 would take it."""
+
+  class UnreadableRepo(FakeAccountRepo):
+    async def get_settings(self, account_id, market, gateway) -> dict | None:
+      if failure == "raises":
+        raise RuntimeError("db down")
+      return None
+
+  consumer, _repo, publisher = _make_consumer(accounts=UnreadableRepo())
+  await consumer.handle_subject_system(
+    FakeMsg(_worker_connected_payload(), reply="_INBOX.crypto")
+  )
+  sent = publisher.acks[0]["settings"]
+  assert sent.risk_level is None
+  assert sent.max_open_orders is not None
+
+
+@pytest.mark.parametrize(
+  "stored, sent", [({}, 0), ({"risk_level": 2}, 2), ({"risk_level": None}, 0)]
+)
+async def test_a_readable_account_always_sends_its_risk_level(stored, sent):
+  consumer, _repo, publisher = _make_consumer(accounts=FakeAccountRepo(settings=stored))
+  await consumer.handle_subject_system(
+    FakeMsg(_worker_connected_payload(), reply="_INBOX.crypto")
+  )
+  assert publisher.acks[0]["settings"].risk_level == sent
+
+
 async def test_rejected_crypto_handshake_skips_the_settings_query():
   # Same reason as the signals query: nothing to configure on a worker we are
   # about to reject.

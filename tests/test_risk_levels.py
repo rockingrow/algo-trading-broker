@@ -1,5 +1,6 @@
 """An entry's alternative risk levels: relayed to workers, listed in private chats only."""
 
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -79,19 +80,17 @@ def test_a_bad_level_never_refuses_the_signal(block, kept):
   assert (set(levels) if levels else None) == kept
 
 
-def test_the_field_does_not_change_the_identity_of_an_alert_without_levels():
-  """The digest of an alert that has no levels, as the release before this field
-  computed it. A resend across the update must be recognised as the same alert."""
-  import hashlib
-
+def test_the_levels_are_not_part_of_the_identity_of_an_alert():
+  """The digest as the release before this field computed it, which dropped the
+  levels it did not know. An alert resent across the update must be recognised."""
   payload = _payload()
   before = payload.model_dump(mode="json", exclude={"token"})
   del before["position"]["risk_levels"]
   text = json.dumps(before, sort_keys=True, separators=(",", ":"))
-  assert payload_idempotency_key(payload) == hashlib.sha256(text.encode()).hexdigest()
-  assert payload_idempotency_key(_payload(risk_levels=LEVELS)) != (
-    payload_idempotency_key(payload)
-  )
+  digest = hashlib.sha256(text.encode()).hexdigest()
+  assert payload_idempotency_key(payload) == digest
+  assert payload_idempotency_key(_payload(risk_levels=LEVELS)) == digest
+  assert payload_idempotency_key(_payload(sl=94.0, risk_levels=LEVELS)) != digest
 
 
 def _record(payload: WebhookPayload, events: int = 1, **event) -> SimpleNamespace:

@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the account (`accounts.settings.risk_level`), pushed to a running worker at once
   and sent again on every connect. Backed by `GET` and `POST
   /v1/telegram/{telegram_user_id}/settings/risk-level`. No database change is
-  required. Update the workers first: an older one ignores the setting and logs an
+  required. A handshake that cannot read the account sends `null`, so a running
+  worker keeps its level. Update the workers first: an older one ignores the setting and logs an
   error about it on every connect.
 - **An entry can carry the same trade at five risks.** `position.risk_levels` is
   optional and holds price, quantity, SL, TP and risk for the levels `"1"` to
