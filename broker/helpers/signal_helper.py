@@ -40,9 +40,16 @@ def payload_idempotency_key(payload: WebhookPayload) -> str:
   of those are indistinguishable to a worker too, so merging them cannot cost
   a trade. A genuine second scale-in on the same bar differs in price or
   quantity and therefore keys differently.
+
+  ``risk_levels`` counts only when it is there. A null key would change the
+  digest of every alert without levels, so one that is resent while a broker is
+  being updated would look new and open a second position.
   """
+  content = payload.model_dump(mode="json", exclude={"token"})
+  if content["position"].get("risk_levels") is None:
+    content["position"].pop("risk_levels", None)
   canonical = json.dumps(
-    payload.model_dump(mode="json", exclude={"token"}),
+    content,
     sort_keys=True,
     separators=(",", ":"),
   )
@@ -161,6 +168,7 @@ def parse_signal(payload: WebhookPayload, signal_id: str) -> TradingSignal:
       if payload.inputs is not None and payload.inputs.risk_percent is not None
       else 0.0
     ),
+    risk_levels=position.risk_levels if is_entry_action(action) else None,
     use_equity_sizing=position.use_equity_sizing,
     is_scale_position=is_scale_position,
     scale_strategy=position.scale_strategy if is_scale_position else None,

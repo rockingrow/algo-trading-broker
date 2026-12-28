@@ -171,6 +171,37 @@ def _format_entry_block(event: dict) -> str:
   return "\n".join(lines)
 
 
+def _format_risk_levels(event: dict) -> str:
+  """The entry at every risk level an account may pick, the default marked.
+
+  Private chats only: a subscriber sees the book's default and nothing else.
+  """
+  stored = event.get("risk_levels")
+  if not isinstance(stored, dict):
+    return ""
+  lines = []
+  for name, level in sorted(stored.items()):
+    if not isinstance(level, dict):
+      continue
+    risk = level.get("risk_percent")
+    parts = [f"L{html.escape(str(name))} {format_number(risk)}%"]
+    if risk == event.get("risk_percent"):
+      parts[0] += " (default)"
+    for label, key in (
+      ("SL", "sl"),
+      ("TP", "tp"),
+      ("TP1", "tp1"),
+      ("TP2", "tp2"),
+      ("Qty", "quantity"),
+    ):
+      if level.get(key) is not None:
+        parts.append(f"{label}: {format_number(level[key])}")
+    lines.append(" | ".join(parts))
+  if not lines:
+    return ""
+  return "\n".join(["Risk options:", _BROADCAST_DIVIDER, *lines, _BROADCAST_DIVIDER])
+
+
 def _format_action_block(event: dict, *, timezone_offset: str | None) -> str:
   action = _event_action(event)
   label = _event_label(event)
@@ -426,6 +457,7 @@ def format_broadcast_message(
   include_meta: bool = False,
   include_flags: bool = True,
   include_workers: bool = True,
+  include_risk_levels: bool = True,
   max_actions: int | None = None,
   compact_closed: bool = True,
 ) -> str:
@@ -442,9 +474,12 @@ def format_broadcast_message(
   cut down on purpose, and what they are asking for is the detail it no longer
   carries.
 
-  ``include_flags``, ``include_workers`` and ``max_actions`` exist for
-  :func:`format_broadcast_caption`, which sheds parts of the body to fit a
-  photo caption; their defaults render the full body.
+  The entry's risk levels are part of the private body (``include_meta``) alone,
+  and are left out when they would push it past Telegram's message limit.
+
+  ``include_flags``, ``include_workers``, ``include_risk_levels`` and
+  ``max_actions`` exist for :func:`format_broadcast_caption`, which sheds parts of
+  the body to fit a photo caption; their defaults render the full body.
   """
   events = [event for event in (record.events or []) if isinstance(event, dict)]
   status = record.status
@@ -492,6 +527,13 @@ def format_broadcast_message(
     position_lines.append(f"Signal: {record.signal_uxid}")
     position_lines.append(_BROADCAST_DIVIDER)
   position_box = "\n".join(position_lines)
+
+  # Risk options (Private)
+  risk_box = ""
+  if include_meta and include_risk_levels:
+    risk_levels = _format_risk_levels(entry_event)
+    if risk_levels:
+      risk_box = "\n</pre>\n<pre>" + risk_levels
 
   # Box 2: Actions
   action_events = events[1:]
@@ -541,9 +583,15 @@ def format_broadcast_message(
     if executions:
       workers_box = "\n</pre>\n<pre>" + executions
 
-  return f"{position_box}{actions_box}{settings_box}{workers_box}"
+  rest = f"{actions_box}{settings_box}{workers_box}"
+  body = f"{position_box}{risk_box}{rest}"
+  if risk_box and visible_length(body) > TELEGRAM_MESSAGE_LIMIT:
+    return f"{position_box}{rest}"
+  return body
 
 
+#: Telegram's limit on a text message, in characters after entity parsing.
+TELEGRAM_MESSAGE_LIMIT = 4096
 #: Telegram's limit on a photo caption, in characters after entity parsing.
 TELEGRAM_CAPTION_LIMIT = 1024
 #: The smallest caption budget honoured: room for the position box, which is
@@ -574,8 +622,8 @@ def format_broadcast_caption(
 
   Legacy Telegram photos have a 1024-character caption budget. New chart
   broadcasts carry their full body in rich blocks. Parts are shed in order
-  of how little a channel reader loses: the raw dump, the worker table, the
-  settings line, then the oldest actions (the newest stay). Each step drops
+  of how little a channel reader loses: the raw dump, the risk options, the
+  worker table, the settings line, then the oldest actions (the newest stay). Each step drops
   whole ``<pre>`` boxes or whole blocks, so the HTML stays valid.
   """
   # Floored at what the position box alone needs, so the last resort fits.
@@ -583,11 +631,22 @@ def format_broadcast_caption(
   events = [event for event in (record.events or []) if isinstance(event, dict)]
   action_count = max(len(events) - 1, 0)
 
-  shed = dict(include_raw=False, include_workers=False, include_flags=False)
+  shed = dict(
+    include_raw=False,
+    include_risk_levels=False,
+    include_workers=False,
+    include_flags=False,
+  )
   attempts: list[dict] = [
     dict(include_raw=include_raw, include_meta=include_meta),
     dict(include_raw=False, include_meta=include_meta),
-    dict(include_raw=False, include_meta=include_meta, include_workers=False),
+    dict(include_raw=False, include_meta=include_meta, include_risk_levels=False),
+    dict(
+      include_raw=False,
+      include_meta=include_meta,
+      include_risk_levels=False,
+      include_workers=False,
+    ),
     dict(shed, include_meta=include_meta),
   ]
   for kept in range(action_count - 1, -1, -1):

@@ -21,7 +21,7 @@ def _names(commands):
 
 
 def test_command_list_sizes():
-  assert len(USER_COMMANDS) == 17
+  assert len(USER_COMMANDS) == 18
   # 23 admin commands + 1 divider/header row.
   assert len(ADMIN_EXTRA_COMMANDS) == 24
   # Admin sees user commands plus the extras.
@@ -95,4 +95,4 @@ def test_menu_for_linked_admin_is_the_full_admin_menu():
 def test_menu_for_returns_a_copy_callers_cannot_corrupt():
   menu = menu_for(linked=True, is_admin=False)
   menu.clear()
-  assert len(USER_COMMANDS) == 17
+  assert len(USER_COMMANDS) == 18

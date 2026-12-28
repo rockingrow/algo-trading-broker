@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from broker.constants import (
   ACCOUNT_SETTING_MAX_OPEN_ORDERS,
+  ACCOUNT_SETTING_RISK_LEVEL,
   ACCOUNT_SETTING_SIGNAL_BLOCKED,
 )
 from broker.schemas.account_schema import AccountSettings, MarketTypeEnum
@@ -284,6 +285,7 @@ def test_account_settings_default_to_no_command_ever_run():
   assert AccountSettings().model_dump() == {
     "signal_blocked": False,
     "max_open_orders": None,
+    "risk_level": 0,
   }
 
 
@@ -293,13 +295,18 @@ def test_account_settings_keys_match_the_constants():
   # only one of them would silently stop persisting.
   assert ACCOUNT_SETTING_SIGNAL_BLOCKED in AccountSettings.model_fields
   assert ACCOUNT_SETTING_MAX_OPEN_ORDERS in AccountSettings.model_fields
+  assert ACCOUNT_SETTING_RISK_LEVEL in AccountSettings.model_fields
 
 
 def test_account_settings_drops_unknown_keys():
   # A key written by a newer broker is not forwarded to the worker (it stays in
   # the row — writes merge rather than replace).
   settings = AccountSettings(**{"signal_blocked": True, "from_the_future": "x"})
-  assert settings.model_dump() == {"signal_blocked": True, "max_open_orders": None}
+  assert settings.model_dump() == {
+    "signal_blocked": True,
+    "max_open_orders": None,
+    "risk_level": 0,
+  }
 
 
 def test_account_settings_rejects_a_wrong_typed_value():
@@ -312,7 +319,11 @@ def test_account_settings_rejects_a_wrong_typed_value():
 def test_worker_connected_ack_always_carries_a_settings_block():
   ack = SystemWorkerConnectedAck(account_id="FOREX-MT5-1")
   body = json.loads(ack.model_dump_json())
-  assert body["settings"] == {"signal_blocked": False, "max_open_orders": None}
+  assert body["settings"] == {
+    "signal_blocked": False,
+    "max_open_orders": None,
+    "risk_level": 0,
+  }
 
 
 def test_account_settings_rejects_a_negative_max_open_orders():

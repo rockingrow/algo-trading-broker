@@ -511,6 +511,7 @@ async def test_ack_settings_ignores_unknown_keys():
   assert settings.model_dump() == {
     "signal_blocked": True,
     "max_open_orders": DEFAULT_MAX_OPEN_ORDERS,
+    "risk_level": 0,
   }
 
 

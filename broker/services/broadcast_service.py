@@ -47,6 +47,7 @@ from datetime import datetime
 
 from broker.db.models import Trade
 from broker.domain.trade_status import TradeStatusPolicy
+from broker.helpers.signal_helper import is_entry_action
 from broker.interfaces import BroadcastMessageRepository, SignalRepository
 from broker.logger import get_logger
 from broker.schemas.account_schema import MarketTypeEnum, compose_worker_id
@@ -95,6 +96,8 @@ def build_broadcast_event(
   risk_percent = pos.risk_percent
   if risk_percent is None and payload.inputs is not None:
     risk_percent = payload.inputs.risk_percent
+  # Rendered for the private chats only, see ``format_broadcast_message``.
+  risk_levels = pos.risk_levels if is_entry_action(pos.action) else None
   return {
     "signal_id": signal_id,
     "action": pos.action.value,
@@ -105,6 +108,11 @@ def build_broadcast_event(
     "tp2": pos.tp2,
     "tp": pos.tp,
     "risk_percent": risk_percent,
+    "risk_levels": (
+      {name: level.model_dump() for name, level in risk_levels.items()}
+      if risk_levels
+      else None
+    ),
     "tp1_percent": pos.tp1_percent,
     "move_sl_to_be": pos.move_sl_to_be,
     "use_equity_sizing": pos.use_equity_sizing,

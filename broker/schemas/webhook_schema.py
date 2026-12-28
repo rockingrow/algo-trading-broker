@@ -5,12 +5,13 @@ broker/schemas/webhook_schema.py — Pydantic models for validated TradingView w
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from broker.helpers.uxid_helper import UXID_LENGTH, is_valid_uxid, new_uxid
 from broker.schemas.core import SignalActionEnum
+from broker.schemas.risk_schema import RiskLevelSchema, salvage_risk_levels
 
 
 class ScalingSchema(BaseModel):
@@ -37,6 +38,11 @@ class PositionSchema(BaseModel):
   # bracket, and the worker resolves the pair first (see its ``take_profit``).
   tp: Optional[float] = None
   risk_percent: Optional[float] = None
+  # The same entry at other risks, keyed "1".."5" (percent). Optional, and the
+  # fields above stay the book's default, so a producer without levels and a
+  # worker that knows none keep working. An unusable level is dropped, never a
+  # reason to refuse the alert.
+  risk_levels: Optional[dict[str, RiskLevelSchema]] = None
   tp1_percent: Optional[float] = None
   # When true the worker sizes the position off account *equity* (balance plus
   # floating P/L) instead of the plain balance. Optional: a payload that omits
@@ -47,6 +53,11 @@ class PositionSchema(BaseModel):
   is_scale_position: Optional[bool] = None
   scale_strategy: Optional[str] = None
   scaling: Optional[ScalingSchema] = None
+
+  @field_validator("risk_levels", mode="before")
+  @classmethod
+  def _salvage_risk_levels(cls, value: Any) -> Any:
+    return salvage_risk_levels(value)
 
 
 class IndicatorsSchema(BaseModel):

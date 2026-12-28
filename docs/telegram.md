@@ -52,7 +52,7 @@ drops the caller's own.
 
 For each user, exactly one of their linked accounts is **active** at a time, and
 every single-account command (`/status`, `/trades`, `/flat`, `/prevent`,
-`/allow`, `/maxorders`, `/subscribe`, `/unsubscribe`, `/unlink`) acts on whichever
+`/allow`, `/maxorders`, `/risk`, `/subscribe`, `/unsubscribe`, `/unlink`) acts on whichever
 one that is.
 
 - `/link` — add another account (paste a second token). The first account
@@ -75,6 +75,7 @@ repairs the row.
 | `/prevent` | `BLOCK_SIGNAL` | `settings.signal_blocked = true` | Block new signals (worker must honor it). |
 | `/allow` | `ALLOW_SIGNAL` | `settings.signal_blocked = false` | Re-enable new signals. |
 | `/maxorders` | — (SYSTEM `WORKER_SETTINGS_UPDATE`, not ADMIN) | `settings.max_open_orders` | Cap on concurrently open positions for the **active** account; `0` = no cap, `-` clears it and inherits the broker-wide default. |
+| `/risk` | — (SYSTEM `WORKER_SETTINGS_UPDATE`, not ADMIN) | `settings.risk_level` | Risk of every new entry of the **active** account: level 1–5 (percent), or Default. |
 
 > `BLOCK_SIGNAL` / `ALLOW_SIGNAL` are scoped by `account_id` in the `AdminSignal`
 > payload. Enforcement is the **worker's** responsibility — worker code lives

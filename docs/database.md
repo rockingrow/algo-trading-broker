@@ -71,7 +71,7 @@
 | `market` | Enum | `FOREX` or `CRYPTO` |
 | `gateway` | String(50) | Exchange the account trades through, e.g. `MT5`, `BINANCE` (nullable). Where it is missing, it is filled in when a worker on the only gateway the broker supports for that market connects or reports a trade; a worker on any other gateway gets a row of its own |
 | `last_activity_at` | DateTime | Timestamp of the last TRADE event received |
-| `settings` | JSONB | What the owner set from the bot — `{"signal_blocked": true}` from `/prevent`, `{"max_open_orders": 3}` from `/maxorders`. `NOT NULL`, defaults to `{}`; sent to the worker in the `settings` block of every `WORKER_CONNECTED_ACK` — see [Account settings](nats.md#account-settings). A key absent (or `null`) means the account inherits the broker-wide default for that setting |
+| `settings` | JSONB | What the owner set from the bot — `{"signal_blocked": true}` from `/prevent`, `{"max_open_orders": 3}` from `/maxorders`, `{"risk_level": 2}` from `/risk` (absent = `0`, the default). `NOT NULL`, defaults to `{}`; sent to the worker in the `settings` block of every `WORKER_CONNECTED_ACK` — see [Account settings](nats.md#account-settings). A key absent (or `null`) means the account inherits the broker-wide default for that setting |
 | `createdAt` | DateTime | Record insertion time |
 | `updatedAt` | DateTime | Last update time |
 
@@ -351,7 +351,7 @@ audience from `TELEGRAM_PRIVATE_BROADCAST_CHAT_IDS`, public audience from the
 `public_broadcast_chat_ids` broker setting) has its own row here, so the
 same cycle can carry a different Telegram `message_id` in each chat and can
 render a slightly different body per audience (the private copy carries the
-strategy name, signal id, the worker execution table and the raw dump; the
+strategy name, signal id, the risk options, the worker execution table and the raw dump; the
 public copy is the bare price/level/timeline body only).
 
 | Column | Type | Description |

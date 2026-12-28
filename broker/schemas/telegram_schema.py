@@ -16,6 +16,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 from broker.schemas.account_schema import MarketTypeEnum
+from broker.schemas.risk_schema import RISK_LEVEL_DEFAULT, RISK_LEVELS
 from broker.schemas.trade_schema import TradeResponse
 
 
@@ -136,6 +137,24 @@ class MaxOpenOrdersResponse(BaseModel):
   )
   global_max_open_orders: int = Field(
     ..., description="The broker-wide default this account falls back to."
+  )
+
+
+class RiskLevelBody(BaseModel):
+  """The risk level of the caller's account, as written and as read back.
+
+  ``0`` is "default" and is stored like any other value: a worker has to be told
+  to leave its level, not merely told nothing.
+  """
+
+  risk_level: int = Field(
+    ...,
+    ge=RISK_LEVEL_DEFAULT,
+    le=max(RISK_LEVELS),
+    description=(
+      "1-5: level N risks N percent on every new entry of every book. 0: the "
+      "default, each book's own risk."
+    ),
   )
 
 

@@ -5,7 +5,11 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from broker.api.telegram.dependencies import NOT_LINKED_RESPONSE, get_linked_account
-from broker.constants import ACCOUNT_SETTING_MAX_OPEN_ORDERS, MAX_OPEN_ORDERS_KEY
+from broker.constants import (
+  ACCOUNT_SETTING_MAX_OPEN_ORDERS,
+  ACCOUNT_SETTING_RISK_LEVEL,
+  MAX_OPEN_ORDERS_KEY,
+)
 from broker.db.models import Account
 from broker.interfaces import AccountRepository, SettingRepository, SignalPublisher
 from broker.logger import get_logger
@@ -15,7 +19,11 @@ from broker.providers import (
   get_publisher,
   get_setting_repository,
 )
-from broker.schemas.telegram_schema import MaxOpenOrdersRequest, MaxOpenOrdersResponse
+from broker.schemas.telegram_schema import (
+  MaxOpenOrdersRequest,
+  MaxOpenOrdersResponse,
+  RiskLevelBody,
+)
 from broker.services.account_settings_service import (
   parse_account_settings,
   parse_global_max_open_orders,
@@ -130,3 +138,72 @@ async def set_max_open_orders(
     source="global" if body.max_open_orders is None else "account",
     global_max_open_orders=global_value,
   )
+
+
+@router.get(
+  "/{telegram_user_id}/settings/risk-level",
+  summary="Read the risk level of the caller's account",
+  response_model=RiskLevelBody,
+  responses={**AUTH_RESPONSES, **NOT_LINKED_RESPONSE},
+)
+async def get_risk_level(
+  account: Account = Depends(get_linked_account),
+) -> RiskLevelBody:
+  """Return the level the owner picked, ``0`` when they left it on default.
+
+  What a worker runs on can still differ: on default it may follow its own
+  ``.env``, which the broker does not know.
+  """
+  settings = parse_account_settings(account.settings, account.account_id)
+  return RiskLevelBody(risk_level=settings.risk_level)
+
+
+@router.post(
+  "/{telegram_user_id}/settings/risk-level",
+  summary="Set the risk level of the caller's account",
+  response_model=RiskLevelBody,
+  responses={
+    **AUTH_RESPONSES,
+    **NOT_LINKED_RESPONSE,
+    500: {"description": "Failed to persist account settings."},
+  },
+)
+async def set_risk_level(
+  body: RiskLevelBody,
+  account: Account = Depends(get_linked_account),
+  account_repo: AccountRepository = Depends(get_account_repository),
+  setting_repo: SettingRepository = Depends(get_setting_repository),
+  publisher: SignalPublisher = Depends(get_publisher),
+) -> RiskLevelBody:
+  """Store the owner's risk level and push it to their worker.
+
+  Persisted before it is published, and pushed as the whole resolved block, for
+  the reasons given on :func:`set_max_open_orders`.
+  """
+  stored = await account_repo.update_settings(
+    account.id, {ACCOUNT_SETTING_RISK_LEVEL: body.risk_level}
+  )
+  if stored is None:
+    raise HTTPException(
+      status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+      detail="Failed to persist account settings",
+    )
+
+  resolved = resolve_account_settings(
+    parse_account_settings(stored, account.account_id),
+    global_max_open_orders=parse_global_max_open_orders(
+      await setting_repo.get(MAX_OPEN_ORDERS_KEY)
+    ),
+  )
+  await push_worker_settings_update(
+    publisher,
+    account_id=account.account_id,
+    market=account.market,
+    gateway=account.gateway,
+    settings=resolved,
+  )
+
+  log.info(
+    "Telegram risk_level account_id=%s -> %s", account.account_id, body.risk_level
+  )
+  return RiskLevelBody(risk_level=resolved.risk_level)

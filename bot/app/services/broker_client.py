@@ -144,6 +144,7 @@ class BrokerClientUser(BrokerClient):
     FLAT = "{telegram_id}/commands/flat"
     PREVENT = "{telegram_id}/commands/prevent"
     MAX_OPEN_ORDERS = "{telegram_id}/settings/max-open-orders"
+    RISK_LEVEL = "{telegram_id}/settings/risk-level"
     UNLINK = "{telegram_id}/unlink"
     BROADCAST = "{telegram_id}/broadcast"
     BROADCAST_SUBSCRIBE = "{telegram_id}/broadcast/subscribe"
@@ -344,6 +345,26 @@ class BrokerClientUser(BrokerClient):
         "POST",
         self._path(self.ENDPOINTS.MAX_OPEN_ORDERS, telegram_id=telegram_user_id),
         json={"max_open_orders": max_open_orders},
+      )
+    )
+
+  async def get_risk_level(self, telegram_user_id: int) -> Optional[dict[str, Any]]:
+    """The risk level of the user's active account; ``0`` is the default."""
+    return self._json_or_none(
+      await self._request(
+        "GET", self._path(self.ENDPOINTS.RISK_LEVEL, telegram_id=telegram_user_id)
+      )
+    )
+
+  async def set_risk_level(
+    self, telegram_user_id: int, risk_level: int
+  ) -> Optional[dict[str, Any]]:
+    """Set the risk level of the user's active account, ``0`` for the default."""
+    return self._json_or_none(
+      await self._request(
+        "POST",
+        self._path(self.ENDPOINTS.RISK_LEVEL, telegram_id=telegram_user_id),
+        json={"risk_level": risk_level},
       )
     )
 

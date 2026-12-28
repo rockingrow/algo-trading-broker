@@ -1243,3 +1243,78 @@ def test_telegram_requires_api_key():
   app.dependency_overrides[get_publisher] = lambda: FakePublisher()
   client = TestClient(app)
   assert client.get(f"/v1/telegram/{TG_ID}").status_code == 401
+
+
+# ── risk_level ──────────────────────────────────────────────────────
+
+
+def _risk_url():
+  return f"/v1/telegram/{TG_ID}/settings/risk-level"
+
+
+def _set_risk(ctx, value):
+  return ctx["client"].post(_risk_url(), json={"risk_level": value}, headers=_headers())
+
+
+def test_risk_level_is_the_default_until_somebody_picks_one(ctx):
+  _link(ctx)
+  resp = ctx["client"].get(_risk_url(), headers=_headers())
+  assert resp.status_code == 200
+  assert resp.json() == {"risk_level": 0}
+
+
+def test_set_risk_level_persists_and_pushes_the_whole_block(ctx):
+  _link(ctx)
+  account = ctx["account_repo"]._accounts[0]
+  account.gateway = "MT5"
+  account.settings = {"signal_blocked": True, "max_open_orders": 3}
+
+  assert _set_risk(ctx, 2).json() == {"risk_level": 2}
+  assert account.settings["risk_level"] == 2
+  assert ctx["client"].get(_risk_url(), headers=_headers()).json() == {"risk_level": 2}
+  pushed = ctx["publisher"].settings_updates[-1]
+  assert pushed["account_id"] == "FOREX-MT5-acc-1"
+  assert pushed["settings"].model_dump() == {
+    "signal_blocked": True,
+    "max_open_orders": 3,
+    "risk_level": 2,
+  }
+
+
+def test_going_back_to_default_is_pushed_as_a_number(ctx):
+  # A worker leaves a setting alone when it is null, so null would keep the old
+  # level running.
+  _link(ctx)
+  ctx["account_repo"]._accounts[0].gateway = "MT5"
+  _set_risk(ctx, 5)
+  assert _set_risk(ctx, 0).json() == {"risk_level": 0}
+  assert ctx["publisher"].settings_updates[-1]["settings"].risk_level == 0
+
+
+@pytest.mark.parametrize("value", [-1, 6, 2.5, None, "high"])
+def test_set_risk_level_rejects_anything_but_a_level(ctx, value):
+  _link(ctx)
+  assert _set_risk(ctx, value).status_code == 422
+  assert ctx["publisher"].settings_updates == []
+
+
+def test_set_risk_level_fails_when_the_write_fails(ctx):
+  _link(ctx)
+
+  async def failing_update(account_uuid, patch):
+    return None
+
+  ctx["account_repo"].update_settings = failing_update
+  assert _set_risk(ctx, 3).status_code == 500
+  assert ctx["publisher"].settings_updates == []
+
+
+def test_risk_level_requires_a_linked_account(ctx):
+  assert _set_risk(ctx, 3).status_code == 404
+
+
+def test_a_hand_edited_risk_level_falls_back_to_the_default(ctx):
+  _link(ctx)
+  ctx["account_repo"]._accounts[0].settings = {"risk_level": 9}
+  resp = ctx["client"].get(_risk_url(), headers=_headers())
+  assert resp.json() == {"risk_level": 0}

@@ -78,7 +78,7 @@ DOCS_ENABLED=false
 TELEGRAM_ENABLED=false
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_BROKER_LOG_CHAT_IDS=          # management chat: broker lifecycle events
-TELEGRAM_PRIVATE_BROADCAST_CHAT_IDS=   # private signal-cycle broadcast: strategy, signal id + worker table
+TELEGRAM_PRIVATE_BROADCAST_CHAT_IDS=   # private signal-cycle broadcast: strategy, signal id, risk options + worker table
 # Every chat id (incl. TELEGRAM_LOG_CHAT_ID) accepts a comma-separated list,
 # and an entry may address one topic of a group with Topics enabled:
 # -1002173777783_924584 (see below).
