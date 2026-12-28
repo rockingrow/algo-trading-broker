@@ -23,9 +23,11 @@ There are three entry points, all built on the same fan-out helper:
 * ``handle_enqueued`` — called by ``SignalWorker``, the JetStream consumer
   defined below. Runs the block gate, persists the row (``status=QUEUED``,
   ``attempts=SIGNAL_MAX_ATTEMPTS``) and delegates to ``_fanout``. First
-  attempt on a signal. The row is keyed by the JetStream message's identity
-  (``delivery_key``), so a *redelivery* of a message whose ack was lost finds
-  the row it already wrote instead of minting a second ``signal_id``.
+  attempt on a signal. The block stops entries only: an exit is sent once by
+  its producer, and the position it closes is still open. The row is keyed by
+  the JetStream message's identity (``delivery_key``), so a *redelivery* of a
+  message whose ack was lost finds the row it already wrote instead of minting
+  a second ``signal_id``.
 
 * ``retry_signal`` — called by the retry job. Loads the row (already
   persisted), rebuilds the payload from ``row.raw`` and delegates to
@@ -85,7 +87,6 @@ from pydantic import ValidationError
 from broker.constants import SIGNAL_BLOCKED
 from broker.helpers.message_formatter import (
   format_abandoned_entry_message,
-  format_blocked_message,
   format_rejected_signal_message,
 )
 from broker.helpers.signal_helper import (
@@ -464,6 +465,8 @@ def _attempt_number_for_notification(
   return max_attempts - attempts_before + 1
 
 
+# Why an entry is not sent while the operator's block is on.
+_BLOCKED = f"new entries are blocked ({SIGNAL_BLOCKED} is on)"
 # Why an entry is given up on once its cycle has seen an exit.
 _CYCLE_MOVED_ON = (
   "an exit of its cycle has been handled since, so nothing would close it"
@@ -633,12 +636,13 @@ class SignalProcessingService:
   ) -> Dict[str, Any]:
     """First-time processing of a JetStream envelope.
 
-    Checks the block gate (blocked signals get a notification and are dropped
-    without persisting — matches the pre-JetStream 403 behaviour aside from
-    the fact TradingView already got its 202), then the rejection gates (see
-    ``_rejection_reason``, whose refusals *are* persisted, as ``REJECTED``),
-    persists the row and delegates to the fan-out. Raises on persist failure so
-    JetStream redelivers.
+    Checks the block gate, for entries only, then the rejection gates (see
+    ``_rejection_reason``), persists the row and delegates to the fan-out. What
+    either gate refuses is persisted too, as ``REJECTED``. For a blocked entry
+    that row is what gets the exits of its cycle refused as well: no worker
+    opened anything for them, and one that holds a position per symbol would
+    close another trade with them. Raises on persist failure so JetStream
+    redelivers.
 
     *source* is the envelope's ``ENVELOPE_SOURCE_KEY``, which says which path
     the alert arrived on — the one thing the payload cannot say, since every
@@ -678,18 +682,14 @@ class SignalProcessingService:
     if existing is None and delivery_key is not None and redelivered:
       existing = await self._signals.get_by_delivery_key(delivery_key)
 
-    if await self._is_blocked(payload):
-      if existing is not None and _first_fanout_unconfirmed(existing):
+    if is_entry_action(payload.position.action) and await self._is_blocked():
+      if existing is None:
+        return await self._reject(payload, reason=_BLOCKED, delivery_key=delivery_key)
+      if _first_fanout_unconfirmed(existing):
         # The interrupted first fan-out will not be resumed under a block, and
         # left QUEUED with no recorded attempt the row would sit there for good
         # — the retry job never picks such a row. Close it.
-        log.warning(
-          "Redelivered signal_id=%s dropped by the block gate — marked FAILED",
-          existing.id,
-        )
-        if not await self._signals.mark_failed(str(existing.id)):
-          raise RuntimeError("Failed to mark blocked redelivery as FAILED")
-      return {"status": "blocked"}
+        return await self._abandon_entry(str(existing.id), payload, reason=_BLOCKED)
 
     if existing is not None:
       return await self._handle_redelivery(existing, payload)
@@ -935,11 +935,8 @@ class SignalProcessingService:
         broadcast_owed=broadcast_owed,
       )
 
-    if await self._is_blocked(payload):
-      # ``_is_blocked`` has told the operator.
-      return await self._abandon_entry(
-        signal_id, payload, reason="signals are blocked", notify=False
-      )
+    if await self._is_blocked():
+      return await self._abandon_entry(signal_id, payload, reason=_BLOCKED)
     reason = await self._retry_refusal(row, payload)
     if reason is not None:
       return await self._abandon_entry(signal_id, payload, reason=reason)
@@ -981,7 +978,7 @@ class SignalProcessingService:
     return f"it is {age:.1f}s old, past the {self._max_age_seconds:g}s limit"
 
   async def _abandon_entry(
-    self, signal_id: str, payload: WebhookPayload, *, reason: str, notify: bool = True
+    self, signal_id: str, payload: WebhookPayload, *, reason: str
   ) -> Dict[str, Any]:
     """Give up on an entry whose earlier attempt was never confirmed.
 
@@ -993,13 +990,12 @@ class SignalProcessingService:
     log.warning("Entry signal_id=%s not sent again: %s", signal_id, reason)
     if not await self._signals.mark_failed(signal_id):
       raise RuntimeError(f"Failed to mark abandoned entry {signal_id} FAILED")
-    if notify:
-      try:
-        await self._notifier.send_message(
-          format_abandoned_entry_message(payload, reason=reason)
-        )
-      except Exception as exc:
-        log.warning("Abandoned-entry notification failed: %s", exc)
+    try:
+      await self._notifier.send_message(
+        format_abandoned_entry_message(payload, reason=reason)
+      )
+    except Exception as exc:
+      log.warning("Abandoned-entry notification failed: %s", exc)
     return {"status": "abandoned", "signal_id": signal_id}
 
   # ── Shared fan-out ─────────────────────────────────────────────────
@@ -1145,19 +1141,13 @@ class SignalProcessingService:
       log.warning("Invalid token received in webhook payload")
       raise SignalError(401, "Invalid token received in webhook payload")
 
-  async def _is_blocked(self, payload: WebhookPayload) -> bool:
+  async def _is_blocked(self) -> bool:
+    """Whether the operator has stopped new entries. Never asked for an exit."""
     # ``get_strict`` raises on a failed read instead of answering "not set":
     # the gate fails closed, the handler NAKs, and JetStream redelivers once
     # the database answers again — rather than a block an operator switched
     # on being skipped because one read timed out.
-    if await self._settings.get_strict(SIGNAL_BLOCKED) != "1":
-      return False
-    log.warning("Signal blocked: %s is enabled", SIGNAL_BLOCKED)
-    try:
-      await self._notifier.send_message(format_blocked_message(payload))
-    except Exception as exc:
-      log.warning("Blocked-signal notification failed: %s", exc)
-    return True
+    return await self._settings.get_strict(SIGNAL_BLOCKED) == "1"
 
   async def _publish(self, payload: WebhookPayload, signal_id: str) -> None:
     if payload.position.action == SignalActionEnum.FLAT:

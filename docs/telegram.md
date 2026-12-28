@@ -72,8 +72,8 @@ repairs the row.
 | Command | Admin action | Persisted on the account | Notes |
 | ------- | ------------ | ------------------------ | ----- |
 | `/flat` | `FLAT` | — (an action, not a state) | Close positions for the **active** account. |
-| `/prevent` | `BLOCK_SIGNAL` | `settings.signal_blocked = true` | Block new signals (worker must honor it). |
-| `/allow` | `ALLOW_SIGNAL` | `settings.signal_blocked = false` | Re-enable new signals. |
+| `/prevent` | `BLOCK_SIGNAL` | `settings.signal_blocked = true` | Block new entries (worker must honor it). Open positions still get their TP, SL and `FLAT`; a worker older than that change drops them as well. |
+| `/allow` | `ALLOW_SIGNAL` | `settings.signal_blocked = false` | Re-enable new entries. |
 | `/maxorders` | — (SYSTEM `WORKER_SETTINGS_UPDATE`, not ADMIN) | `settings.max_open_orders` | Cap on concurrently open positions for the **active** account; `0` = no cap, `-` clears it and inherits the broker-wide default. |
 | `/risk` | — (SYSTEM `WORKER_SETTINGS_UPDATE`, not ADMIN) | `settings.risk_level` | Risk of every new entry of the **active** account: level 1–5 (percent), or Default. |
 

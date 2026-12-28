@@ -21,7 +21,6 @@ import re
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
-from broker.constants import SIGNAL_BLOCKED
 from broker.domain.broadcast_status import (
   CLOSING_ACTIONS,
   fold_status,
@@ -733,16 +732,6 @@ def _format_raw_dicts(indicators, inputs) -> str:
       lines = "\n".join(f"  {k}: {v}" for k, v in values.items())
       parts.append(f"{title}:\n{lines}")
   return ("\n" + "\n".join(parts)) if parts else ""
-
-
-def format_blocked_message(payload: WebhookPayload) -> str:
-  """Telegram body sent when signal processing is disabled."""
-  return (
-    f"{em.BLOCKED} <b>Broker signal blocked</b>\n"
-    f"Symbol: <b>{payload.symbol}</b>\n"
-    f"Reason: Signal processing is temporarily disabled "
-    f"(<code>{SIGNAL_BLOCKED}</code> != 1)"
-  )
 
 
 def format_rejected_signal_message(payload: WebhookPayload, *, reason: str) -> str:

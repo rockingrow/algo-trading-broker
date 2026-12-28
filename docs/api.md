@@ -370,7 +370,7 @@ Returns a paginated list of trades for the given account. Requires the `X-API-KE
 
 ## POST `/admin/settings/block-signal`
 
-Toggles the `SIGNAL_BLOCKED` broker setting between `"1"` (signals blocked) and `"0"` (signals forwarded). Requires the `X-API-KEY` header. Does not require a restart. Sends a Telegram notification on change.
+Toggles the `SIGNAL_BLOCKED` broker setting between `"1"` (new entries blocked) and `"0"` (everything forwarded). A blocked `LONG` / `SHORT` is stored as `REJECTED` and reaches no worker; the TP, SL and `FLAT` of trades already sent still go out, see [the block gate](nats.md#jetstream-signal-pipeline). Requires the `X-API-KEY` header. Does not require a restart. Sends a Telegram notification on change.
 
 ---
 

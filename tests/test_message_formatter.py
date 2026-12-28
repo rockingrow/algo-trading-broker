@@ -6,7 +6,6 @@ import pytest
 from broker.helpers import emoji_constants as em
 from broker.helpers.closed_body import is_closed_body
 from broker.helpers.message_formatter import (
-  format_blocked_message,
   format_rejected_signal_message,
   format_broadcast_message,
   format_broadcast_update_notice,
@@ -591,16 +590,6 @@ def test_notice_of_an_unknown_action_still_renders():
     format_broadcast_update_notice(record, 1)
     == f"{em.LONG}{em.CYCLE_RUNNING} LONG {HEAD} · MYSTERY"
   )
-
-
-# ── Blocked message ────────────────────────────────────────────────
-
-
-def test_blocked_message_contents():
-  msg = format_blocked_message(_payload())
-  assert em.BLOCKED in msg
-  assert "OANDA:XAUUSD" in msg
-  assert "signal_blocked" in msg
 
 
 # ── A cycle reopened by a late holder ──────────────────────────────
