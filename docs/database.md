@@ -52,10 +52,10 @@
 | `tp` | Numeric(20,8) | A single-target entry's one take-profit (nullable; `tp1`/`tp2` are then null) |
 | `is_running` | Boolean | Strategy active state |
 | `risk_percent` | Numeric(10,4) | Risk percentage used |
-| `comment` | String(255) | Trade comment (nullable) |
+| `comment` | String(255) | Trade comment (nullable). A longer one from the worker is cut to 255 characters, ending in `…` |
 | `gateway_return_code` | Integer | Return code from the exchange gateway (nullable) |
 | `status` | Enum | OPENED, REJECTED, PARTIALLY_CLOSED, CLOSED, FLAT |
-| `reject_reason` | String(255) | Reason if trade was rejected (nullable) |
+| `reject_reason` | String(255) | Reason if trade was rejected (nullable). Cut like `comment` |
 | `follow_exits` | Boolean | Whether the position brings its strategy's exit signals to its worker. Decided when the trade is first reported: false when the worker's key did not allow the strategy ([docs/nats.md](nats.md#worker-keys)). Defaults to true |
 | `createdAt` | DateTime | Record insertion time |
 | `updatedAt` | DateTime | Last update time |
@@ -66,7 +66,7 @@
 | ------------------- | ------------ | ------------------------------------------ |
 | `id` | UUID (PK) | Unique record identifier |
 | `account_id` | String(50) | Worker's broker account ID (unique together with `market` + `gateway` — **not** unique alone; see note below) |
-| `account_name` | String(255) | Display name of the account (nullable) |
+| `account_name` | String(255) | Display name of the account (nullable). One reported by a worker is cut like `trades.comment` |
 | `account_balance` | Numeric(20,8) | Most recent account balance (nullable) |
 | `market` | Enum | `FOREX` or `CRYPTO` |
 | `gateway` | String(50) | Exchange the account trades through, e.g. `MT5`, `BINANCE` (nullable). Where it is missing, it is filled in when a worker on the only gateway the broker supports for that market connects or reports a trade; a worker on any other gateway gets a row of its own |
@@ -393,7 +393,7 @@ two columns it shows.
 | `gateway` | String(50) (Nullable) | Exchange the account trades through |
 | `latest_status` | Enum | Last trade status seen from this worker for this cycle: `OPENED`, `PARTIALLY_CLOSED`, `CLOSED`, `FLAT`, `REJECTED`. Rendered as the table's `Status` column, collapsed to `OPENED` / `CLOSED` / `REJECTED` |
 | `latest_action` | String(20) (Nullable) | The worker's own position status as it reported it (`OPENED`, `TP1`, `SL`, `TERMINAL_CLOSED`, …). Rendered as the table's `Last` column, relabelled to the action an operator reads (`TERMINATED`, `MANUAL`, `FLAT`) |
-| `reject_reason` | String(255) (Nullable) | Reason if the last event was a rejection |
+| `reject_reason` | String(255) (Nullable) | Reason if the last event was a rejection. Cut like `trades.comment` |
 | `createdAt` / `updatedAt` | DateTime | Record insertion / last-update times |
 
 **Unique constraint:** `(broadcast_message_id, worker_id)`.

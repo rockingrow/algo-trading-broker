@@ -834,6 +834,73 @@ async def test_upsert_updates_existing_trade(monkeypatch):
   assert result.is_running is True
 
 
+@pytest.mark.parametrize("known", [False, True], ids=["insert", "update"])
+@pytest.mark.parametrize(
+  "sent, stored",
+  [
+    ("", ""),
+    ("x" * 255, "x" * 255),
+    ("x" * 256, "x" * 254 + "…"),
+    ("x" * 284, "x" * 254 + "…"),
+  ],
+  ids=["empty", "255", "256", "284"],
+)
+async def test_upsert_stores_long_worker_text_cut_to_the_column(
+  monkeypatch, known, sent, stored
+):
+  """Postgres refuses the whole row over one character too many, and the report
+  was then redelivered for an hour and given up on. Nothing here enforces the
+  length, so what is checked is the value handed to the row."""
+  account = Account(account_id="acc-1", market=MarketTypeEnum.FOREX)
+  trade = Trade(
+    account_id="acc-1",
+    ref_id="rs-1",
+    status=TradeStatusEnum.OPENED,
+    comment="before",
+    reject_reason="before",
+  )
+  session = FakeSession(results=[[account], [trade]] if known else [[], []])
+  _patch_session(monkeypatch, session)
+
+  result = await SqlAlchemyTradeRepository().upsert_by_position_event(
+    _event(
+      status="SL" if known else "REJECTED",
+      comment=sent,
+      reject_reason=sent,
+      account_name=sent,
+    )
+  )
+
+  if known:
+    assert result is trade
+  else:
+    account = next(row for row in session.added if isinstance(row, Account))
+  assert result.comment == stored
+  assert result.reject_reason == stored
+  assert account.account_name == stored
+
+
+async def test_upsert_keeps_the_stored_text_when_the_report_has_none(monkeypatch):
+  account = Account(
+    account_id="acc-1", market=MarketTypeEnum.FOREX, account_name="Main"
+  )
+  trade = Trade(
+    account_id="acc-1",
+    ref_id="rs-1",
+    status=TradeStatusEnum.OPENED,
+    comment="before",
+    reject_reason="before",
+  )
+  _patch_session(monkeypatch, FakeSession(results=[[account], [trade]]))
+
+  await SqlAlchemyTradeRepository().upsert_by_position_event(
+    _event(status="SL", comment=None, reject_reason=None, account_name=None)
+  )
+
+  assert (trade.comment, trade.reject_reason) == ("before", "before")
+  assert account.account_name == "Main"
+
+
 async def test_upsert_ignores_status_downgrade(monkeypatch):
   existing_account = Account(account_id="acc-1", market=MarketTypeEnum.FOREX)
   existing_trade = Trade(

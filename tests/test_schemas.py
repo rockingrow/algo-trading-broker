@@ -10,6 +10,7 @@ from broker.constants import (
   ACCOUNT_SETTING_RISK_LEVEL,
   ACCOUNT_SETTING_SIGNAL_BLOCKED,
 )
+from broker.db.models import Account, BroadcastMessageWorker, Trade
 from broker.schemas.account_schema import AccountSettings, MarketTypeEnum
 from broker.schemas.core import SignalActionEnum
 from broker.schemas.publisher_schema import (
@@ -20,7 +21,11 @@ from broker.schemas.publisher_schema import (
   TradingSignal,
   compose_admin_subject,
 )
-from broker.schemas.trade_event_schema import PositionEvent, PositionEventType
+from broker.schemas.trade_event_schema import (
+  WORKER_TEXT_MAX_LENGTH,
+  PositionEvent,
+  PositionEventType,
+)
 from broker.schemas.webhook_schema import (
   IndicatorsSchema,
   InputsSchema,
@@ -387,6 +392,47 @@ def test_position_event_rejected_for_open_position():
   )
   assert ev.status == "REJECTED"
   assert ev.reject_reason == "Open position already exists for XAUUSD"
+
+
+@pytest.mark.parametrize("field", ["comment", "reject_reason", "account_name"])
+@pytest.mark.parametrize(
+  "sent, kept",
+  [
+    (None, None),
+    ("", ""),
+    ("x" * 254 + "y", "x" * 254 + "y"),
+    ("x" * 254 + "yz", "x" * 254 + "…"),
+    ("x" * 284, "x" * 254 + "…"),
+    # The column counts characters, not bytes.
+    ("ế" * 255, "ế" * 255),
+  ],
+  ids=["null", "empty", "255", "256", "284", "255-multibyte"],
+)
+def test_position_event_cuts_free_text_to_its_column(field, sent, kept):
+  assert getattr(PositionEvent(**_event_dict(**{field: sent})), field) == kept
+
+
+def test_position_event_never_cuts_an_identifier():
+  """Cut, two references could become one and share a trade row."""
+  reference = "r" * 284
+  event = PositionEvent(
+    **_event_dict(ref_id=reference, ref_source_id=reference, strategy_code=reference)
+  )
+  assert event.ref_id == event.ref_source_id == event.strategy_code == reference
+
+
+@pytest.mark.parametrize(
+  "column",
+  [
+    Trade.comment,
+    Trade.reject_reason,
+    BroadcastMessageWorker.reject_reason,
+    Account.account_name,
+  ],
+  ids=str,
+)
+def test_worker_free_text_limit_is_the_column_length(column):
+  assert column.type.length == WORKER_TEXT_MAX_LENGTH
 
 
 def test_position_event_missing_required_rejected():

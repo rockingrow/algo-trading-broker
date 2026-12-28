@@ -133,6 +133,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as the reason why waiting does not bring it back.
 - **Stopping the broker while NATS is reconnecting no longer raises**, and an
   ordinary stop no longer announces `NATS Disconnected`.
+- **A rejected order with a long reason is no longer lost.** A worker's `comment`,
+  `reject_reason` or `account_name` of more than 255 characters did not fit its
+  column, so the whole report was refused, sent again for about an hour and then
+  dropped, and the owner never learned that the order had been rejected. Such a
+  text is now cut to 255 characters, ending in `…`. No worker or database change
+  is required.
 
 ### Security
 
