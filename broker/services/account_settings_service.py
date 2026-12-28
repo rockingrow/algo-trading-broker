@@ -23,17 +23,26 @@ Both read the row and the global default, then resolve them through the same
 about what the account's cap is. That only holds while neither side serves the
 global default from a cache — see ``SystemEventConsumer._get_global_max_open_orders``.
 
-Every read here is best-effort by design: a missing or hand-corrupted setting
-falls back to the documented default rather than raising, because the
-alternative is a worker that gets no configuration at all. The push is
+A missing or hand-corrupted value falls back to the documented default rather than
+raising, because the alternative is a worker that gets no configuration at all. A
+read that *failed* is another matter: its default would replace a value that exists,
+so nothing is sent then. The push is
 best-effort for a different reason — the database is the source of truth and the
 next handshake re-delivers the value, so a NATS failure must not fail the bot
 command that caused it.
+
+Every message carries the account's whole block, so two of them in the wrong order
+would undo each other: a ``/risk`` push composed just before a ``/prevent`` and sent
+just after it would unblock the worker. Whoever writes a setting or sends a block
+therefore holds :func:`account_settings_lock` from the read or write to the publish.
+One broker process serves everything, so a lock in memory is enough.
 """
 
 from __future__ import annotations
 
+import asyncio
 from typing import Optional
+from weakref import WeakValueDictionary
 
 from pydantic import ValidationError
 
@@ -48,6 +57,20 @@ from broker.schemas.account_schema import (
 from broker.schemas.publisher_schema import SystemActionEnum
 
 log = get_logger(__name__)
+
+# An entry lives as long as somebody holds or awaits its lock.
+_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+def account_settings_lock(
+  account_id: str, market: MarketTypeEnum | str, gateway: Optional[str]
+) -> asyncio.Lock:
+  """The lock that keeps an account's settings messages in the order of its writes."""
+  key = compose_worker_id(market, gateway or "", account_id)
+  lock = _locks.get(key)
+  if lock is None:
+    lock = _locks[key] = asyncio.Lock()
+  return lock
 
 
 def parse_global_max_open_orders(raw: Optional[str]) -> int:

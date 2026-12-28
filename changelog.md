@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`/risk` sets how much an account risks per trade: level 1, 2, 3, 4, 5 or
+  Default.** Level N risks N percent on every new entry of every book; Default
+  goes back to the worker's own `.env` or each book's risk. The level is stored on
+  the account (`accounts.settings.risk_level`), pushed to a running worker at once
+  and sent again on every connect. Backed by `GET` and `POST
+  /v1/telegram/{telegram_user_id}/settings/risk-level`. No database change is
+  required. Update the workers first: an older one ignores the setting and logs an
+  error about it on every connect.
+- **An entry can carry the same trade at five risks.** `position.risk_levels` is
+  optional and holds price, quantity, SL, TP and risk for the levels `"1"` to
+  `"5"`. It is forwarded to the workers as it came. The other fields stay the
+  book's default. The private broadcast chats list every level, the public ones
+  and `/signal` show only the default. An unusable level is dropped and logged; it
+  never refuses the signal.
 - **The sample messages are checked field by field.** `examples/nats/` now holds
   what the broker and the worker really send, `null` fields included, and the same
   files are kept in `algo-trading-worker`; the webhook, chart and drill samples are
@@ -79,6 +93,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A database error no longer lifts `/prevent` or an account's own limits.** When a
+  worker connected while the broker could not read its account, it was told the
+  defaults: not blocked, the broker-wide cap on open positions. The broker now
+  answers `WORKER_CONNECTED_ERROR` ("broker settings unavailable") and the worker
+  asks again every 30 seconds. A running worker trades on with the settings it has.
+  One that has just started opens nothing until the database answers.
+  `/maxorders` now fails with nothing changed when the broker-wide cap cannot be
+  read, instead of pushing the built-in one.
+- **Settings reach a worker in the order they were given.** `/maxorders`, a change of
+  the broker-wide cap and a handshake each send the account's whole block, and one
+  composed just before a `/prevent` could arrive after it and unblock the worker.
 - **An entry is no longer sent after its own FLAT.** An entry whose first
   publish failed was sent again up to three times whatever had happened since,
   and nothing closed the position it opened. It is now given up on when signals

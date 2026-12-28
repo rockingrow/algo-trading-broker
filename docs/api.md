@@ -243,6 +243,7 @@ To support this, the `position` block carries two sets of exit levels:
 | ----- | ------- |
 | `tp1`, `tp2`, `sl` | Base levels from the **primary** strategy logic. `tp1` is a partial close the worker runs only on a `TP1` signal; `tp2` is rested on the order. |
 | `tp` | A **single-target** entry's one take-profit, sent *instead of* `tp1`/`tp2` and rested on the order the same way. A position may carry both shapes: the broker routes signals and never judges a bracket, and the worker then rests `tp2` and keeps `tp` unused. The trade's exit is the `TP` action. A legacy entry with `tp2` and no `tp1` is still a single target and still closes with `TP2`. |
+| `risk_levels` | The same entry at other risks, keyed `"1"` to `"5"`, where level N risks N percent. Each holds `quantity`, `sl` and `risk_percent`, plus `price` and `tp` or `tp1`/`tp2`. Optional, entries only. The fields above stay the book's default and are all a public broadcast shows; the private one lists the levels too; a worker takes one of the levels when its account's [`risk_level`](nats.md#account-settings) or its own `.env` says so. A level the broker cannot read is dropped and logged, the signal still goes out. |
 | `use_equity_sizing` | `true` when the worker should size the position off account **equity** (balance + floating P/L) instead of the plain balance. Optional — omitted (or `null`) leaves the worker's own default in place. Forwarded as-is on the NATS `SIGNAL` payload. |
 | `is_scale_position` | `true` when a sub-strategy wants to **scale into** an existing open position rather than open a new one. |
 | `scale_strategy` | Name of the sub-strategy that triggered the scale-in (e.g. `LOW_RR_TIER`). Lets workers apply sub-strategy-specific position sizing or risk rules. |
@@ -492,7 +493,25 @@ Sets the owner's own cap for that account. Requires the `X-API-KEY` header.
 
 A negative value is `422`. The response is the same shape as the `GET`, reporting the effective value after the write.
 
-The value is **persisted before it is published**, like `/commands/prevent`: `accounts.settings` is what every handshake replays, so a DB failure fails the call outright (`500`, nothing published), while a failed push still leaves the intent recorded for the worker to pick up when it reconnects. On success the broker pushes the account's resolved `settings` block as a `SYSTEM.WORKER_SETTINGS_UPDATE` so a running worker applies it right away.
+The value is **persisted before it is published**, like `/commands/prevent`: `accounts.settings` is what every handshake replays, so a DB failure, also one while reading the broker-wide default, fails the call outright (`500`, nothing stored or published), while a failed push still leaves the intent recorded for the worker to pick up when it reconnects. On success the broker pushes the account's resolved `settings` block as a `SYSTEM.WORKER_SETTINGS_UPDATE` so a running worker applies it right away.
+
+---
+
+## GET `/v1/telegram/{telegram_user_id}/settings/risk-level`
+
+The risk level the owner picked for the caller's **active** account. Requires the `X-API-KEY` header.
+
+```json
+{ "risk_level": 2 }
+```
+
+`1`–`5`: level N risks N percent on every new entry. `0` is the default: the worker follows its own `.env`, which the broker does not know, else the risk of each signal. `404` when the Telegram user has no linked account.
+
+---
+
+## POST `/v1/telegram/{telegram_user_id}/settings/risk-level`
+
+Sets that level. Same body and same response as the `GET`. The body may also name the account it is meant for, `"account_id": "<UUID>"`: when another one is active, nothing is changed and the answer is `409`. The bot always sends it, so a tap cannot reach an account the owner switched to meanwhile. Anything but a whole number from `0` to `5` is `422`. Persisted first and then pushed as a `SYSTEM.WORKER_SETTINGS_UPDATE`, like the cap above, with the same `500` when it cannot be stored. Open positions are not changed.
 
 ---
 

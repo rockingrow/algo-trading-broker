@@ -14,6 +14,8 @@ from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from broker.schemas.risk_schema import RISK_LEVEL_DEFAULT, RISK_LEVELS
+
 
 class MarketTypeEnum(str, Enum):
   """Market segment that a trading account operates in."""
@@ -103,7 +105,13 @@ class AccountSettings(BaseModel):
   """
 
   model_config = ConfigDict(
-    json_schema_extra={"example": {"signal_blocked": False, "max_open_orders": 5}},
+    json_schema_extra={
+      "example": {
+        "signal_blocked": False,
+        "max_open_orders": 5,
+        "risk_level": 0,
+      }
+    },
   )
 
   # Written by POST /v1/telegram/{id}/commands/prevent: /prevent sets it True
@@ -127,6 +135,18 @@ class AccountSettings(BaseModel):
       "None on the persisted row means the account inherits the global "
       "max_open_orders setting; the broker resolves it to a number before "
       "sending the block to a worker. 0 disables the cap."
+    ),
+  )
+
+  # Written by POST /v1/telegram/{id}/settings/risk-level (bot /risk).
+  risk_level: int = Field(
+    default=RISK_LEVEL_DEFAULT,
+    ge=RISK_LEVEL_DEFAULT,
+    le=max(RISK_LEVELS),
+    description=(
+      "Risk level of every new entry of this account (bot /risk): 1-5, where "
+      "level N risks N percent. 0 is the default: the worker follows its own "
+      ".env, else the risk of each signal."
     ),
   )
 

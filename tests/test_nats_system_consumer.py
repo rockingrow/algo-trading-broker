@@ -511,6 +511,7 @@ async def test_ack_settings_ignores_unknown_keys():
   assert settings.model_dump() == {
     "signal_blocked": True,
     "max_open_orders": DEFAULT_MAX_OPEN_ORDERS,
+    "risk_level": 0,
   }
 
 
@@ -665,19 +666,53 @@ async def test_ack_settings_fall_back_to_defaults_when_the_blob_is_invalid():
   assert publisher.acks[0]["crypto_leverage_init"].default_leverage == 10
 
 
-async def test_settings_lookup_failure_still_sends_the_rest_of_the_config():
-  class ExplodingSettingsRepo(FakeAccountRepo):
+@pytest.mark.parametrize("market, gateway", [("CRYPTO", "BINANCE"), ("FOREX", "MT5")])
+@pytest.mark.parametrize("unreadable", ["account", "global cap"])
+async def test_unreadable_settings_refuse_the_handshake(market, gateway, unreadable):
+  """The defaults would lift a /prevent, raise the account's cap or drop its risk
+  level. Refused, the worker keeps what it has and asks again."""
+
+  class UnreadableAccounts(FakeAccountRepo):
     async def get_settings(self, account_id, market, gateway) -> dict:
       raise RuntimeError("db down")
 
-  consumer, _repo, publisher = _make_consumer(accounts=ExplodingSettingsRepo())
-  await consumer.handle_subject_system(
-    FakeMsg(_worker_connected_payload(), reply="_INBOX.crypto")
-  )
+  accounts = UnreadableAccounts() if unreadable == "account" else FakeAccountRepo()
+  consumer, repo, publisher = _make_consumer(accounts=accounts)
+  if unreadable == "global cap":
+    read = repo.get_strict
 
-  assert len(publisher.acks) == 1
-  assert publisher.acks[0]["settings"].signal_blocked is False
-  assert publisher.acks[0]["crypto_leverage_init"].default_leverage == 10
+    async def get_strict(key):
+      if key == MAX_OPEN_ORDERS_KEY:
+        raise RuntimeError("db down")
+      return await read(key)
+
+    repo.get_strict = get_strict
+  payload = _worker_connected_payload(
+    account_id=f"{market}-{gateway}-1", market=market, gateway=gateway
+  )
+  await consumer.handle_subject_system(FakeMsg(payload, reply="_INBOX.x"))
+
+  assert publisher.acks == []
+  (refusal,) = publisher.errors
+  assert refusal["reason"] == "broker settings unavailable"
+  assert refusal["subject"] == "_INBOX.x"
+
+
+async def test_a_command_given_during_the_replay_lookup_is_in_the_ack():
+  """It was pushed already, so an older block in the ACK would undo it."""
+  accounts = FakeAccountRepo(settings={})
+
+  class SlowSignals(FakeSignalRepo):
+    async def list_recent_by_strategies(self, strategies, since_seconds):
+      accounts._settings = {"signal_blocked": True, "risk_level": 1}
+      return await super().list_recent_by_strategies(strategies, since_seconds)
+
+  consumer, _repo, publisher = _make_consumer(accounts=accounts, signals=SlowSignals())
+  await consumer.handle_subject_system(
+    FakeMsg(_worker_connected_payload(strategies=["S1"]), reply="_INBOX.crypto")
+  )
+  sent = publisher.acks[0]["settings"]
+  assert (sent.signal_blocked, sent.risk_level) == (True, 1)
 
 
 async def test_rejected_crypto_handshake_skips_the_settings_query():

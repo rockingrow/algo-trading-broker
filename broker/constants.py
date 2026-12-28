@@ -88,3 +88,8 @@ ACCOUNT_SETTING_SIGNAL_BLOCKED = "signal_blocked"
 # resolves the worker's value from MAX_OPEN_ORDERS_KEY instead, which is why
 # the field is nullable where every other account setting has a plain default.
 ACCOUNT_SETTING_MAX_OPEN_ORDERS = "max_open_orders"
+
+# Written by POST /v1/telegram/{id}/settings/risk-level (bot /risk): the risk
+# level of every new entry of this account, 1-5, or 0 for the book's default.
+# There is no broker-wide counterpart, so it needs no resolving.
+ACCOUNT_SETTING_RISK_LEVEL = "risk_level"

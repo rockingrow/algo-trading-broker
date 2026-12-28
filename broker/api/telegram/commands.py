@@ -27,6 +27,7 @@ from broker.schemas.telegram_schema import (
   FlatCommandRequest,
   PreventCommandRequest,
 )
+from broker.services.account_settings_service import account_settings_lock
 
 log = get_logger(__name__)
 
@@ -90,22 +91,25 @@ async def prevent(
   # DB failure fails the command outright (nothing published, nothing half
   # applied), while a NATS failure still leaves the intent recorded for the
   # worker to pick up when it comes back.
-  settings = await account_repo.update_settings(
-    account.id, {ACCOUNT_SETTING_SIGNAL_BLOCKED: body.enabled}
-  )
-  if settings is None:
-    raise HTTPException(
-      status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-      detail="Failed to persist account settings",
+  # Under the lock, so that no settings block composed before this write is pushed
+  # after it.
+  async with account_settings_lock(account.account_id, account.market, account.gateway):
+    settings = await account_repo.update_settings(
+      account.id, {ACCOUNT_SETTING_SIGNAL_BLOCKED: body.enabled}
     )
+    if settings is None:
+      raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Failed to persist account settings",
+      )
 
-  await publisher.publish_admin_signal(
-    action=action,
-    timestamp=datetime.now(timezone.utc),
-    account_id=account.account_id,
-    market=account.market,
-    gateway=account.gateway,
-  )
+    await publisher.publish_admin_signal(
+      action=action,
+      timestamp=datetime.now(timezone.utc),
+      account_id=account.account_id,
+      market=account.market,
+      gateway=account.gateway,
+    )
   scope = command_scope(account.account_id, strategy=None, symbol=None)
   log.info("Telegram %s published scope=%s settings=%s", action.value, scope, settings)
   return CommandResultResponse(action=action.value, scope=scope, settings=settings)

@@ -205,6 +205,7 @@ class UserMessages:
     "/prevent — Block new orders\n"
     "/allow — Allow new orders\n"
     "/maxorders — Max open positions\n"
+    "/risk — Risk level of new entries\n"
     "/signal — Show a signal by its id\n"
     "/status — Account info + open positions\n"
     "/myaccounts — List linked accounts\n"
@@ -263,6 +264,39 @@ class UserMessages:
       f"Now: {shown}{suffix}\n\n"
       "<i>Your worker has been notified, and will apply it on reconnect "
       "regardless.</i>"
+    )
+
+  @staticmethod
+  def _risk_level_label(level: Any) -> str:
+    if not level:
+      return "<b>Default</b> (each book's own risk)"
+    return f"<b>Level {_esc(level)}</b> ({_esc(level)}% per trade)"
+
+  @staticmethod
+  def format_risk_level(state: dict[str, Any], account_id: Any) -> str:
+    """The level in force and what picking another one does."""
+    return (
+      f"{emojis.GEAR} <b>Risk level</b>\n\n"
+      f"Account: <code>{_esc(account_id)}</code>\n"
+      f"Current: {UserMessages._risk_level_label(state.get('risk_level'))}\n\n"
+      "Level N risks N% on every new entry, for all books. A level below the "
+      "book's own risk has a closer SL and TP, a level above it has wider ones. "
+      "Open positions are not changed.\n\n"
+      "<b>Default</b> uses the worker's own .env risk if it is enabled, else the "
+      "risk of each book.\n\n"
+      f"{emojis.WARNING} Above the book's own risk, the strategy may consider the "
+      "trade finished before your SL or TP is hit. From then on only that SL and TP, "
+      "or /flat, close it."
+    )
+
+  @staticmethod
+  def format_risk_level_updated(state: dict[str, Any], account_id: Any) -> str:
+    return (
+      f"{emojis.CHECK} <b>Risk level updated</b>\n"
+      f"Account: <code>{_esc(account_id)}</code>\n"
+      f"Now: {UserMessages._risk_level_label(state.get('risk_level'))}\n\n"
+      "<i>Applies to new entries. Your worker has been notified, and will apply it "
+      "on reconnect regardless.</i>"
     )
 
   @staticmethod

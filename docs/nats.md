@@ -198,7 +198,7 @@ Because the reply is worker-driven, a worker that connects while the broker is *
   "timestamp": "2026-06-30T00:00:00+00:00",
   "strategy_magic_map": { "wt_cross_v1": 20260617 },
   "retry_signals": [],
-  "settings": { "signal_blocked": true, "max_open_orders": 3 },
+  "settings": { "signal_blocked": true, "max_open_orders": 3, "risk_level": 0 },
   "crypto_leverage_init": {
     "symbols": ["BTC", "ETH"],
     "default_leverage": 10
@@ -226,7 +226,7 @@ If a crypto worker's settings are missing or invalid, it gets an explicit error 
 }
 ```
 
-A worker of **either** market gets the same `WORKER_CONNECTED_ERROR` with `reason: "broker settings unavailable"` when the broker cannot read the crypto settings or the strategy magic map (a database outage). The ACK is what a worker runs on until it reconnects, so the broker refuses to answer with an empty magic map or a false "not configured" it would then keep; the worker should retry the handshake after a short delay.
+A worker of **either** market gets the same `WORKER_CONNECTED_ERROR` with `reason: "broker settings unavailable"` when the broker cannot read the crypto settings, the strategy magic map, the account's own `settings` or the broker-wide `max_open_orders` (a database outage). The ACK is what a worker runs on until it reconnects, so the broker refuses to answer with an empty magic map or a false "not configured" it would then keep; the worker should retry the handshake after a short delay.
 
 ### Strategy magic map
 
@@ -251,7 +251,8 @@ The `settings` block of the ACK carries what the account's **owner** set from th
 {
   "settings": {
     "signal_blocked": true,
-    "max_open_orders": 3
+    "max_open_orders": 3,
+    "risk_level": 0
   }
 }
 ```
@@ -260,6 +261,7 @@ The `settings` block of the ACK carries what the account's **owner** set from th
 | --- | ---- | ------ | ------- |
 | `signal_blocked` | bool (default `false`) | bot `/prevent` → `true`, `/allow` → `false` | The owner has blocked new entries for this account. Same state the `BLOCK_SIGNAL` / `ALLOW_SIGNAL` ADMIN messages push live |
 | `max_open_orders` | int (never `null` on the wire) | bot `/maxorders`, else the `max_open_orders` `BrokerSetting` | How many positions the account may hold at once; `0` disables the cap. This is what the worker enforces as its `MAX_OPEN_ORDERS` limit |
+| `risk_level` | int `0`–`5` (default `0`, never `null`) | bot `/risk` | The risk of every new entry, for all books: level N takes the signal's `risk_levels[N]`. `0` leaves it to the worker's `.env`, else to the signal. It is a number because a worker reads `null` as "not pushed" and would stay on the old level |
 
 **`max_open_orders` has two scopes, and the worker sees one.** The owner's own
 value lives in `accounts.settings`; when they have set none, the account
@@ -345,7 +347,7 @@ The broker looks up every **crypto account** in the `accounts` table and address
 Both `symbols` and `default_leverage` are read back from `BrokerSetting`, so whichever setting the admin did *not* just change is included from the DB. The push is best-effort: the setting is already persisted (and still reaches workers on their next handshake), so if the complementary setting is missing or invalid, a crypto account has no `gateway` recorded yet, or a publish fails — the affected message is logged and skipped while the endpoint still returns `200`.
 
 The same pattern covers the account `settings` block, for both markets. A change
-to `max_open_orders` — by its owner from the bot's `/maxorders`
+to `risk_level` (bot `/risk`), or to `max_open_orders` — by its owner from the bot's `/maxorders`
 (`POST /v1/telegram/{id}/settings/max-open-orders`) or by an admin changing the
 broker-wide default (`POST /admin/settings/max-open-orders`) — publishes a
 `WORKER_SETTINGS_UPDATE` carrying that account's **resolved** block:
@@ -355,7 +357,7 @@ broker-wide default (`POST /admin/settings/max-open-orders`) — publishes a
   "action": "WORKER_SETTINGS_UPDATE",
   "account_id": "FOREX-MT5-12345678",
   "timestamp": "2026-06-30T00:05:00+00:00",
-  "settings": { "signal_blocked": false, "max_open_orders": 3 }
+  "settings": { "signal_blocked": false, "max_open_orders": 3, "risk_level": 2 }
 }
 ```
 
@@ -366,6 +368,10 @@ to the broker-wide default pushes one message per account, each carrying the
 value *that* account resolves to — so an account with its own cap receives the
 value it already had rather than the new default. Best-effort on the same terms
 as above.
+
+Because every message carries the whole block, the broker sends an account's
+settings, `/prevent` and handshake answers in the order in which they were stored.
+An account that cannot be read is skipped rather than sent defaults.
 
 ### Strategies changed while connected
 

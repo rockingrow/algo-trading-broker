@@ -150,6 +150,7 @@ from broker.services.broadcast_service import BroadcastRecordError
 from broker.services.jetstream_service import JetStreamPullWorker, delivery_count
 from broker.services.account_settings_service import (
   parse_account_settings,
+  account_settings_lock,
   parse_global_max_open_orders,
   resolve_account_settings,
 )
@@ -715,10 +716,12 @@ class SystemEventConsumer:
     # the replay of recent signals so a reconnecting worker catches up on what
     # it missed while offline.
     #
-    # The crypto block and the magic map are read strictly: a worker keeps the
-    # ACK until it reconnects, so answering "not configured" or an empty map
-    # because one read failed would leave it misconfigured for good. A failed
-    # read answers WORKER_CONNECTED_ERROR instead, which the worker retries.
+    # The crypto block, the magic map and the account's settings are read strictly:
+    # a worker keeps the ACK until it reconnects, so answering "not configured", an
+    # empty map or "not blocked" because one read failed would leave it
+    # misconfigured for good. A failed read answers WORKER_CONNECTED_ERROR
+    # instead: the worker asks again in 30 seconds, opens nothing before its first
+    # ACK, and trades on with what it has after that.
     crypto_leverage: Optional[CryptoLeverageConfig] = None
     try:
       if event.market == MarketEnum.CRYPTO.value:
@@ -733,27 +736,45 @@ class SystemEventConsumer:
 
       magic_map = await self._build_strategy_magic_map(strategies)
     except Exception as exc:
-      log.error(
-        "SYSTEM handshake account_id=%s: broker settings unreadable, "
-        "answering ERROR so the worker retries: %s",
-        event.account_id,
-        exc,
-      )
-      await self._reply_error(reply_to, event.account_id, "broker settings unavailable")
+      await self._refuse_unreadable(reply_to, event.account_id, exc)
       return
 
     retry_signals = await self._build_retry_signals(event.account_id, strategies, login)
-    account_settings = await self._build_account_settings(event)
 
-    await self._reply_ack(
-      reply_to,
-      event.account_id,
-      strategy_magic_map=magic_map,
-      retry_signals=retry_signals,
-      settings=account_settings,
-      crypto_leverage_init=crypto_leverage,
-      strategies=strategies if login is None else self._workers.strategies_of(login),
+    # Read last and answered under the account's lock: a /prevent, /risk or /maxorders
+    # given meanwhile has been pushed already, and an older block in the ACK would
+    # undo it on the worker.
+    async with account_settings_lock(
+      decompose_worker_id(event.account_id, event.market, event.gateway),
+      event.market,
+      event.gateway,
+    ):
+      try:
+        account_settings = await self._build_account_settings(event)
+      except Exception as exc:
+        await self._refuse_unreadable(reply_to, event.account_id, exc)
+        return
+      await self._reply_ack(
+        reply_to,
+        event.account_id,
+        strategy_magic_map=magic_map,
+        retry_signals=retry_signals,
+        settings=account_settings,
+        crypto_leverage_init=crypto_leverage,
+        strategies=strategies if login is None else self._workers.strategies_of(login),
+      )
+
+  async def _refuse_unreadable(
+    self, reply_to: str, account_id: str, exc: Exception
+  ) -> None:
+    """Answer that the database could not be read. The worker asks again later."""
+    log.error(
+      "SYSTEM handshake account_id=%s: broker settings unreadable, "
+      "answering ERROR so the worker retries: %s",
+      account_id,
+      exc,
     )
+    await self._reply_error(reply_to, account_id, "broker settings unavailable")
 
   async def _remember_worker(self, event: SystemWorkerConnectedSignal) -> None:
     """Store the market/gateway this worker announced on its ``accounts`` row.
@@ -796,24 +817,16 @@ class SystemEventConsumer:
     mid-storm. The global ``max_open_orders`` it resolves against is uncached
     for the same reason — see :meth:`_get_global_max_open_orders`.
 
-    Not cached also means not fatal: a failed read logs and hands the worker
-    the schema defaults, same as an account that has never run a command — then
-    still resolves, so the worker is never told ``max_open_orders: null``.
+    Raises when either cannot be read, which :meth:`_answer_handshake` turns into
+    a refusal. Defaults instead would lift a ``/prevent``, raise the account's own
+    cap or drop its risk level until the worker connects again.
     """
     account_id = decompose_worker_id(event.account_id, event.market, event.gateway)
-    try:
-      raw = await self._accounts.get_settings(
-        account_id=account_id,
-        market=MarketTypeEnum(event.market),
-        gateway=event.gateway,
-      )
-    except Exception as exc:
-      log.exception(
-        "SYSTEM settings lookup failed account_id=%s: %s — using defaults",
-        account_id,
-        exc,
-      )
-      raw = None
+    raw = await self._accounts.get_settings(
+      account_id=account_id,
+      market=MarketTypeEnum(event.market),
+      gateway=event.gateway,
+    )
     return resolve_account_settings(
       parse_account_settings(raw, account_id),
       global_max_open_orders=await self._get_global_max_open_orders(),
@@ -833,7 +846,9 @@ class SystemEventConsumer:
     the cost is bounded by reconnects, not by signal traffic, and a reconnect
     storm already does one per-account read per worker anyway.
     """
-    return parse_global_max_open_orders(await self._settings.get(MAX_OPEN_ORDERS_KEY))
+    return parse_global_max_open_orders(
+      await self._settings.get_strict(MAX_OPEN_ORDERS_KEY)
+    )
 
   async def _build_strategy_magic_map(
     self, strategies: list[str] | None

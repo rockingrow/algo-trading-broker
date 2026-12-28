@@ -1,10 +1,12 @@
 """
-app/handlers/commands.py — Trading control: /flat, /prevent, /allow, /maxorders.
+app/handlers/commands.py — Trading control: /flat, /prevent, /allow, /maxorders,
+/risk.
 
 The first three show a confirmation keyboard; the actual broker call happens only
 after the user taps "Confirm". /maxorders is a short FSM flow instead — it needs
 a number, not a yes/no, and it places no orders of its own, so showing the
-current cap and reading a reply is the whole interaction. Protected router
+current cap and reading a reply is the whole interaction. /risk has a fixed set of
+answers, so one tap on a level sets it. Protected router
 (requires a linked account).
 """
 
@@ -150,6 +152,57 @@ async def prompt_max_orders_text(message: Message) -> None:
     f"{emojis.WARNING} Please send the limit as a number, or <code>-</code> for "
     "the default."
   )
+
+
+# ── /risk ───────────────────────────────────────────────────────────
+
+
+@router.message(Command("risk"))
+async def cmd_risk(
+  message: Message,
+  state: FSMContext,
+  account: dict[str, Any],
+  broker: BrokerClientUser,
+) -> None:
+  # A level typed instead of tapped must not answer an open /maxorders prompt.
+  await state.clear()
+  current = await broker.get_risk_level(message.from_user.id)
+  if current is None:
+    await message.answer(f"{emojis.WARNING} Failed to fetch the current risk level.")
+    return
+  await message.answer(
+    UserMessages.format_risk_level(current, account.get("account_id")),
+    reply_markup=inline.risk_level_keyboard(
+      current.get("risk_level") or 0, str(account.get("id"))
+    ),
+  )
+
+
+@router.callback_query(F.data.startswith(f"{inline.CB_RISK}:"))
+async def cb_risk(
+  call: CallbackQuery, account: dict[str, Any], broker: BrokerClientUser
+) -> None:
+  _, level, shown_for = call.data.split(":", 2)
+  if shown_for != str(account.get("id")):
+    await safe_edit_text(
+      call.message,
+      f"{emojis.WARNING} Nothing was changed: these buttons were for another "
+      f"account than the active one, <code>{account.get('account_id')}</code>. "
+      "Run /risk again.",
+    )
+    await call.answer()
+    return
+
+  result = await broker.set_risk_level(call.from_user.id, int(level), shown_for)
+  if result is None:
+    # The buttons stay, so that the tap can be repeated.
+    await call.answer("Failed to update the risk level. Try again.", show_alert=True)
+    return
+  await safe_edit_text(
+    call.message,
+    UserMessages.format_risk_level_updated(result, account.get("account_id")),
+  )
+  await call.answer()
 
 
 @router.callback_query(F.data.in_({"flat:confirm", "prevent:confirm", "allow:confirm"}))

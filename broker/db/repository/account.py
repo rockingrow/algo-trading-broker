@@ -788,27 +788,18 @@ class SqlAlchemyAccountRepository:
     may just have inserted it. It may also have failed, so a legacy row without a
     gateway still counts where it is certain to be this worker's.
 
-    Returns ``{}`` for an unknown account or a failed read: a worker gets the
-    schema defaults rather than no configuration at all.
+    Returns ``{}`` for an unknown account: an owner who set nothing. A failed read
+    raises, because the two must not look alike — the defaults of the first lift a
+    ``/prevent`` when they are the answer to the second.
     """
-    try:
-      async with _session.get_session() as session:
-        result = await session.execute(
-          select_worker_account(account_id, market, gateway).with_only_columns(
-            Account.settings
-          )
+    async with _session.get_session() as session:
+      result = await session.execute(
+        select_worker_account(account_id, market, gateway).with_only_columns(
+          Account.settings
         )
-        raw = result.scalars().first()
-        return raw if isinstance(raw, dict) else {}
-    except Exception as exc:
-      log.exception(
-        "Failed to read settings for account_id=%s market=%s gateway=%s: %s",
-        account_id,
-        market,
-        gateway,
-        exc,
       )
-      return {}
+      raw = result.scalars().first()
+      return raw if isinstance(raw, dict) else {}
 
   async def update_settings(self, account_uuid: uuid.UUID, patch: dict) -> dict | None:
     """Merge *patch* into an account's ``settings`` and return the new blob.

@@ -50,7 +50,7 @@ refreshed.
 ### Enduser commands
 
 `/start` (link), `/status`, `/trades`, `/flat`, `/prevent`, `/allow`,
-`/maxorders`, `/signal`, `/myaccounts`, `/link`, `/switch`, `/unlink`,
+`/maxorders`, `/risk`, `/signal`, `/myaccounts`, `/link`, `/switch`, `/unlink`,
 `/subscribe`, `/unsubscribe`, `/subscribeall`, `/unsubscribeall`, `/help` — all
 but `/start` require a linked account, and are hidden until there is one.
 
@@ -66,7 +66,7 @@ A code is only asked for and accepted in a private chat. In a group, `/link`, an
 `/start` from somebody not linked yet, point there instead.
 
 One linked account is **active** at a time; `/status`, `/trades`, `/flat`,
-`/prevent`, `/allow`, `/maxorders`, `/subscribe`, `/unsubscribe` and `/unlink`
+`/prevent`, `/allow`, `/maxorders`, `/risk`, `/subscribe`, `/unsubscribe` and `/unlink`
 all act on it. `/myaccounts` lists the linked accounts, `/link` adds one, and
 `/switch` lists them with a button per account to change the active one.
 
@@ -124,6 +124,18 @@ An admin sets the inherited default with `/admin_max_orders`.
 
 Changing it does not wait for the worker to restart: the broker pushes the
 account's settings to the running worker and replays them on every reconnect.
+
+#### `/risk` — how much every new entry risks
+
+Shows the level of the active account and six buttons: `1` to `5`, where level N
+risks N percent on every new entry of every book, and `Default`, which goes back
+to the worker's own `.env` or each book's risk. One tap sets it. Open positions
+are not changed.
+
+Each button carries the id of the account it was shown for. When another account
+is active by the time it is tapped, nothing is written and the bot says so. Backed
+by `GET` + `POST /v1/telegram/{telegram_user_id}/settings/risk-level`; the level is
+pushed to the running worker and replayed on every reconnect.
 
 ### Live trade cards
 

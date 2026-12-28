@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from broker.schemas.account_schema import AccountSettings, MarketTypeEnum
 from broker.schemas.core import MarketEnum, SignalActionEnum
+from broker.schemas.risk_schema import RiskLevelSchema
 
 
 class PublishTopicEnum(str, Enum):
@@ -124,6 +125,9 @@ class TradingSignal(BaseModel):
   move_sl_to_be: Optional[bool] = None
   is_running: Optional[bool] = None
   risk_percent: Optional[float] = None
+  # The same entry at other risks (see ``PositionSchema.risk_levels``). ``None`` on
+  # an exit. Which one a worker takes depends on its account's ``risk_level``.
+  risk_levels: Optional[dict[str, RiskLevelSchema]] = None
   # Forwarded straight from the webhook's ``position.use_equity_sizing``: size
   # off account equity rather than balance. ``None`` means the webhook said
   # nothing, so the worker keeps its own default.
@@ -287,7 +291,11 @@ class SystemWorkerSettingsUpdateSignal(SystemSignal):
         "action": "WORKER_SETTINGS_UPDATE",
         "account_id": "FOREX-MT5-12345678",
         "timestamp": "2026-06-30T00:00:00+00:00",
-        "settings": {"signal_blocked": False, "max_open_orders": 5},
+        "settings": {
+          "signal_blocked": False,
+          "max_open_orders": 5,
+          "risk_level": 0,
+        },
       }
     },
   )
@@ -441,7 +449,11 @@ class SystemWorkerConnectedAck(SystemSignal):
             "use_equity_sizing": True,
           }
         ],
-        "settings": {"signal_blocked": False, "max_open_orders": 5},
+        "settings": {
+          "signal_blocked": False,
+          "max_open_orders": 5,
+          "risk_level": 0,
+        },
         "strategies": ["MT5_GOLD_M5_V1", "MT5_MULTI_M5_V1"],
         "crypto_leverage_init": None,
       }

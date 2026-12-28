@@ -32,7 +32,7 @@ def payload_idempotency_key(payload: WebhookPayload) -> str:
   showing a single line. This key is what makes "the same alert" a fact about
   the payload instead.
 
-  The digest covers the whole payload bar ``token`` (the shared secret, which
+  The digest covers the whole payload bar ``risk_levels`` (below) and ``token`` (the shared secret, which
   says nothing about which alert this is), with object keys sorted so field
   order cannot change the key. Covering *every* field is deliberate: it can
   only ever merge two alerts that agree on price, quantity, levels,
@@ -40,9 +40,16 @@ def payload_idempotency_key(payload: WebhookPayload) -> str:
   of those are indistinguishable to a worker too, so merging them cannot cost
   a trade. A genuine second scale-in on the same bar differs in price or
   quantity and therefore keys differently.
+
+  ``risk_levels`` is the one other field left out. Brokers before it dropped the
+  field and hashed the alert without it, so counting it would make an alert that is
+  resent across the update look new and open a second position. Nothing is lost:
+  the levels are derived from the fields that do count.
   """
   canonical = json.dumps(
-    payload.model_dump(mode="json", exclude={"token"}),
+    payload.model_dump(
+      mode="json", exclude={"token": True, "position": {"risk_levels"}}
+    ),
     sort_keys=True,
     separators=(",", ":"),
   )
@@ -161,6 +168,7 @@ def parse_signal(payload: WebhookPayload, signal_id: str) -> TradingSignal:
       if payload.inputs is not None and payload.inputs.risk_percent is not None
       else 0.0
     ),
+    risk_levels=position.risk_levels if is_entry_action(action) else None,
     use_equity_sizing=position.use_equity_sizing,
     is_scale_position=is_scale_position,
     scale_strategy=position.scale_strategy if is_scale_position else None,

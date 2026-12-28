@@ -71,6 +71,10 @@ only to the strategies it handles, so it never sees another strategy's traffic.
   The sender has already applied them: the payload's own levels and quantity are
   final, and a worker re-applies only `scaling.quantity`, when it sizes the entry
   itself.
+- **`risk_levels`** (entries only, else `null`) is the same trade at other
+  risks, keyed `"1"` to `"5"`: `price`, `quantity`, `sl`, `tp1` / `tp2` / `tp` and
+  `risk_percent`. The top-level fields stay the book's default. A worker takes the
+  level its account's `settings.risk_level` names. `entry.long.tp.json` has all five.
 - **The FLAT directive** is a lighter payload carrying only `signal_id`,
   `signal_uxid`, `strategy`, `timestamp`, `action`, `symbol` — no
   price/quantity, because it means "close everything on this strategy".
@@ -156,8 +160,9 @@ travels inside one `WORKER_CONNECTED_ACK`:
   handler and de-duplicate by `signal_id`. Always present; `[]` means nothing
   to replay.
 - `settings` — the worker's own `accounts.settings` blob: what its owner set
-  from the bot — `signal_blocked` (`/prevent` → `true`, `/allow` → `false`) and
-  `max_open_orders` (`/maxorders`). Always present and always complete — an
+  from the bot — `signal_blocked` (`/prevent` → `true`, `/allow` → `false`),
+  `max_open_orders` (`/maxorders`) and `risk_level` (`/risk`, `0` = default,
+  never `null`). Always present and always complete — an
   account that has never run a command gets the defaults — so a worker
   connecting after a restart, or reconnecting after being offline, honours what
   was set while it was away instead of coming up unblocked. The
@@ -182,7 +187,7 @@ travels inside one `WORKER_CONNECTED_ACK`:
 | `WORKER_CONNECTED_ACK` | reply inbox (or `SYSTEM` for a fire-and-forget worker) | Handshake accepted; carries the worker's whole initial configuration | forex: [`system.worker_connected_ack.json`](system.worker_connected_ack.json) — crypto: [`system.worker_connected_ack.crypto.json`](system.worker_connected_ack.crypto.json) |
 | `WORKER_CONNECTED_ERROR` | reply inbox | Handshake received but the broker could not build the initial config (carries `reason`). Sent *instead of* the ACK, never after it | [`system.worker_connected_error.json`](system.worker_connected_error.json) |
 | `CRYPTO_LEVERAGE_INIT` | `SYSTEM` | Push allowed crypto `symbols` + `default_leverage` to workers that are **already connected**, after an admin changes the setting. A worker's connect-time copy rides inside the ACK instead | [`system.crypto_leverage_init.json`](system.crypto_leverage_init.json) |
-| `WORKER_SETTINGS_UPDATE` | `SYSTEM` | Push the account's resolved `settings` block to a worker that is **already connected**, after its owner changes a value from the bot (`/maxorders`) or an admin changes the broker-wide default. Same block, same values and same worker-side code path as the ACK's, so the two can never disagree. A worker that was offline for the change picks it up in its next handshake | [`system.worker_settings_update.json`](system.worker_settings_update.json) |
+| `WORKER_SETTINGS_UPDATE` | `SYSTEM` | Push the account's resolved `settings` block to a worker that is **already connected**, after its owner changes a value from the bot (`/maxorders`, `/risk`) or an admin changes the broker-wide default. Same block, same values and same worker-side code path as the ACK's, so the two can never disagree. A worker that was offline for the change picks it up in its next handshake | [`system.worker_settings_update.json`](system.worker_settings_update.json) |
 | `WORKER_STRATEGIES_UPDATE` | `WORKER.<login>.SYSTEM` | The operator changed which strategies a **connected** worker is sent. Carries the magic numbers it needs, those of strategies it still holds a position on included | [`system.worker_strategies_update.json`](system.worker_strategies_update.json) |
 
 ---

@@ -6,6 +6,7 @@ by in-memory fakes via ``dependency_overrides`` (no DB / NATS needed).
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -14,6 +15,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from broker.api.telegram.commands import prevent
+from broker.api.telegram.settings import set_risk_level
 from broker.constants import DEFAULT_MAX_OPEN_ORDERS, MAX_OPEN_ORDERS_KEY
 from broker.db.models import Account, Trade
 from broker.providers import (
@@ -34,6 +37,7 @@ from broker.schemas.core import (
   SignalActionEnum,
 )
 from broker.services.signal_lookup_service import SignalChatCopy, SignalLookup
+from broker.schemas.telegram_schema import PreventCommandRequest, RiskLevelRequest
 from broker.schemas.trade_schema import TradeStatusEnum
 from broker.security.ensure_api_key import ensure_api_key
 
@@ -169,8 +173,14 @@ class FakeSettingRepo:
 
   def __init__(self, values=None):
     self.values = dict(values or {})
+    self.fail_reads = False
 
   async def get(self, key):
+    return self.values.get(key)
+
+  async def get_strict(self, key):
+    if self.fail_reads:
+      raise ConnectionError("database unavailable")
     return self.values.get(key)
 
   async def get_many(self, keys):
@@ -1243,3 +1253,149 @@ def test_telegram_requires_api_key():
   app.dependency_overrides[get_publisher] = lambda: FakePublisher()
   client = TestClient(app)
   assert client.get(f"/v1/telegram/{TG_ID}").status_code == 401
+
+
+# ── risk_level ──────────────────────────────────────────────────────
+
+
+def _risk_url():
+  return f"/v1/telegram/{TG_ID}/settings/risk-level"
+
+
+def _set_risk(ctx, value):
+  return ctx["client"].post(_risk_url(), json={"risk_level": value}, headers=_headers())
+
+
+def test_risk_level_is_the_default_until_somebody_picks_one(ctx):
+  _link(ctx)
+  resp = ctx["client"].get(_risk_url(), headers=_headers())
+  assert resp.status_code == 200
+  assert resp.json() == {"risk_level": 0}
+
+
+def test_set_risk_level_persists_and_pushes_the_whole_block(ctx):
+  _link(ctx)
+  account = ctx["account_repo"]._accounts[0]
+  account.gateway = "MT5"
+  account.settings = {"signal_blocked": True, "max_open_orders": 3}
+
+  assert _set_risk(ctx, 2).json() == {"risk_level": 2}
+  assert account.settings["risk_level"] == 2
+  assert ctx["client"].get(_risk_url(), headers=_headers()).json() == {"risk_level": 2}
+  pushed = ctx["publisher"].settings_updates[-1]
+  assert pushed["account_id"] == "FOREX-MT5-acc-1"
+  assert pushed["settings"].model_dump() == {
+    "signal_blocked": True,
+    "max_open_orders": 3,
+    "risk_level": 2,
+  }
+
+
+def test_going_back_to_default_is_pushed_as_a_number(ctx):
+  # A worker leaves a setting alone when it is null, so null would keep the old
+  # level running.
+  _link(ctx)
+  ctx["account_repo"]._accounts[0].gateway = "MT5"
+  _set_risk(ctx, 5)
+  assert _set_risk(ctx, 0).json() == {"risk_level": 0}
+  assert ctx["publisher"].settings_updates[-1]["settings"].risk_level == 0
+
+
+@pytest.mark.parametrize("value", [-1, 6, 2.5, None, "high"])
+def test_set_risk_level_rejects_anything_but_a_level(ctx, value):
+  _link(ctx)
+  assert _set_risk(ctx, value).status_code == 422
+  assert ctx["publisher"].settings_updates == []
+
+
+def test_set_risk_level_fails_when_the_write_fails(ctx):
+  _link(ctx)
+
+  async def failing_update(account_uuid, patch):
+    return None
+
+  ctx["account_repo"].update_settings = failing_update
+  assert _set_risk(ctx, 3).status_code == 500
+  assert ctx["publisher"].settings_updates == []
+
+
+def test_risk_level_requires_a_linked_account(ctx):
+  assert _set_risk(ctx, 3).status_code == 404
+
+
+def test_a_hand_edited_risk_level_falls_back_to_the_default(ctx):
+  _link(ctx)
+  ctx["account_repo"]._accounts[0].settings = {"risk_level": 9}
+  resp = ctx["client"].get(_risk_url(), headers=_headers())
+  assert resp.json() == {"risk_level": 0}
+
+
+@pytest.mark.parametrize(
+  "path, body",
+  [("risk-level", {"risk_level": 3}), ("max-open-orders", {"max_open_orders": 4})],
+)
+def test_an_unreadable_global_cap_fails_the_command_with_nothing_changed(
+  ctx, path, body
+):
+  """The built-in cap would otherwise be pushed over the configured one."""
+  _link(ctx)
+  account = ctx["account_repo"]._accounts[0]
+  account.gateway, before = "MT5", dict(account.settings or {})
+  ctx["setting_repo"].fail_reads = True
+  url = f"/v1/telegram/{TG_ID}/settings/{path}"
+  assert ctx["client"].post(url, json=body, headers=_headers()).status_code == 500
+  assert (account.settings or {}) == before
+  assert ctx["publisher"].settings_updates == []
+
+
+def test_a_level_meant_for_another_account_is_refused(ctx):
+  _link(ctx)
+  account = ctx["account_repo"]._accounts[0]
+  account.gateway = "MT5"
+
+  def post(account_uuid):
+    body = {"risk_level": 5, "account_id": str(account_uuid)}
+    return ctx["client"].post(_risk_url(), json=body, headers=_headers())
+
+  assert post(uuid.uuid4()).status_code == 409
+  assert "risk_level" not in (account.settings or {})
+  assert ctx["publisher"].settings_updates == []
+  assert post(account.id).status_code == 200
+  assert account.settings["risk_level"] == 5
+
+
+async def test_a_risk_push_never_overtakes_a_later_prevent(ctx):
+  """Its block still says "not blocked", so arriving last it would unblock."""
+  account = ctx["account_repo"]._accounts[0]
+  account.gateway = "MT5"
+  arrived: list[object] = []
+  sending, released = asyncio.Event(), asyncio.Event()
+
+  class SlowPublisher:
+    async def publish_system_settings_update(self, **kwargs):
+      sending.set()
+      await released.wait()
+      arrived.append(kwargs["settings"].signal_blocked)
+
+    async def publish_admin_signal(self, **kwargs):
+      arrived.append(kwargs["action"].value)
+
+  shared = {
+    "account": account,
+    "account_repo": ctx["account_repo"],
+    "publisher": SlowPublisher(),
+  }
+  risk = asyncio.create_task(
+    set_risk_level(
+      RiskLevelRequest(risk_level=2), setting_repo=ctx["setting_repo"], **shared
+    )
+  )
+  await sending.wait()
+  block = asyncio.create_task(prevent(PreventCommandRequest(enabled=True), **shared))
+  for _ in range(5):
+    await asyncio.sleep(0)
+  assert arrived == [], "the block waits for the push that is under way"
+  released.set()
+  await asyncio.gather(risk, block)
+  assert arrived == [False, "BLOCK_SIGNAL"]
+  assert account.settings == {"risk_level": 2, "signal_blocked": True}

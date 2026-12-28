@@ -29,6 +29,7 @@ USER_COMMANDS = [
   BotCommand(command="prevent", description="Block new orders"),
   BotCommand(command="allow", description="Allow new orders"),
   BotCommand(command="maxorders", description="Max open positions"),
+  BotCommand(command="risk", description="Risk level of new entries"),
   BotCommand(command="signal", description="Show a signal by its id"),
   BotCommand(command="myaccounts", description="List linked accounts"),
   BotCommand(command="link", description="Add another account"),
