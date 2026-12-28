@@ -58,7 +58,7 @@ from broker.helpers import emoji_constants as em
 from broker.helpers.closed_body import is_short_closed_body
 from broker.interfaces.db_protocol import SettingRepository
 from broker.interfaces.notifier_protocol import Notifier
-from broker.logger import get_logger
+from broker.logger import get_logger, set_telegram_log_handler
 from broker.settings import settings
 
 logger = get_logger("broker.services.notification_service")
@@ -1157,3 +1157,4 @@ class TelegramLogHandler(logging.Handler):
 
 # Shared singleton: every logger forwards through one queue/worker.
 telegram_log_handler = TelegramLogHandler()
+set_telegram_log_handler(telegram_log_handler)

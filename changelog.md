@@ -93,6 +93,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The broker starts again with `TELEGRAM_LOG_ERRORS_ENABLED=true`.** With that
+  and `TELEGRAM_ENABLED` on, the migration step crashed on a circular import
+  (`cannot import name 'Account'`) and the container restarted forever.
 - **A database error no longer lifts `/prevent` or an account's own limits.** When a
   worker connected while the broker could not read its account, it was told the
   defaults: not blocked, the broker-wide cap on open positions. The broker now
