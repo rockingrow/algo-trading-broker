@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from broker.constants import (
   CRYPTO_ALLOWED_SYMBOL_KEY,
   CRYPTO_MAX_LEVERAGE_KEY,
@@ -10,6 +12,7 @@ from broker.constants import (
 from broker.schemas.account_schema import MarketTypeEnum
 from broker.schemas.publisher_schema import PublishTopicEnum
 from broker.services.nats_service import SystemEventConsumer
+from tests.fake_nats_server import NewClientHooks
 
 
 class FakeAccountRepo:
@@ -139,9 +142,9 @@ class FakeSignalRepo:
     return True
 
   async def list_recent_by_strategies(
-    self, strategies: list[str], since_seconds: int
+    self, strategies: list[str] | None, since_seconds: int
   ) -> list[dict]:
-    self.calls.append((list(strategies), since_seconds))
+    self.calls.append((strategies and list(strategies), since_seconds))
     return list(self._envelopes)
 
 
@@ -508,6 +511,7 @@ async def test_ack_settings_ignores_unknown_keys():
   assert settings.model_dump() == {
     "signal_blocked": True,
     "max_open_orders": DEFAULT_MAX_OPEN_ORDERS,
+    "risk_level": 0,
   }
 
 
@@ -662,19 +666,53 @@ async def test_ack_settings_fall_back_to_defaults_when_the_blob_is_invalid():
   assert publisher.acks[0]["crypto_leverage_init"].default_leverage == 10
 
 
-async def test_settings_lookup_failure_still_sends_the_rest_of_the_config():
-  class ExplodingSettingsRepo(FakeAccountRepo):
+@pytest.mark.parametrize("market, gateway", [("CRYPTO", "BINANCE"), ("FOREX", "MT5")])
+@pytest.mark.parametrize("unreadable", ["account", "global cap"])
+async def test_unreadable_settings_refuse_the_handshake(market, gateway, unreadable):
+  """The defaults would lift a /prevent, raise the account's cap or drop its risk
+  level. Refused, the worker keeps what it has and asks again."""
+
+  class UnreadableAccounts(FakeAccountRepo):
     async def get_settings(self, account_id, market, gateway) -> dict:
       raise RuntimeError("db down")
 
-  consumer, _repo, publisher = _make_consumer(accounts=ExplodingSettingsRepo())
-  await consumer.handle_subject_system(
-    FakeMsg(_worker_connected_payload(), reply="_INBOX.crypto")
-  )
+  accounts = UnreadableAccounts() if unreadable == "account" else FakeAccountRepo()
+  consumer, repo, publisher = _make_consumer(accounts=accounts)
+  if unreadable == "global cap":
+    read = repo.get_strict
 
-  assert len(publisher.acks) == 1
-  assert publisher.acks[0]["settings"].signal_blocked is False
-  assert publisher.acks[0]["crypto_leverage_init"].default_leverage == 10
+    async def get_strict(key):
+      if key == MAX_OPEN_ORDERS_KEY:
+        raise RuntimeError("db down")
+      return await read(key)
+
+    repo.get_strict = get_strict
+  payload = _worker_connected_payload(
+    account_id=f"{market}-{gateway}-1", market=market, gateway=gateway
+  )
+  await consumer.handle_subject_system(FakeMsg(payload, reply="_INBOX.x"))
+
+  assert publisher.acks == []
+  (refusal,) = publisher.errors
+  assert refusal["reason"] == "broker settings unavailable"
+  assert refusal["subject"] == "_INBOX.x"
+
+
+async def test_a_command_given_during_the_replay_lookup_is_in_the_ack():
+  """It was pushed already, so an older block in the ACK would undo it."""
+  accounts = FakeAccountRepo(settings={})
+
+  class SlowSignals(FakeSignalRepo):
+    async def list_recent_by_strategies(self, strategies, since_seconds):
+      accounts._settings = {"signal_blocked": True, "risk_level": 1}
+      return await super().list_recent_by_strategies(strategies, since_seconds)
+
+  consumer, _repo, publisher = _make_consumer(accounts=accounts, signals=SlowSignals())
+  await consumer.handle_subject_system(
+    FakeMsg(_worker_connected_payload(strategies=["S1"]), reply="_INBOX.crypto")
+  )
+  sent = publisher.acks[0]["settings"]
+  assert (sent.signal_blocked, sent.risk_level) == (True, 1)
 
 
 async def test_rejected_crypto_handshake_skips_the_settings_query():
@@ -804,6 +842,21 @@ async def test_malformed_json_with_reply_inbox_gets_error():
   await consumer.handle_subject_system(FakeMsg(b"{not-json", reply="_INBOX.err"))
   assert len(publisher.errors) == 1
   assert publisher.errors[0]["account_id"] is None
+
+
+@pytest.mark.parametrize(
+  "reply",
+  ["wt_cross_v1", "ADMIN", "ADMIN.FOREX.MT5.1", "SIGNALS.wt_cross_v1", "_INBOXES.x"],
+)
+@pytest.mark.parametrize("body", [_worker_connected_payload(), b"{not-json"])
+async def test_a_reply_subject_that_is_no_worker_inbox_is_never_answered(reply, body):
+  accounts = FakeAccountRepo()
+  consumer, _repo, publisher = _make_consumer(accounts=accounts)
+
+  await consumer.handle_subject_system(FakeMsg(body, reply=reply))
+
+  assert publisher.order == []
+  assert accounts.upserts == []
 
 
 async def test_non_object_json_is_handled():
@@ -988,7 +1041,7 @@ class FakeConnNC:
     return self._sub
 
 
-class FakeConn:
+class FakeConn(NewClientHooks):
   def __init__(self):
     self.nc = FakeConnNC()
 
@@ -1336,22 +1389,23 @@ async def test_magic_map_broadcast_without_reply_inbox():
   assert publisher.acks[0]["subject"] is None
 
 
-async def test_magic_map_read_is_cached_within_ttl():
-  # Two forex handshakes (no signal repo, so no retry-timeout read) within the
-  # TTL read the strategy_magic_map setting only once.
+async def test_magic_map_is_read_on_every_handshake():
+  """A change is pushed to the workers connected at that moment. One that
+  connects just after it must not be answered from an older read."""
   consumer, repo, publisher = _make_consumer(settings=_magic_map_settings())
-  payload = _worker_connected_payload(
-    account_id="FOREX-MT5-1",
-    market="FOREX",
-    gateway="MT5",
-    strategies=["MT5_GOLD_M5_V1"],
+  msg = FakeMsg(
+    _worker_connected_payload(
+      account_id="FOREX-MT5-1",
+      market="FOREX",
+      gateway="MT5",
+      strategies=["MT5_GOLD_M5_V1"],
+    )
   )
-  await consumer.handle_subject_system(FakeMsg(payload))
-  await consumer.handle_subject_system(FakeMsg(payload))
-  assert len(publisher.acks) == 2
-  # The magic map is cached across the two handshakes; max_open_orders is not.
-  assert repo.get_calls == [
-    STRATEGY_MAGIC_MAP_KEY,
-    MAX_OPEN_ORDERS_KEY,
-    MAX_OPEN_ORDERS_KEY,
+  await consumer.handle_subject_system(msg)
+  repo._values[STRATEGY_MAGIC_MAP_KEY] = '{"MT5_GOLD_M5_V1": 7}'
+  await consumer.handle_subject_system(msg)
+
+  assert [ack["strategy_magic_map"] for ack in publisher.acks] == [
+    {"MT5_GOLD_M5_V1": 20260409},
+    {"MT5_GOLD_M5_V1": 7},
   ]

@@ -7,6 +7,7 @@ from broker.interfaces.db_protocol import (
   TradeBroadcastRepository,
   TradeNotificationRepository,
   TradeRepository,
+  WorkerKeyRepository,
 )
 from broker.interfaces.notifier_protocol import Notifier, SignalBroadcaster
 from broker.interfaces.publisher_protocol import SignalPublisher
@@ -23,4 +24,5 @@ __all__ = [
   "TradeBroadcastRepository",
   "TradeNotificationRepository",
   "TradeRepository",
+  "WorkerKeyRepository",
 ]

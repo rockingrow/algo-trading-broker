@@ -14,8 +14,10 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import create_engine, text
 from sqlalchemy.dialects import postgresql
 
+from broker.db import engine as db_engine
 from broker.db import repository as repo_mod
 from broker.db.models import (
   Account,
@@ -176,15 +178,71 @@ async def test_list_recent_by_strategies_replays_only_sent_or_in_flight_rows(
 
   assert envelopes == [{"signal_id": str(row_id), "payload": {"strategy": "S"}}]
   sql, params = _compiled(session.statements[0])
-  assert "signals.status IN" in sql
-  status_values = [value for value in params.values() if isinstance(value, list)]
-  assert [SignalStatusEnum.PUBLISHED, SignalStatusEnum.QUEUED] in status_values
-  assert not any(SignalStatusEnum.FAILED in values for values in status_values)
+  # Nor is an entry whose publish failed: the retry job sends it, once it has
+  # passed the gates. An exit in the same state is replayed.
+  where = " ".join(sql.split("WHERE")[1].split())
+  assert (
+    "(signals.status = %(status_1)s OR signals.status = %(status_2)s AND "
+    "(signals.last_attempt IS NULL OR (signals.action NOT IN" in where
+  )
+  assert SignalStatusEnum.PUBLISHED in params.values()
+  assert SignalStatusEnum.QUEUED in params.values()
+  assert SignalStatusEnum.FAILED not in params.values()
   # A REJECTED row is a signal the broker decided not to send; replaying it on
   # reconnect would hand a worker exactly what a gate refused.
-  assert not any(SignalStatusEnum.REJECTED in values for values in status_values)
+  assert SignalStatusEnum.REJECTED not in params.values()
   # Only the two columns the replay needs, not the JSONB-heavy row.
   assert sql.split("\n")[0].strip() == "SELECT signals.id, signals.raw"
+
+
+async def test_only_a_new_trade_takes_the_claim_to_its_exits(monkeypatch):
+  session = FakeSession(results=[[], []])
+  _patch_session(monkeypatch, session)
+  await SqlAlchemyTradeRepository().upsert_by_position_event(
+    _event(), follow_exits=False
+  )
+  trades = [row for row in session.added if isinstance(row, Trade)]
+  assert [trade.follow_exits for trade in trades] == [False]
+
+
+@pytest.mark.parametrize("followed_only", [False, True])
+async def test_open_strategies_can_leave_out_unfollowed_trades(
+  monkeypatch, followed_only
+):
+  session = FakeSession(results=[[("FOREX", "MT5", "1", "GOLD")]])
+  _patch_session(monkeypatch, session)
+  held = await SqlAlchemyTradeRepository().list_open_strategies(
+    followed_only=followed_only
+  )
+
+  assert held == {"FOREX-MT5-1": ["GOLD"]}
+  assert ("follow_exits" in _compiled(session.statements[0])[0]) is followed_only
+
+
+async def test_open_magics_are_those_the_positions_carry(monkeypatch):
+  rows = [("1", "GOLD"), ("1", "SILVER"), ("7", "FX")]
+  session = FakeSession(results=[rows])
+  _patch_session(monkeypatch, session)
+
+  magics = await SqlAlchemyTradeRepository().list_open_magics()
+
+  assert magics == {"1": {"GOLD", "SILVER"}, "7": {"FX"}}
+
+
+@pytest.mark.parametrize(("strategies", "asks"), [(None, True), ([], False)])
+async def test_every_strategy_and_no_strategy_are_different_questions(
+  monkeypatch, strategies, asks
+):
+  session = FakeSession(results=[[]])
+  _patch_session(monkeypatch, session)
+
+  await SqlAlchemySignalRepository().list_recent_by_strategies(
+    strategies=strategies, since_seconds=60
+  )
+
+  assert bool(session.statements) is asks
+  if asks:
+    assert "signals.strategy" not in _compiled(session.statements[0])[0]
 
 
 async def test_log_signal_defaults_to_queued(monkeypatch):
@@ -299,6 +357,126 @@ async def test_cycle_entry_was_rejected_raises_rather_than_guessing(monkeypatch)
   with pytest.raises(RuntimeError, match="database unavailable"):
     await SqlAlchemySignalRepository().cycle_entry_was_rejected(
       strategy="strat", signal_uxid="9F2C4B7E18A3D605"
+    )
+
+
+async def test_cycle_exited_since_asks_for_accepted_exits_after_the_entry(monkeypatch):
+  since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+  session = FakeSession(results=[[("9F2C4B7E18A3D605", "XAUUSD")], []])
+  _patch_session(monkeypatch, session)
+  cycle = dict(
+    strategy="strat", signal_uxid="9F2C4B7E18A3D605", symbol="XAUUSD", since=since
+  )
+
+  assert await SqlAlchemySignalRepository().cycle_exited_since(**cycle) is True
+  assert await SqlAlchemySignalRepository().cycle_exited_since(**cycle) is False
+
+  sql, params = _compiled(session.statements[0])
+  assert "NOT IN" in sql and "signals.status !=" in sql
+  assert '"createdAt" >' in sql
+  assert [SignalActionEnum.LONG, SignalActionEnum.SHORT] in params.values()
+  assert SignalStatusEnum.REJECTED in params.values() and since in params.values()
+
+
+ENTRY_CYCLE, OTHER_CYCLE, NO_CYCLE = "A" * 16, "B" * 16, "C" * 16
+
+
+@pytest.mark.parametrize(
+  ("exits", "exited"),
+  [
+    # The entry's own cycle, whatever the spelling of the symbol.
+    ([(ENTRY_CYCLE, "XAUUSD", "TP1", "QUEUED", 1)], True),
+    ([(ENTRY_CYCLE, "XAUUSD", "FLAT", "REJECTED", 1)], False),
+    ([(ENTRY_CYCLE, "XAUUSD", "FLAT", "PUBLISHED", -1)], False),
+    # Another trade that has an entry of its own.
+    ([(OTHER_CYCLE, "OANDA:XAUUSD", "FLAT", "PUBLISHED", 1)], False),
+    # An exit no entry belongs to: its producer names no cycles.
+    ([(NO_CYCLE, "OANDA:XAUUSD", "FLAT", "PUBLISHED", 1)], True),
+    ([(NO_CYCLE, "xauusd", "SL", "PUBLISHED", 1)], True),
+    ([(None, "OANDA:XAUUSD", "FLAT", "PUBLISHED", 1)], True),
+    ([(NO_CYCLE, "OANDA:EURUSD", "FLAT", "PUBLISHED", 1)], False),
+    ([(NO_CYCLE, "OANDA:XAUUSD", "FLAT", "REJECTED", 1)], False),
+    ([(NO_CYCLE, "OANDA:XAUUSD", "FLAT", "PUBLISHED", -1)], False),
+    ([], False),
+  ],
+)
+async def test_which_exits_rule_out_sending_an_entry_again(monkeypatch, exits, exited):
+  """Run on SQLite, because which rows match is the whole point here."""
+  since = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+  rows = [
+    (ENTRY_CYCLE, "OANDA:XAUUSD", "LONG", "QUEUED", 0),
+    (OTHER_CYCLE, "OANDA:XAUUSD", "SHORT", "PUBLISHED", -5),
+    *exits,
+  ]
+  engine = create_engine("sqlite://")
+  with engine.begin() as connection:
+    connection.execute(
+      text(
+        "CREATE TABLE signals (id INTEGER PRIMARY KEY, strategy TEXT, "
+        "signal_uxid TEXT, symbol TEXT, action TEXT, status TEXT, "
+        '"createdAt" TIMESTAMP)'
+      )
+    )
+    for uxid, symbol, action, status, seconds in rows:
+      connection.execute(
+        text("INSERT INTO signals VALUES (NULL, 'strat', :u, :s, :a, :st, :at)"),
+        {
+          "u": uxid,
+          "s": symbol,
+          "a": action,
+          "st": status,
+          "at": f"{since + timedelta(seconds=seconds):%Y-%m-%d %H:%M:%S.%f}",
+        },
+      )
+
+    class SqliteSession(FakeSession):
+      async def execute(self, stmt):
+        return connection.execute(stmt)
+
+    _patch_session(monkeypatch, SqliteSession(results=[]))
+    repository = SqlAlchemySignalRepository()
+    entry = dict(signal_uxid=ENTRY_CYCLE, symbol="OANDA:XAUUSD", since=since)
+
+    assert await repository.cycle_exited_since(strategy="strat", **entry) is exited
+    assert await repository.cycle_exited_since(strategy="other", **entry) is False
+  engine.dispose()
+
+
+async def test_owed_exits_are_the_retry_jobs_exits_of_one_strategy(monkeypatch):
+  row = object()
+  session = FakeSession(results=[[row]])
+  _patch_session(monkeypatch, session)
+
+  assert await SqlAlchemySignalRepository().list_owed_exits("strat") == [row]
+
+  sql, params = _compiled(session.statements[0])
+  assert "NOT IN" in sql and "last_attempt IS NOT NULL" in sql
+  assert "signals.attempts >" in sql
+  assert 'ORDER BY signals."createdAt" ASC' in sql
+  assert [SignalActionEnum.LONG, SignalActionEnum.SHORT] in params.values()
+  assert SignalStatusEnum.QUEUED in params.values() and "strat" in params.values()
+
+
+async def test_owed_exits_raise_on_a_failed_read(monkeypatch):
+  class BrokenSession(FakeSession):
+    async def execute(self, stmt):
+      raise RuntimeError("database unavailable")
+
+  _patch_session(monkeypatch, BrokenSession(results=[]))
+  with pytest.raises(RuntimeError, match="database unavailable"):
+    await SqlAlchemySignalRepository().list_owed_exits("strat")
+
+
+async def test_cycle_exited_since_raises_on_a_failed_read(monkeypatch):
+  class BrokenSession(FakeSession):
+    async def execute(self, stmt):
+      raise RuntimeError("database unavailable")
+
+  _patch_session(monkeypatch, BrokenSession(results=[]))
+  since = datetime(2026, 1, 1, tzinfo=timezone.utc)
+  with pytest.raises(RuntimeError, match="database unavailable"):
+    await SqlAlchemySignalRepository().cycle_exited_since(
+      strategy="strat", signal_uxid="9F2C4B7E18A3D605", symbol="XAUUSD", since=since
     )
 
 
@@ -656,6 +834,73 @@ async def test_upsert_updates_existing_trade(monkeypatch):
   assert result.is_running is True
 
 
+@pytest.mark.parametrize("known", [False, True], ids=["insert", "update"])
+@pytest.mark.parametrize(
+  "sent, stored",
+  [
+    ("", ""),
+    ("x" * 255, "x" * 255),
+    ("x" * 256, "x" * 254 + "…"),
+    ("x" * 284, "x" * 254 + "…"),
+  ],
+  ids=["empty", "255", "256", "284"],
+)
+async def test_upsert_stores_long_worker_text_cut_to_the_column(
+  monkeypatch, known, sent, stored
+):
+  """Postgres refuses the whole row over one character too many, and the report
+  was then redelivered for an hour and given up on. Nothing here enforces the
+  length, so what is checked is the value handed to the row."""
+  account = Account(account_id="acc-1", market=MarketTypeEnum.FOREX)
+  trade = Trade(
+    account_id="acc-1",
+    ref_id="rs-1",
+    status=TradeStatusEnum.OPENED,
+    comment="before",
+    reject_reason="before",
+  )
+  session = FakeSession(results=[[account], [trade]] if known else [[], []])
+  _patch_session(monkeypatch, session)
+
+  result = await SqlAlchemyTradeRepository().upsert_by_position_event(
+    _event(
+      status="SL" if known else "REJECTED",
+      comment=sent,
+      reject_reason=sent,
+      account_name=sent,
+    )
+  )
+
+  if known:
+    assert result is trade
+  else:
+    account = next(row for row in session.added if isinstance(row, Account))
+  assert result.comment == stored
+  assert result.reject_reason == stored
+  assert account.account_name == stored
+
+
+async def test_upsert_keeps_the_stored_text_when_the_report_has_none(monkeypatch):
+  account = Account(
+    account_id="acc-1", market=MarketTypeEnum.FOREX, account_name="Main"
+  )
+  trade = Trade(
+    account_id="acc-1",
+    ref_id="rs-1",
+    status=TradeStatusEnum.OPENED,
+    comment="before",
+    reject_reason="before",
+  )
+  _patch_session(monkeypatch, FakeSession(results=[[account], [trade]]))
+
+  await SqlAlchemyTradeRepository().upsert_by_position_event(
+    _event(status="SL", comment=None, reject_reason=None, account_name=None)
+  )
+
+  assert (trade.comment, trade.reject_reason) == ("before", "before")
+  assert account.account_name == "Main"
+
+
 async def test_upsert_ignores_status_downgrade(monkeypatch):
   existing_account = Account(account_id="acc-1", market=MarketTypeEnum.FOREX)
   existing_trade = Trade(
@@ -820,7 +1065,8 @@ async def test_upsert_gateway_prefers_the_exact_gateway_row(monkeypatch):
   )
 
   sql, _ = _compiled(session.statements[0])
-  assert "ORDER BY accounts.gateway IS NULL" in sql
+  order_by = sql.split("ORDER BY")[1]
+  assert "accounts.gateway" in order_by and order_by.endswith("IS NULL")
 
 
 async def test_upsert_gateway_retries_once_when_another_writer_inserts_first(
@@ -876,17 +1122,18 @@ async def test_get_settings_empty_for_unknown_account(monkeypatch):
   assert result == {}
 
 
-async def test_get_settings_swallows_db_error(monkeypatch):
+async def test_get_settings_raises_a_db_error(monkeypatch):
   class BoomSession(FakeSession):
     async def execute(self, _stmt):
       raise RuntimeError("db down")
 
   _patch_session(monkeypatch, BoomSession(results=[]))
 
-  result = await SqlAlchemyAccountRepository().get_settings(
-    "acc-1", MarketTypeEnum.FOREX, "MT5"
-  )
-  assert result == {}
+  # Not {}: that is an owner who set nothing, and it would lift a /prevent.
+  with pytest.raises(RuntimeError, match="db down"):
+    await SqlAlchemyAccountRepository().get_settings(
+      "acc-1", MarketTypeEnum.FOREX, "MT5"
+    )
 
 
 async def test_update_settings_returns_the_merged_blob(monkeypatch):
@@ -1289,8 +1536,10 @@ async def test_rotate_link_token_revokes_old_and_issues_new(monkeypatch):
   session = FakeSession(results=[[account], [old_a, old_b]])
   _patch_session(monkeypatch, session)
 
-  new_token = await SqlAlchemyAccountRepository().rotate_link_token("acc-1")
-  assert new_token is not None
+  rotated = await SqlAlchemyAccountRepository().rotate_link_token(account.id)
+  assert rotated is not None
+  rotated_account, new_token = rotated
+  assert rotated_account is account
   assert new_token not in (old_a.token, old_b.token)
   # Every previously valid token is revoked, not deleted.
   assert old_a.revoked_at is not None
@@ -1305,7 +1554,7 @@ async def test_rotate_link_token_revokes_old_and_issues_new(monkeypatch):
 async def test_rotate_link_token_unknown_account(monkeypatch):
   session = FakeSession(results=[[]])
   _patch_session(monkeypatch, session)
-  assert await SqlAlchemyAccountRepository().rotate_link_token("nope") is None
+  assert await SqlAlchemyAccountRepository().rotate_link_token(uuid.uuid4()) is None
 
 
 async def test_rotate_link_token_unlinks_users_and_clears_active(monkeypatch):
@@ -1326,11 +1575,65 @@ async def test_rotate_link_token_unlinks_users_and_clears_active(monkeypatch):
   )
   _patch_session(monkeypatch, session)
 
-  new_token = await SqlAlchemyAccountRepository().rotate_link_token("acc-1")
-  assert new_token is not None
+  rotated = await SqlAlchemyAccountRepository().rotate_link_token(account.id)
+  assert rotated is not None
   # Old token revoked and the active-session pointer cleared.
   assert old.revoked_at is not None
   assert bot_session.active_account_id is None
+
+
+async def test_a_failed_link_keeps_the_token_out_of_the_log(monkeypatch, caplog):
+  """The rollback leaves the token valid, and errors reach the operator chat."""
+  token = uuid.uuid4()
+
+  @contextlib.asynccontextmanager
+  async def refused():
+    raise ConnectionError("connection refused")
+    yield
+
+  monkeypatch.setattr(repo_mod._session, "get_session", refused)
+  with caplog.at_level("ERROR"):
+    assert await SqlAlchemyAccountRepository().link_telegram(token, 555) is None
+
+  assert "connection refused" in caplog.text
+  assert str(token) not in caplog.text
+
+
+async def test_the_engine_keeps_statement_parameters_out_of_error_texts(monkeypatch):
+  """An error that names its parameters would repeat a link token in the log."""
+  # Put back afterwards, so no later test finds a database to connect to.
+  monkeypatch.setattr(db_engine, "_engine", None)
+  monkeypatch.setattr(db_engine, "_session_factory", None)
+  await db_engine.init_db()  # opens no connection
+  try:
+    assert db_engine._engine.sync_engine.hide_parameters is True
+  finally:
+    await db_engine.close_db()
+
+
+def _lock_clause(statement) -> str:
+  """What follows the WHERE of *statement*, as PostgreSQL gets it."""
+  sql = str(statement.compile(dialect=postgresql.dialect()))
+  return sql.partition(" FOR ")[2]
+
+
+async def test_rotating_and_linking_lock_the_rows_they_both_decide_on(monkeypatch):
+  """Without these, two rotations at once leave two valid tokens, and a token
+  being revoked still links its sender. SQLite and the fake session ignore row
+  locks, so only the statements can be checked here."""
+  account = Account(id=uuid.uuid4(), account_id="acc-1", market=MarketTypeEnum.FOREX)
+  rotation = FakeSession(results=[[account], []])
+  _patch_session(monkeypatch, rotation)
+  await SqlAlchemyAccountRepository().rotate_link_token(account.id)
+  link = FakeSession(results=[[]])
+  _patch_session(monkeypatch, link)
+  await SqlAlchemyAccountRepository().link_telegram(uuid.uuid4(), 555)
+
+  account_read, tokens_read = rotation.statements[:2]
+  # Not a plain UPDATE lock: that deadlocks with the link's foreign key check.
+  assert _lock_clause(account_read) == "NO KEY UPDATE"
+  assert _lock_clause(tokens_read) == "UPDATE"
+  assert _lock_clause(link.statements[0]) == "UPDATE"
 
 
 # ── AccountRepository.admin_link_telegram ───────────────────────────

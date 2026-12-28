@@ -42,6 +42,9 @@ logs/
 # ====== Position charts (CHART_DIR): PNGs and their photo-id index ======
 data/charts/
 
+# ====== NATS login list, written by the broker (worker key hashes) ======
+data/nats/
+
 # ====== Build & Distribution ======
 build/
 dist/

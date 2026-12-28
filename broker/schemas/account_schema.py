@@ -14,6 +14,8 @@ from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from broker.schemas.risk_schema import RISK_LEVEL_DEFAULT, RISK_LEVELS
+
 
 class MarketTypeEnum(str, Enum):
   """Market segment that a trading account operates in."""
@@ -25,10 +27,24 @@ class MarketTypeEnum(str, Enum):
 # Gateways an admin may register an account under, per market. The broker is
 # the source of truth for this mapping — it's mirrored (for keyboard display
 # only) in the bot's app/constants.py, which never validates against it.
+#
+# Before giving a market a second gateway, fill in ``accounts.gateway`` where it is
+# still NULL in that market. Such a row is taken to be on the market's one gateway
+# (``repository._ownership.select_worker_account``); with two, nothing says which,
+# and the row is no longer filled in when its worker connects.
 GATEWAYS_BY_MARKET: dict[MarketTypeEnum, list[str]] = {
   MarketTypeEnum.FOREX: ["MT5"],
   MarketTypeEnum.CRYPTO: ["BINANCE"],
 }
+
+
+def clean_gateway(gateway: str | None) -> str | None:
+  """*gateway* as a worker sent it, or ``None`` when it is missing or blank.
+
+  A blank one kept as it came would name a gateway of its own, and the worker's
+  account and trades would no longer match the rows that have none.
+  """
+  return gateway if gateway and gateway.strip() else None
 
 
 def compose_worker_id(market: str, gateway: str, account_id: str) -> str:
@@ -89,7 +105,13 @@ class AccountSettings(BaseModel):
   """
 
   model_config = ConfigDict(
-    json_schema_extra={"example": {"signal_blocked": False, "max_open_orders": 5}},
+    json_schema_extra={
+      "example": {
+        "signal_blocked": False,
+        "max_open_orders": 5,
+        "risk_level": 0,
+      }
+    },
   )
 
   # Written by POST /v1/telegram/{id}/commands/prevent: /prevent sets it True
@@ -113,6 +135,18 @@ class AccountSettings(BaseModel):
       "None on the persisted row means the account inherits the global "
       "max_open_orders setting; the broker resolves it to a number before "
       "sending the block to a worker. 0 disables the cap."
+    ),
+  )
+
+  # Written by POST /v1/telegram/{id}/settings/risk-level (bot /risk).
+  risk_level: int = Field(
+    default=RISK_LEVEL_DEFAULT,
+    ge=RISK_LEVEL_DEFAULT,
+    le=max(RISK_LEVELS),
+    description=(
+      "Risk level of every new entry of this account (bot /risk): 1-5, where "
+      "level N risks N percent. 0 is the default: the worker follows its own "
+      ".env, else the risk of each signal."
     ),
   )
 

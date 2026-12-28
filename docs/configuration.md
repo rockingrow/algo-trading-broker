@@ -42,7 +42,13 @@ WEBHOOK_SECRET=
 NATS_HOST=localhost        # overridden to "nats" inside Docker
 NATS_PORT=4222
 NATS_MONITOR_PORT=8222     # HTTP monitoring dashboard (compose only)
-NATS_TOKEN=changeme        # shared secret; leave blank = no auth
+NATS_TOKEN=changeme        # secret every client shares, or the broker's own
+                           # password when NATS_USER is set
+NATS_USER=                 # blank = shared token; broker = a login for everybody,
+                           # workers get theirs from the bot; see docs/nats.md
+NATS_ENGINE_TOKEN=         # password of the `engine` login (QTE)
+NATS_WORKER_URL=           # address the bot shows with a new worker key; blank =
+                           # tls://<Tailscale name>:8443 when Tailscale is on
 
 # ── Tailscale (optional) ─────────────────────────────
 # One switch. true = start the `tailscale` container, which joins the tailnet
@@ -72,7 +78,7 @@ DOCS_ENABLED=false
 TELEGRAM_ENABLED=false
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_BROKER_LOG_CHAT_IDS=          # management chat: broker lifecycle events
-TELEGRAM_PRIVATE_BROADCAST_CHAT_IDS=   # private signal-cycle broadcast: strategy, signal id + worker table
+TELEGRAM_PRIVATE_BROADCAST_CHAT_IDS=   # private signal-cycle broadcast: strategy, signal id, risk options + worker table
 # Every chat id (incl. TELEGRAM_LOG_CHAT_ID) accepts a comma-separated list,
 # and an entry may address one topic of a group with Topics enabled:
 # -1002173777783_924584 (see below).
@@ -159,7 +165,7 @@ environment if you really need to:
 | `WEBHOOK_DEFERRED_ENQUEUE_INTERVAL` | `settings.webhook.DEFERRED_ENQUEUE_INTERVAL` | `2.0` | Gap between background re-enqueue attempts after the webhook deadline expired |
 | `WEBHOOK_DEFERRED_ENQUEUE_MAX_ATTEMPTS` | `settings.webhook.DEFERRED_ENQUEUE_MAX_ATTEMPTS` | `15` | Re-enqueue attempts spent on one envelope before it is dropped (logged at `error`) |
 | `SIGNAL_MAX_ATTEMPTS` | `settings.signal.MAX_ATTEMPTS` | `3` | Total fan-out attempts before a signal is marked `FAILED` |
-| `SIGNAL_MAX_AGE_SECONDS` | `settings.signal.MAX_AGE_SECONDS` | `60` | How far a new `LONG`/`SHORT`'s payload `timestamp` may be from the broker's clock (either direction) when first handled; beyond it the entry is stored `REJECTED` and the operator notified. Closes are never gated for age. `0` disables the limit |
+| `SIGNAL_MAX_AGE_SECONDS` | `settings.signal.MAX_AGE_SECONDS` | `60` | How far a new `LONG`/`SHORT`'s payload `timestamp` may be from the broker's clock (either direction) when first handled; beyond it the entry is stored `REJECTED` and the operator notified. An entry sent again after a failed publish is held to it too, on either path, and ends `FAILED`. Closes are never gated for age. `0` disables the limit |
 | `SIGNAL_MAX_AGE_GATES_WEBHOOK` | `settings.signal.MAX_AGE_GATES_WEBHOOK` | `false` | Whether that limit also covers alerts delivered through `POST /secret/webhook`. Off by default, so only producers publishing straight onto `SIGNALS.<strategy>` are held to it; turn on once TradingView templates are known to send the alert's fire time |
 | `SIGNAL_RETRY_INTERVAL_SECONDS` | `settings.signal.RETRY_INTERVAL_SECONDS` | `15` | Retry-job tick, and the minimum gap between two attempts on one row |
 | `JETSTREAM_SIGNAL_CONSUMER` | `settings.jetstream.SIGNAL_CONSUMER` | `broker_signal_handler` | Durable consumer name on the `SIGNALS` stream |

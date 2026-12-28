@@ -75,6 +75,10 @@ class DemoSignalConsumer:
 
   async def start(self) -> None:
     """Subscribe to the demo subject on the shared core-NATS connection."""
+    await self._subscribe()
+    self._conn.on_new_client(self._subscribe)
+
+  async def _subscribe(self) -> None:
     self._sub = await self._conn.nc.subscribe(
       DEMO_SIGNAL_SUBJECT_FILTER, cb=self.handle_demo_signal
     )
@@ -85,6 +89,7 @@ class DemoSignalConsumer:
 
   async def stop(self) -> None:
     """Unsubscribe from the demo subject."""
+    self._conn.off_new_client(self._subscribe)
     if self._sub is not None:
       try:
         await self._sub.unsubscribe()

@@ -19,10 +19,10 @@
 | `risk_percent` | Numeric(10,4) | Risk percentage for position sizing |
 | `is_scale_position` | Boolean | Whether this signal scales into an existing position |
 | `scale_strategy` | String(50) (Nullable) | Scale-in strategy name (e.g. `add_on_pullback`) |
-| `status` | Enum | Delivery state: `QUEUED` on insert, `PUBLISHED` after a successful fan-out, `FAILED` once every attempt has been exhausted — or at once when the payload cannot be parsed into a `TradingSignal` — and `REJECTED` for a signal the broker decided not to deliver at all (a stale entry, or a close whose cycle's entry was itself rejected; see [the rejection gates](nats.md#jetstream-signal-pipeline)). Both terminal states are excluded from the reconnect replay, and a `REJECTED` row carries `attempts = 0` so the retry job never picks it up |
+| `status` | Enum | Delivery state: `QUEUED` on insert, `PUBLISHED` once the NATS server has the signal, `FAILED` once every attempt has been exhausted — or at once when the payload cannot be parsed into a `TradingSignal`, or when an entry may no longer be sent again (blocked, too old, or an exit of its cycle came first) — and `REJECTED` for a signal the broker decided not to deliver at all (a strategy named after a system subject, an entry that is stale or came while `signal_blocked` was on, or a close whose cycle's entry was itself rejected; see [the rejection gates](nats.md#jetstream-signal-pipeline)). Both terminal states are excluded from the reconnect replay, and a `REJECTED` row carries `attempts = 0` so the retry job never picks it up |
 | `attempts` | Integer | Remaining fan-out attempts (seeded from `settings.signal.MAX_ATTEMPTS`, default `3`). Decremented on failure; `0` marks the row `FAILED`. |
 | `last_attempt` | DateTime (Nullable) | Timestamp of the most recent fan-out attempt (`NULL` before the first attempt). Drives the retry job's minimum-gap filter. |
-| `broadcast_at` | DateTime (Nullable) | When this signal's line was written onto its broadcast cycle. The two halves of a fan-out settle separately — the publish to the workers cannot be taken back, the cycle write can fail on its own — so `status = PUBLISHED` with `NULL` here means "the workers have it, the cycle record is still owed". That is the one state a redelivery resumes, and it retries the cycle write alone rather than publishing again. Backfilled for rows that were already `PUBLISHED` when the column appeared. |
+| `broadcast_at` | DateTime (Nullable) | When this signal's line was written onto its broadcast cycle. The two halves of a fan-out settle separately — the publish to the workers cannot be taken back, the cycle write can fail on its own — so `status = PUBLISHED` with `NULL` here means "the NATS server has it, the cycle record is still owed". That is the one state a redelivery resumes, and it retries the cycle write alone rather than publishing again. Also set on a row that is still `QUEUED`: the cycle write does not wait for the publish. Backfilled for rows that were already `PUBLISHED` when the column appeared. |
 | `delivery_key` | String(128) (Nullable, unique) | Identity of the JetStream message the row was persisted from (`seq:<stream>:<sequence>@<stored-at>` — unchanged by a redelivery; a producer-chosen `Nats-Msg-Id` is not used, since JetStream only de-duplicates it inside its window). A redelivery of the same message finds this row instead of creating a second `signal_id`. `NULL` on rows that predate the column. |
 | `idempotency_key` | String(64) (Nullable, unique) | Identity of the *alert* rather than of its delivery: SHA-256 over the payload with `token` excluded and object keys sorted. `delivery_key` above only recognises the same stored JetStream message coming back; this recognises one alert arriving as two separate messages (a producer re-publishing to `SIGNALS.<strategy>`, a replayed request), which otherwise minted two `signal_id` values and so opened two positions. Looked up on every delivery. `NULL` on rows that predate the column, which an equality lookup never matches. |
 | `indicators` | JSONB (Nullable) | Full technical indicator snapshot |
@@ -52,10 +52,11 @@
 | `tp` | Numeric(20,8) | A single-target entry's one take-profit (nullable; `tp1`/`tp2` are then null) |
 | `is_running` | Boolean | Strategy active state |
 | `risk_percent` | Numeric(10,4) | Risk percentage used |
-| `comment` | String(255) | Trade comment (nullable) |
+| `comment` | String(255) | Trade comment (nullable). A longer one from the worker is cut to 255 characters, ending in `…` |
 | `gateway_return_code` | Integer | Return code from the exchange gateway (nullable) |
 | `status` | Enum | OPENED, REJECTED, PARTIALLY_CLOSED, CLOSED, FLAT |
-| `reject_reason` | String(255) | Reason if trade was rejected (nullable) |
+| `reject_reason` | String(255) | Reason if trade was rejected (nullable). Cut like `comment` |
+| `follow_exits` | Boolean | Whether the position brings its strategy's exit signals to its worker. Decided when the trade is first reported: false when the worker's key did not allow the strategy ([docs/nats.md](nats.md#worker-keys)). Defaults to true |
 | `createdAt` | DateTime | Record insertion time |
 | `updatedAt` | DateTime | Last update time |
 
@@ -65,18 +66,18 @@
 | ------------------- | ------------ | ------------------------------------------ |
 | `id` | UUID (PK) | Unique record identifier |
 | `account_id` | String(50) | Worker's broker account ID (unique together with `market` + `gateway` — **not** unique alone; see note below) |
-| `account_name` | String(255) | Display name of the account (nullable) |
+| `account_name` | String(255) | Display name of the account (nullable). One reported by a worker is cut like `trades.comment` |
 | `account_balance` | Numeric(20,8) | Most recent account balance (nullable) |
 | `market` | Enum | `FOREX` or `CRYPTO` |
-| `gateway` | String(50) | Exchange the account trades through, e.g. `MT5`, `BINANCE` (nullable) |
+| `gateway` | String(50) | Exchange the account trades through, e.g. `MT5`, `BINANCE` (nullable). Where it is missing, it is filled in when a worker on the only gateway the broker supports for that market connects or reports a trade; a worker on any other gateway gets a row of its own |
 | `last_activity_at` | DateTime | Timestamp of the last TRADE event received |
-| `settings` | JSONB | What the owner set from the bot — `{"signal_blocked": true}` from `/prevent`, `{"max_open_orders": 3}` from `/maxorders`. `NOT NULL`, defaults to `{}`; sent to the worker in the `settings` block of every `WORKER_CONNECTED_ACK` — see [Account settings](nats.md#account-settings). A key absent (or `null`) means the account inherits the broker-wide default for that setting |
+| `settings` | JSONB | What the owner set from the bot — `{"signal_blocked": true}` from `/prevent`, `{"max_open_orders": 3}` from `/maxorders`, `{"risk_level": 2}` from `/risk` (absent = `0`, the default). `NOT NULL`, defaults to `{}`; sent to the worker in the `settings` block of every `WORKER_CONNECTED_ACK` — see [Account settings](nats.md#account-settings). A key absent (or `null`) means the account inherits the broker-wide default for that setting |
 | `createdAt` | DateTime | Record insertion time |
 | `updatedAt` | DateTime | Last update time |
 
 **Why JSONB and not a column per toggle:** the set of bot commands grows, and each new toggle would otherwise cost a migration — while the whole thing travels to the worker as one object anyway. It also beats JSON-in-`TEXT` (what `broker_settings.value` uses) on two counts: Postgres can merge a single key server-side (`settings || '{"signal_blocked": true}'`), so two commands landing together can't drop each other's key the way a read-modify-write would, and the column stays queryable (`WHERE settings @> '{"signal_blocked": true}'`, GIN-indexable) if an admin view ever needs it.
 
-**Unique constraint:** `(market, gateway, account_id)` — a bare `account_id` can exist under more than one market/gateway (two unrelated real accounts, e.g. an MT5 login and a Binance account, can coincidentally share a number). Endpoints and repository methods that take only `account_id` (`POST /admin/accounts/{account_id}/link-token/rotate`, `GET /v1/{account_id}/trades`, the `account_id` scope on `POST /admin/flat`) resolve/match on that bare id and can be ambiguous if it's reused across gateways — avoid deliberately reusing an `account_id` across gateways until those callers are updated to also pass `market`/`gateway`.
+**Unique constraint:** `(market, gateway, account_id)` — a bare `account_id` can exist under more than one market/gateway (two unrelated real accounts, e.g. an MT5 login and a Binance account, can coincidentally share a number). Endpoints and repository methods that take only `account_id` (`GET /v1/{account_id}/trades`, the `account_id` scope on `POST /admin/flat`) resolve/match on that bare id and can be ambiguous if it's reused across gateways — avoid deliberately reusing an `account_id` across gateways until those callers are updated to also pass `market`/`gateway`. Whatever changes who may drive an account (`POST /admin/accounts/{account_uuid}/link-token/rotate`, `POST /admin/accounts/{account_uuid}/link-telegram`) takes the row's `id` instead.
 
 > The `accounts` table deliberately carries **no** bot/chat-platform columns: an
 > account is a trading domain object. Who may drive it from a bot lives in
@@ -84,6 +85,23 @@
 > per-user active selection in `bot_sessions`. All three are keyed by
 > `platform` (`BotPlatformTypeEnum`, currently only `TELEGRAM`) so adding
 > Discord/Slack is a new enum member, not a migration.
+
+## `worker_keys` table
+
+One NATS login per worker, issued with `/admin_worker_add` ([docs/nats.md](nats.md#worker-keys)). The key itself is not stored.
+
+| Column | Type | Description |
+| ------ | ---- | ----------- |
+| `id` | `UUID` PK | |
+| `name` | `VARCHAR(32)` | The login, and a token in the worker's subjects. Unique among active keys |
+| `key_hash` | `VARCHAR(80)` | bcrypt hash the NATS server checks |
+| `key_last4` | `VARCHAR(4)` | Last four characters, to recognise the key by |
+| `strategies` | `JSONB` | Strategies it is sent: `NULL` all, `[]` none |
+| `removed_strategies` | `JSONB` | Strategies taken away within the last hour → when, `*` for all. A position opened just before may be reported just after |
+| `market`, `gateway`, `account_id` | `VARCHAR` | The account the key is tied to; empty until its first handshake. Unique among active keys |
+| `activated_at` | `TIMESTAMPTZ` | First handshake |
+| `last_connected_at` | `TIMESTAMPTZ` | Latest handshake |
+| `revoked_at` | `TIMESTAMPTZ` | Set by `/admin_worker_revoke`. The row stays: reports sent before that moment may still be waiting in JetStream and are applied |
 
 ## `account_bot_links` table
 
@@ -207,6 +225,18 @@ Every `TRADE` event, after the `trades` upsert, goes to `TradeCardService`:
    dropped, since there is nothing left to act on. That final state *is* the
    completed-trade notification.
 
+**Losing access** ends a card early. On every `TRADE` event the broker checks
+which of the chats holding a card may still see the trade, by the same rule as
+`/trades` and the card's buttons (`account_owns_trade`). Where the answer is no
+— the user unlinked, the token was rotated, or the trade turned out to be
+another owner's — the card's text becomes "This trade is no longer available.",
+its buttons go, and the row is deleted. An edit Telegram did not accept is tried
+again on the next event, or twice more after short pauses when the trade has
+just ended and no event will follow. A card that already shows a terminal status
+is left as it is. `/unsubscribe` is not a loss of access: the card keeps updating.
+A failed check is also tried twice more; if it still fails, no card is edited or
+deleted, and the next event tries again.
+
 Nothing Telegram-shaped happens on the `TRADE` path. nats-py awaits the
 consumer's callback before pulling the next message, so `handle_event` only
 *queues* the trade and a single background drain task does the lookups and the
@@ -268,7 +298,7 @@ position on the same symbol.
 
 | Key | Default | Admin endpoint | Description |
 | --- | ------- | --------------- | ----------- |
-| `signal_blocked` | `"0"` | `POST /admin/settings/block-signal` | Pause signal forwarding to workers |
+| `signal_blocked` | `"0"` | `POST /admin/settings/block-signal` | Stop forwarding new entries to workers. Exits still go out |
 | `silent_signal` | `"0"` | `POST /admin/settings/silent-signal` | Mute Telegram signal notifications |
 | `notification_include_signal_raw` | `"0"` | `POST /admin/settings/include-signal-raw` | Append indicators/inputs to notifications |
 | `crypto_allowed_symbol` | `"BTC,ETH"` | `POST /admin/settings/crypto-allowed-symbol` | Comma-separated list of crypto symbols pushed to workers via `SYSTEM.CRYPTO_LEVERAGE_INIT` |
@@ -279,7 +309,7 @@ position on the same symbol.
 | `private_broadcast_reply_notify` | `"1"` (unset = enabled) | `POST` / `GET /admin/settings/private-reply-notify` | Whether the **private** broadcast posts a reply notice under the cycle's message on each new action (see "Broadcast update notices" above). `"0"` silences the reply only — the message itself keeps being edited in place. Bot: `/admin_private_reply_notify [enable\|disable]`. |
 | `public_broadcast_reply_notify` | `"1"` (unset = enabled) | `POST` / `GET /admin/settings/public-reply-notify` | Same as above, for the **public** broadcast. Bot: `/admin_public_reply_notify [enable\|disable]`. |
 | `broadcast_closed_message_expiry` | `"1"` (unset = enabled) | `POST` / `GET /admin/settings/closed-message-expiry` | Whether a closed trade's broadcast message is cut down to the compact closed body, and then to a single line once its time to live has passed — see [Closed messages collapse to one line](telegram.md#closed-messages-collapse-to-one-line). Bot: `/admin_closed_expiry [enable\|disable]`. |
-| `broadcast_closed_message_ttl_seconds` | unset (= `BROADCAST_CLOSED_MESSAGE_TTL_SECONDS`, `259200`) | `POST` / `GET /admin/settings/closed-message-ttl` | Seconds between a trade closing and its broadcast message becoming due for deletion. Read when a trade closes. Bot: `/admin_closed_ttl [seconds]`. |
+| `broadcast_closed_message_ttl_seconds` | unset (= `BROADCAST_CLOSED_MESSAGE_TTL_SECONDS`, `259200`) | `POST` / `GET /admin/settings/closed-message-ttl` | Seconds between a trade closing and its broadcast message becoming due to be cut down to one line. Read when a trade closes; changing it also moves the deadline of closed trades still waiting. Bot: `/admin_closed_ttl [seconds]`. |
 | `max_retry_timeout` | `"60"` | — (edit directly) | Seconds of history included in the `retry_signals` replay sent to a freshly-connected worker |
 | `max_open_orders` | `"5"` (unset = `5`) | `POST` / `GET /admin/settings/max-open-orders` | Broker-wide cap on concurrently open positions, inherited by every account whose `accounts.settings` carries no `max_open_orders` of its own. `"0"` disables the cap. Resolved per account and sent in the `settings` block of each `WORKER_CONNECTED_ACK`, and pushed live as `SYSTEM.WORKER_SETTINGS_UPDATE`. Bot: `/admin_max_orders`. |
 
@@ -321,7 +351,7 @@ audience from `TELEGRAM_PRIVATE_BROADCAST_CHAT_IDS`, public audience from the
 `public_broadcast_chat_ids` broker setting) has its own row here, so the
 same cycle can carry a different Telegram `message_id` in each chat and can
 render a slightly different body per audience (the private copy carries the
-strategy name, signal id, the worker execution table and the raw dump; the
+strategy name, signal id, the risk options, the worker execution table and the raw dump; the
 public copy is the bare price/level/timeline body only).
 
 | Column | Type | Description |
@@ -363,7 +393,7 @@ two columns it shows.
 | `gateway` | String(50) (Nullable) | Exchange the account trades through |
 | `latest_status` | Enum | Last trade status seen from this worker for this cycle: `OPENED`, `PARTIALLY_CLOSED`, `CLOSED`, `FLAT`, `REJECTED`. Rendered as the table's `Status` column, collapsed to `OPENED` / `CLOSED` / `REJECTED` |
 | `latest_action` | String(20) (Nullable) | The worker's own position status as it reported it (`OPENED`, `TP1`, `SL`, `TERMINAL_CLOSED`, …). Rendered as the table's `Last` column, relabelled to the action an operator reads (`TERMINATED`, `MANUAL`, `FLAT`) |
-| `reject_reason` | String(255) (Nullable) | Reason if the last event was a rejection |
+| `reject_reason` | String(255) (Nullable) | Reason if the last event was a rejection. Cut like `trades.comment` |
 | `createdAt` / `updatedAt` | DateTime | Record insertion / last-update times |
 
 **Unique constraint:** `(broadcast_message_id, worker_id)`.

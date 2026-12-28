@@ -86,6 +86,9 @@ class FakeAdminBroker:
     self.trade = trade
     self.asked: list[str] = []
 
+  async def get_notification_timezone(self):
+    return {"value": "7"}
+
   async def find_broadcast_signal(self, signal_uxid: str):
     self.asked.append(signal_uxid)
     return self.answered, self.trade
@@ -281,6 +284,79 @@ async def test_a_trade_an_operator_cleaned_says_so(state):
   )
 
   assert "Cleaned by an operator" in message.answers[-1][0]
+
+
+@pytest.mark.parametrize(
+  ("status", "expires_at", "chat", "expected"),
+  [
+    ("RUNNING", None, {"telegram_state": "ON_TELEGRAM"}, "opened"),
+    # A reopened trade keeps no claim to the deadline of its earlier close.
+    ("TP1", "2026-12-17T00:00:00Z", {"telegram_state": "ON_TELEGRAM"}, "opened"),
+    ("CLOSED", None, {"telegram_state": "ON_TELEGRAM"}, "closed"),
+    (
+      "CLOSED",
+      "2026-12-17T00:00:00Z",
+      {"telegram_state": "ON_TELEGRAM"},
+      "closed · cleans after 2026-12-17 07:00:00 (UTC+7)",
+    ),
+    ("CLOSED", "2026-12-17T00:00:00Z", {"telegram_state": "UNCONFIRMED"}, "closed"),
+    (
+      "CLOSED",
+      None,
+      {"telegram_state": "EXPIRED", "collapsed_at": "2026-12-18T17:00:00Z"},
+      "cleaned · 2026-12-19 00:00:00 (UTC+7)",
+    ),
+    (
+      "RUNNING",
+      None,
+      {"telegram_state": "CLEANED", "collapsed_at": "2026-12-18T17:00:00Z"},
+      "cleaned · 2026-12-19 00:00:00 (UTC+7)",
+    ),
+    ("CLOSED", None, {"telegram_state": "CLEANED"}, "cleaned"),
+    # Deleted by an older clean run, or by hand after it was collapsed.
+    (
+      "CLOSED",
+      None,
+      {
+        "telegram_state": "CLEANED",
+        "message_id": None,
+        "collapsed_at": "2026-12-17T05:28:24Z",
+      },
+      "deleted",
+    ),
+    ("CLOSED", None, {"telegram_state": "GONE"}, None),
+    ("RUNNING", None, {"telegram_state": "NOT_SENT"}, None),
+  ],
+)
+async def test_a_public_message_says_where_it_stands(
+  state, status, expires_at, chat, expected
+):
+  message = FakeMessage()
+  trade = _trade(status=status, expires_at=expires_at)
+  trade["chats"][1] = {**trade["chats"][1], **chat}
+
+  await cmd_admin_signal(
+    message, FakeCommand(UXID), state, FakeAdminBroker(trade=trade)
+  )
+
+  text = message.answers[-1][0]
+  # The private copy is never collapsed and gets no status line.
+  lines = [line.strip() for line in text.splitlines() if "Status:" in line]
+  assert lines == ([f"Status: {expected}"] if expected else [])
+
+
+async def test_no_clean_time_is_promised_while_auto_clean_is_off(state):
+  message = FakeMessage()
+  trade = _trade(expiry_enabled=False)
+  trade["chats"][1] = {**trade["chats"][1], "telegram_state": "ON_TELEGRAM"}
+
+  await cmd_admin_signal(
+    message, FakeCommand(UXID), state, FakeAdminBroker(trade=trade)
+  )
+
+  text = message.answers[-1][0]
+  assert "Status: closed\n" in text
+  assert "cleans after" not in text
 
 
 async def test_a_trade_broadcast_nowhere_offers_no_buttons(state):

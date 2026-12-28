@@ -100,6 +100,36 @@ _TELEGRAM_STATE_LABEL = {
 }
 
 
+def _public_status(
+  trade: dict[str, Any], chat: dict[str, Any], tz_offset_hours: float
+) -> Optional[str]:
+  """Where a public message stands: ``opened``, ``closed`` or ``cleaned``.
+
+  ``cleaned`` is the message's own state (either collapse, whoever asked for
+  it); the other two are the trade's. None when nothing was posted or the
+  message is known to be gone.
+  """
+  state = chat.get("telegram_state")
+  if state in ("EXPIRED", "CLEANED"):
+    if not chat.get("message_id"):
+      # Clean runs used to delete, and a collapsed message can be deleted by
+      # hand: the state stays, only the id goes. ``collapsed_at`` cannot tell
+      # the two apart, so no time is given.
+      return "deleted"
+    at = chat.get("collapsed_at")
+    return f"cleaned · {format_local_time(at, tz_offset_hours)}" if at else "cleaned"
+  if state not in ("ON_TELEGRAM", "UNCONFIRMED"):
+    return None
+  if trade.get("status") != "CLOSED":
+    return "opened"
+  # An unconfirmed send has no message id, so the nightly job cannot reach it.
+  due = trade.get("expires_at")
+  # With collapsing switched off the deadline is on hold: nothing to promise.
+  if due and state == "ON_TELEGRAM" and trade.get("expiry_enabled", True):
+    return f"closed · cleans after {format_local_time(due, tz_offset_hours)}"
+  return "closed"
+
+
 def _text_units(text: str) -> int:
   return len(text.encode("utf-16-le")) // 2
 
@@ -175,6 +205,7 @@ class UserMessages:
     "/prevent — Block new orders\n"
     "/allow — Allow new orders\n"
     "/maxorders — Max open positions\n"
+    "/risk — Risk level of new entries\n"
     "/signal — Show a signal by its id\n"
     "/status — Account info + open positions\n"
     "/myaccounts — List linked accounts\n"
@@ -233,6 +264,39 @@ class UserMessages:
       f"Now: {shown}{suffix}\n\n"
       "<i>Your worker has been notified, and will apply it on reconnect "
       "regardless.</i>"
+    )
+
+  @staticmethod
+  def _risk_level_label(level: Any) -> str:
+    if not level:
+      return "<b>Default</b> (each book's own risk)"
+    return f"<b>Level {_esc(level)}</b> ({_esc(level)}% per trade)"
+
+  @staticmethod
+  def format_risk_level(state: dict[str, Any], account_id: Any) -> str:
+    """The level in force and what picking another one does."""
+    return (
+      f"{emojis.GEAR} <b>Risk level</b>\n\n"
+      f"Account: <code>{_esc(account_id)}</code>\n"
+      f"Current: {UserMessages._risk_level_label(state.get('risk_level'))}\n\n"
+      "Level N risks N% on every new entry, for all books. A level below the "
+      "book's own risk has a closer SL and TP, a level above it has wider ones. "
+      "Open positions are not changed.\n\n"
+      "<b>Default</b> uses the worker's own .env risk if it is enabled, else the "
+      "risk of each book.\n\n"
+      f"{emojis.WARNING} Above the book's own risk, the strategy may consider the "
+      "trade finished before your SL or TP is hit. From then on only that SL and TP, "
+      "or /flat, close it."
+    )
+
+  @staticmethod
+  def format_risk_level_updated(state: dict[str, Any], account_id: Any) -> str:
+    return (
+      f"{emojis.CHECK} <b>Risk level updated</b>\n"
+      f"Account: <code>{_esc(account_id)}</code>\n"
+      f"Now: {UserMessages._risk_level_label(state.get('risk_level'))}\n\n"
+      "<i>Applies to new entries. Your worker has been notified, and will apply it "
+      "on reconnect regardless.</i>"
     )
 
   @staticmethod
@@ -551,7 +615,8 @@ class AdminMessages:
   @staticmethod
   def format_rotate_result(result: dict[str, Any]) -> str:
     return (
-      f"{emojis.KEY} New link token for <code>{_esc(result.get('account_id'))}</code>:\n"
+      f"{emojis.KEY} New link token for <code>{_esc(result.get('account_id'))}</code> "
+      f"({_esc(result.get('market'))}/{_esc(result.get('gateway') or '?')}):\n"
       f"<tg-spoiler><code>{_esc(result.get('link_token'))}</code></tg-spoiler>\n\n"
       "<i>Previous tokens have been revoked and every Telegram user that was "
       "linked to this account has been unlinked. Send this new token to whoever "
@@ -587,6 +652,10 @@ class AdminMessages:
     "/admin_trades — Trades for an account\n"
     "/admin_flat — FLAT with strategy/market/gateway pickers (each has All) / one account\n"
     "/admin_rotate — Rotate token + unlink users\n"
+    "/admin_worker_add — New worker: its name, then a key to copy\n"
+    "/admin_worker_list — Workers: online, offline or never activated\n"
+    "/admin_worker_strategies — Choose which strategies a worker is sent\n"
+    "/admin_worker_revoke — Revoke a worker's key and disconnect it\n"
     "/admin_settings — Broker settings\n"
     "/admin_magicmap — Edit strategy magic map\n"
     "/admin_crypto_symbols — Set crypto allowed symbols\n"
@@ -679,7 +748,9 @@ class AdminMessages:
     return "\n".join(lines)
 
   @staticmethod
-  def format_broadcast_signal(trade: dict[str, Any], page: Page) -> list[str]:
+  def format_broadcast_signal(
+    trade: dict[str, Any], page: Page, tz_offset_hours: float
+  ) -> list[str]:
     """Keep the private body in place when the chat listing changes pages."""
     lines = [
       f"{emojis.DETAIL} <b>Signal {_esc(trade.get('signal_uxid'))}</b>",
@@ -688,7 +759,7 @@ class AdminMessages:
     if trade.get("cleaned_at"):
       lines.append(f"{emojis.BROOM} Cleaned by an operator.")
     parts = _signal_messages("\n".join(lines), trade.get("body"))
-    listing = AdminMessages.format_signal_chats(trade["signal_uxid"], page)
+    listing = AdminMessages.format_signal_chats(trade, page, tz_offset_hours)
     combined = f"{parts[-1]}\n\n{listing}"
     if page.total <= page.limit and _text_units(combined) <= _TELEGRAM_TEXT_LIMIT:
       parts[-1] = combined
@@ -697,10 +768,13 @@ class AdminMessages:
     return parts
 
   @staticmethod
-  def format_signal_chats(signal_uxid: str, page: Page) -> str:
+  def format_signal_chats(
+    trade: dict[str, Any], page: Page, tz_offset_hours: float
+  ) -> str:
     if not page.total:
       return "Not broadcast to any chat."
-    lines = [f"<b>Messages</b> · <code>{_esc(signal_uxid)}</code> ({page.range_label})"]
+    uxid = _esc(trade.get("signal_uxid"))
+    lines = [f"<b>Messages</b> · <code>{uxid}</code> ({page.range_label})"]
     for index, chat in enumerate(page.items, page.offset + 1):
       state = str(chat.get("telegram_state"))
       label = _TELEGRAM_STATE_LABEL.get(state, state)
@@ -708,6 +782,10 @@ class AdminMessages:
         f"{index}. {_esc(chat.get('audience'))} <code>{_esc(chat.get('chat_id'))}</code>"
         f" — {_esc(label)}"
       )
+      if chat.get("audience") == "PUBLIC":
+        status = _public_status(trade, chat, tz_offset_hours)
+        if status:
+          entry += f"\n  Status: {_esc(status)}"
       link = chat.get("link")
       if link:
         entry += f'\n  <a href="{_esc(link)}">{_esc(link)}</a>'
@@ -763,8 +841,17 @@ class AdminMessages:
     return (
       f"{emojis.CHECK} <b>Strategy magic map updated</b>\n\n"
       f"<code>{_esc(value)}</code>\n\n"
-      "<i>Workers apply the new map on their next connect.</i>"
+      "<i>Sent to every worker with a key of its own. On the shared token, workers "
+      "apply it on their next connect.</i>"
     )
+
+  @staticmethod
+  def format_magic_map_refused(reason: Optional[str], unsure: bool) -> str:
+    """Why the strategy_magic_map was not changed, or may not have been."""
+    text = f"{emojis.CROSS} Strategy magic map not updated: {_esc(reason or 'failed')}."
+    if unsure:
+      text += " It may have been stored: check with /admin_magicmap."
+    return text
 
   @staticmethod
   def format_linked_account(account: dict[str, Any], telegram_user_id: int) -> str:

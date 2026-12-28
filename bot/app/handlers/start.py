@@ -9,7 +9,8 @@ hidden and refused along with them until the user links — see commands.menu_fo
 
 from __future__ import annotations
 
-from aiogram import Router
+from aiogram import F, Router
+from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
@@ -31,8 +32,9 @@ help_router = Router(name="help")
 # payload, so the account is linked on the spot instead of the user being asked
 # to paste a UUID. Registered before the bare /start below because plain
 # ``CommandStart()`` matches with or without a payload, and aiogram tries
-# handlers in registration order.
-@router.message(CommandStart(deep_link=True))
+# handlers in registration order. In a group the code is not used: the bare
+# /start answers there, and sends the user to a private chat.
+@router.message(F.chat.type == ChatType.PRIVATE, CommandStart(deep_link=True))
 async def cmd_start_deeplink(
   message: Message,
   command: CommandObject,

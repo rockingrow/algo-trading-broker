@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from broker.schemas.account_schema import AccountSettings, MarketTypeEnum
 from broker.schemas.core import MarketEnum, SignalActionEnum
+from broker.schemas.risk_schema import RiskLevelSchema
 
 
 class PublishTopicEnum(str, Enum):
@@ -56,6 +57,11 @@ class SystemActionEnum(str, Enum):
   # the worker is connected. The connect-time copy rides inside the
   # WORKER_CONNECTED_ACK's ``settings`` block instead.
   WORKER_SETTINGS_UPDATE = "WORKER_SETTINGS_UPDATE"
+
+  # Outgoing (broker → worker): the operator changed which strategies a
+  # connected worker is sent (/admin_worker_strategies). The connect-time copy
+  # rides inside the WORKER_CONNECTED_ACK.
+  WORKER_STRATEGIES_UPDATE = "WORKER_STRATEGIES_UPDATE"
 
   # Outgoing reply (broker → worker): the one and only answer to a
   # WORKER_CONNECTED handshake, carrying the worker's entire initial
@@ -119,6 +125,9 @@ class TradingSignal(BaseModel):
   move_sl_to_be: Optional[bool] = None
   is_running: Optional[bool] = None
   risk_percent: Optional[float] = None
+  # The same entry at other risks (see ``PositionSchema.risk_levels``). ``None`` on
+  # an exit. Which one a worker takes depends on its account's ``risk_level``.
+  risk_levels: Optional[dict[str, RiskLevelSchema]] = None
   # Forwarded straight from the webhook's ``position.use_equity_sizing``: size
   # off account equity rather than balance. ``None`` means the webhook said
   # nothing, so the worker keeps its own default.
@@ -282,7 +291,11 @@ class SystemWorkerSettingsUpdateSignal(SystemSignal):
         "action": "WORKER_SETTINGS_UPDATE",
         "account_id": "FOREX-MT5-12345678",
         "timestamp": "2026-06-30T00:00:00+00:00",
-        "settings": {"signal_blocked": False, "max_open_orders": 5},
+        "settings": {
+          "signal_blocked": False,
+          "max_open_orders": 5,
+          "risk_level": 0,
+        },
       }
     },
   )
@@ -294,6 +307,40 @@ class SystemWorkerSettingsUpdateSignal(SystemSignal):
       "The account's settings with every value resolved, same block as the "
       "WORKER_CONNECTED_ACK carries."
     ),
+  )
+
+
+class SystemWorkerStrategiesUpdateSignal(SystemSignal):
+  """Outbound WORKER_STRATEGIES_UPDATE telling a connected worker which
+  strategies it is sent from now on.
+
+  The broker does the filtering, so a worker needs no list to receive the right
+  signals. It needs ``strategy_magic_map``: an MT5 worker cannot place an order
+  for a strategy without its magic number. The map also covers strategies the
+  account still holds a position on, whose exits keep arriving.
+  """
+
+  model_config = ConfigDict(
+    use_enum_values=True,
+    json_schema_extra={
+      "example": {
+        "action": "WORKER_STRATEGIES_UPDATE",
+        "account_id": "FOREX-MT5-12345678",
+        "timestamp": "2026-12-24T00:00:00+00:00",
+        "strategies": ["MT5_GOLD_M5_V1"],
+        "strategy_magic_map": {"MT5_GOLD_M5_V1": 20260409},
+      }
+    },
+  )
+
+  action: SystemActionEnum = SystemActionEnum.WORKER_STRATEGIES_UPDATE
+  strategies: Optional[list[str]] = Field(
+    None,
+    description="Strategies it may open positions on; null for all, [] for none.",
+  )
+  strategy_magic_map: dict[str, int] = Field(
+    default_factory=dict,
+    description="Strategy name → magic number for the strategies it still handles.",
   )
 
 
@@ -361,6 +408,9 @@ class SystemWorkerConnectedAck(SystemSignal):
     an account that set no cap of its own has the global ``max_open_orders``
     BrokerSetting resolved into it before the reply is built, so the worker
     never has to know a global default exists.
+  * ``strategies`` — the strategies the broker sends this worker; ``None`` for
+    all of them. For a worker with its own login the key decides, not what the
+    worker announced.
   * ``crypto_leverage_init`` — allowed symbols + default leverage, **only** for
     a crypto worker; ``None`` for every other market.
 
@@ -399,13 +449,22 @@ class SystemWorkerConnectedAck(SystemSignal):
             "use_equity_sizing": True,
           }
         ],
-        "settings": {"signal_blocked": False, "max_open_orders": 5},
+        "settings": {
+          "signal_blocked": False,
+          "max_open_orders": 5,
+          "risk_level": 0,
+        },
+        "strategies": ["MT5_GOLD_M5_V1", "MT5_MULTI_M5_V1"],
         "crypto_leverage_init": None,
       }
     },
   )
 
   action: SystemActionEnum = SystemActionEnum.WORKER_CONNECTED_ACK
+  strategies: Optional[list[str]] = Field(
+    None,
+    description="Strategies it may open positions on; null for all, [] for none.",
+  )
   strategy_magic_map: dict[str, int] = Field(
     default_factory=dict,
     description=(

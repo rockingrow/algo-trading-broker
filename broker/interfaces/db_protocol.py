@@ -14,6 +14,7 @@ from broker.db.models import (
   BroadcastMessageWorker,
   Signal,
   Trade,
+  WorkerKey,
 )
 from broker.schemas.account_schema import AccountLinkSummary, MarketTypeEnum
 from broker.schemas.core import (
@@ -79,6 +80,12 @@ class SignalRepository(Protocol):
     self, *, strategy: str, signal_uxid: str | None
   ) -> bool: ...
 
+  async def cycle_exited_since(
+    self, *, strategy: str, signal_uxid: str, symbol: str, since: datetime
+  ) -> bool: ...
+
+  async def list_owed_exits(self, strategy: str) -> list[Signal]: ...
+
   async def get_by_delivery_key(self, delivery_key: str) -> Signal | None: ...
 
   async def get_by_idempotency_key(self, idempotency_key: str) -> Signal | None: ...
@@ -98,7 +105,7 @@ class SignalRepository(Protocol):
   async def list_retryable(self, retry_interval_seconds: int) -> list[Signal]: ...
 
   async def list_recent_by_strategies(
-    self, strategies: list[str], since_seconds: int
+    self, strategies: list[str] | None, since_seconds: int
   ) -> list[dict]: ...
 
 
@@ -187,7 +194,9 @@ class AccountRepository(Protocol):
     platform: BotPlatformTypeEnum = BotPlatformTypeEnum.TELEGRAM,
   ) -> bool: ...
 
-  async def rotate_link_token(self, account_id: str) -> uuid.UUID | None: ...
+  async def rotate_link_token(
+    self, account_uuid: uuid.UUID
+  ) -> tuple[Account, uuid.UUID] | None: ...
 
   # Per-account settings blob (``accounts.settings``). Read by the
   # WORKER_CONNECTED handshake, written by the bot command that changed one.
@@ -244,6 +253,15 @@ class TradeBroadcastRepository(Protocol):
     gateway: str | None,
     platform: BotPlatformTypeEnum = BotPlatformTypeEnum.TELEGRAM,
   ) -> list[str]: ...
+
+  # ``None`` means the lookup failed, which is not "nobody has access".
+  async def list_users_with_access(
+    self,
+    account_id: str,
+    market: MarketTypeEnum | None,
+    gateway: str | None,
+    platform: BotPlatformTypeEnum = BotPlatformTypeEnum.TELEGRAM,
+  ) -> set[str] | None: ...
 
 
 @runtime_checkable
@@ -345,6 +363,8 @@ class BroadcastMessageRepository(Protocol):
 
   async def list_expired_cycle_ids(self, *, now: datetime) -> list[uuid.UUID]: ...
 
+  async def reschedule_expiry(self, *, ttl_seconds: int) -> int | None: ...
+
   async def mark_chat_collapsed(
     self,
     broadcast_message_id: uuid.UUID,
@@ -406,7 +426,9 @@ class TradeNotificationRepository(Protocol):
 class TradeRepository(Protocol):
   """Applies position events from workers to the broker's trades table."""
 
-  async def upsert_by_position_event(self, event: PositionEvent) -> Trade | None: ...
+  async def upsert_by_position_event(
+    self, event: PositionEvent, *, follow_exits: bool = True
+  ) -> Trade | None: ...
 
   async def list_by_account(
     self,
@@ -415,6 +437,10 @@ class TradeRepository(Protocol):
     offset: int,
     order: str = "desc",
     order_by: str = "updatedAt",
+    *,
+    market: MarketTypeEnum | None = None,
+    gateway: str | None = None,
+    telegram_user_id: int | None = None,
   ) -> list[Trade]: ...
 
   async def get_for_telegram_user(
@@ -424,8 +450,72 @@ class TradeRepository(Protocol):
     platform: BotPlatformTypeEnum = BotPlatformTypeEnum.TELEGRAM,
   ) -> Trade | None: ...
 
-  async def count_by_account(self, account_id: str) -> int: ...
+  async def count_by_account(
+    self,
+    account_id: str,
+    *,
+    market: MarketTypeEnum | None = None,
+    gateway: str | None = None,
+    telegram_user_id: int | None = None,
+  ) -> int: ...
 
-  async def list_open_by_account(self, account_id: str) -> list[Trade]: ...
+  async def list_open_by_account(
+    self,
+    account_id: str,
+    *,
+    market: MarketTypeEnum | None = None,
+    gateway: str | None = None,
+    telegram_user_id: int | None = None,
+  ) -> list[Trade]: ...
+
+  async def list_open_strategies(
+    self, *, followed_only: bool = False
+  ) -> dict[str, list[str]]: ...
+
+  async def follow_open(
+    self,
+    *,
+    market: str,
+    gateway: str,
+    account_id: str,
+    strategies: list[str] | None,
+  ) -> None: ...
+
+  async def list_open_magics(self) -> dict[str, set[str]]: ...
 
   async def list_distinct_strategies(self) -> list[str]: ...
+
+
+@runtime_checkable
+class WorkerKeyRepository(Protocol):
+  """The NATS login of each worker. Every method raises on a database error."""
+
+  async def create(
+    self,
+    *,
+    name: str,
+    key_hash: str,
+    key_last4: str,
+    strategies: list[str] | None,
+  ) -> WorkerKey | None: ...
+
+  async def delete(self, key_id: uuid.UUID) -> None: ...
+
+  async def list_active(self) -> list[WorkerKey]: ...
+
+  async def list_by_name(self, name: str) -> list[WorkerKey]: ...
+
+  async def set_strategies(
+    self,
+    key_id: uuid.UUID,
+    strategies: list[str] | None,
+    removed: dict[str, str],
+  ) -> bool: ...
+
+  async def bind_account(
+    self, key_id: uuid.UUID, *, market: str, gateway: str, account_id: str
+  ) -> bool: ...
+
+  async def touch(self, key_id: uuid.UUID) -> None: ...
+
+  async def revoke(self, key_ids: list[uuid.UUID]) -> int: ...

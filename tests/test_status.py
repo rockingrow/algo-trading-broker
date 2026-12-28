@@ -124,6 +124,31 @@ def test_a_workers_strategies_exclude_the_plumbing_subjects():
   assert worker.strategies == ("MT5_GOLD_M5_V1", "wt_cross_v1")
 
 
+def test_a_worker_with_its_own_login_is_known_by_its_private_subject():
+  connection = {
+    "name": "FOREX-MT5-123456",
+    "ip": "10.0.0.9",
+    "subscriptions_list": ["ADMIN", "WORKER.tung.>", "_INBOX_tung.abc.*"],
+  }
+  clients = status.classify_connections([connection])
+
+  (worker,) = clients.workers
+  assert (worker.worker_id, worker.login) == ("FOREX-MT5-123456", "tung")
+  report = status.workers_report(clients, [GOLD_ACCOUNT])
+  assert report.verdict == "ok"
+  assert "login: tung" in report.listing[0]
+
+
+def test_an_account_id_with_dashes_survives_the_connection_name():
+  connection = {
+    "name": "CRYPTO-BINANCE-a-b-c",
+    "subscriptions_list": ["WORKER.tung.>"],
+  }
+  (worker,) = status.classify_connections([connection]).workers
+
+  assert (worker.gateway, worker.account_id) == ("BINANCE", "a-b-c")
+
+
 def test_a_strategy_named_like_a_reserved_subject_is_still_a_strategy():
   connection = {
     "subscriptions_list": ["ADMIN.CRYPTO.BINANCE.7654321", "ADMIN_HEDGE_V1"]

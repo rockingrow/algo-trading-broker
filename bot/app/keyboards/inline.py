@@ -41,6 +41,32 @@ def confirm_keyboard(action: str) -> InlineKeyboardMarkup:
   )
 
 
+#: Levels of ``/risk``, mirrored from the broker's ``RISK_LEVELS`` for display;
+#: the broker validates. ``0`` is the default.
+RISK_LEVELS = (1, 2, 3, 4, 5)
+CB_RISK = "risk"
+
+
+def risk_level_keyboard(current: int, account_uuid: str) -> InlineKeyboardMarkup:
+  """One button per level, the current one ticked.
+
+  Every button carries the row id of the account it was shown for: a tap may come
+  long after a ``/switch``, and the broker only knows the active account."""
+
+  def _button(level: int, label: str) -> InlineKeyboardButton:
+    tick = f"{emojis.CHECK} " if level == current else ""
+    return InlineKeyboardButton(
+      text=f"{tick}{label}", callback_data=f"{CB_RISK}:{level}:{account_uuid}"
+    )
+
+  return InlineKeyboardMarkup(
+    inline_keyboard=[
+      [_button(level, str(level)) for level in RISK_LEVELS],
+      [_button(0, "Default (each book's own risk)")],
+    ]
+  )
+
+
 #: The scopes of ``/admin_clean_signals``, as the broker names them, safest
 #: first. There is none for the running trades alone — see
 #: ``BroadcastCleanScopeEnum`` on the broker side.
@@ -200,8 +226,8 @@ def accounts_uuid_picker(
 
   Uses the account's row UUID (``id``) rather than the bare ``account_id`` so
   the target is unambiguous when an id is reused across gateways — used by the
-  admin link-account flow. The UUID (36 chars) plus a short prefix stays well
-  under Telegram's 64-byte callback-data limit."""
+  admin link-account, invite and rotate flows. The UUID (36 chars) plus a short
+  prefix stays well under Telegram's 64-byte callback-data limit."""
   paged = paged_lists.ACCOUNT_PICKERS[action_prefix]
   return paged.keyboard(
     paged.page(accounts, offset),

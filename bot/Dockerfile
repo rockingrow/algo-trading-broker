@@ -12,13 +12,12 @@ ENV UV_LINK_MODE=copy
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 ENV PATH="/root/.local/bin:${PATH}"
 
-# Dependency files first (layer cache). uv.lock is optional — if absent, uv
-# resolves from pyproject.toml.
-COPY pyproject.toml ./
-COPY uv.lock* ./
+# Dependency files first (layer cache). `--locked` below fails the build when
+# uv.lock is stale, rather than relocking inside the image.
+COPY pyproject.toml uv.lock ./
 
 # Install only the dependencies (project is not a package — see [tool.uv]).
-RUN uv sync --no-dev
+RUN uv sync --no-dev --locked
 
 # Application source
 COPY README.md ./

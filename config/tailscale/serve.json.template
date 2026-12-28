@@ -1,6 +1,7 @@
 {
   "TCP": {
     "443": { "HTTPS": true },
+    "8443": { "TCPForward": "nats:4222", "TerminateTLS": "@TAILSCALE_FQDN@" },
     "4222": { "TCPForward": "nats:4222" },
     "8222": { "TCPForward": "nats:8222" },
     "5432": { "TCPForward": "postgres:5432" }
@@ -13,6 +14,7 @@
     }
   },
   "AllowFunnel": {
+    "@TAILSCALE_FQDN@:8443": true,
     "@TAILSCALE_FQDN@:443": true
   }
 }

@@ -50,6 +50,16 @@ class CleanStart(NamedTuple):
   unsure: bool = False
 
 
+class BrokerAnswer(NamedTuple):
+  """What the broker said, including why it refused."""
+
+  data: Optional[dict[str, Any]]
+  #: Why there is no data, in words for the admin.
+  reason: Optional[str] = None
+  #: True when only the answer went missing: the change may have been made.
+  unsure: bool = False
+
+
 class BrokerClient:
   """Shared HTTP plumbing for talking to the broker API."""
 
@@ -134,6 +144,7 @@ class BrokerClientUser(BrokerClient):
     FLAT = "{telegram_id}/commands/flat"
     PREVENT = "{telegram_id}/commands/prevent"
     MAX_OPEN_ORDERS = "{telegram_id}/settings/max-open-orders"
+    RISK_LEVEL = "{telegram_id}/settings/risk-level"
     UNLINK = "{telegram_id}/unlink"
     BROADCAST = "{telegram_id}/broadcast"
     BROADCAST_SUBSCRIBE = "{telegram_id}/broadcast/subscribe"
@@ -337,6 +348,28 @@ class BrokerClientUser(BrokerClient):
       )
     )
 
+  async def get_risk_level(self, telegram_user_id: int) -> Optional[dict[str, Any]]:
+    """The risk level of the user's active account; ``0`` is the default."""
+    return self._json_or_none(
+      await self._request(
+        "GET", self._path(self.ENDPOINTS.RISK_LEVEL, telegram_id=telegram_user_id)
+      )
+    )
+
+  async def set_risk_level(
+    self, telegram_user_id: int, risk_level: int, account_uuid: str
+  ) -> Optional[dict[str, Any]]:
+    """Set the risk level of the user's active account, ``0`` for the default.
+
+    Fails when that is no longer the account *account_uuid*."""
+    return self._json_or_none(
+      await self._request(
+        "POST",
+        self._path(self.ENDPOINTS.RISK_LEVEL, telegram_id=telegram_user_id),
+        json={"risk_level": risk_level, "account_id": account_uuid},
+      )
+    )
+
   async def unlink(self, telegram_user_id: int) -> bool:
     """Clear the user's account binding. Returns True on success."""
     resp = await self._request(
@@ -425,7 +458,7 @@ class BrokerClientAdmin(BrokerClient):
     ACCOUNTS = "accounts"
     FLAT = "flat"
     STRATEGIES = "strategies"
-    ROTATE_TOKEN = "accounts/{account_id}/link-token/rotate"
+    ROTATE_TOKEN = "accounts/{account_uuid}/link-token/rotate"
     LINK_TELEGRAM = "accounts/{account_uuid}/link-telegram"
     SETTINGS = "settings"
     SETTINGS_TOGGLE = "settings/{slug}"
@@ -442,6 +475,10 @@ class BrokerClientAdmin(BrokerClient):
     BROADCAST_MESSAGES = "broadcast-messages"
     BROADCAST_MESSAGES_CLEAN = "broadcast-messages/clean"
     BROADCAST_SIGNAL = "broadcast-messages/{signal_uxid}"
+    WORKER_KEYS = "worker-keys"
+    WORKER_KEYS_MATCH = "worker-keys/match"
+    WORKER_KEYS_REVOKE = "worker-keys/revoke"
+    WORKER_STRATEGIES = "worker-keys/{name}/strategies"
 
   async def admin_list_accounts(self) -> Optional[list[dict[str, Any]]]:
     """All trading accounts (includes link_token + linked_user_ids)."""
@@ -516,14 +553,15 @@ class BrokerClientAdmin(BrokerClient):
       await self._request("GET", self._path(self.ENDPOINTS.STRATEGIES))
     )
 
-  async def admin_rotate_token(self, account_id: str) -> Optional[dict[str, Any]]:
-    """Rotate an account's Telegram link token; returns the new token.
+  async def admin_rotate_token(self, account_uuid: str) -> Optional[dict[str, Any]]:
+    """Rotate the Telegram link token of an account (by its row UUID); returns
+    the new token with the account's id, market and gateway.
 
     Rotating also unlinks every Telegram user currently bound to the account
     (broker-side), so the new token is the only way back in."""
     return self._json_or_none(
       await self._request(
-        "POST", self._path(self.ENDPOINTS.ROTATE_TOKEN, account_id=account_id)
+        "POST", self._path(self.ENDPOINTS.ROTATE_TOKEN, account_uuid=account_uuid)
       )
     )
 
@@ -540,6 +578,58 @@ class BrokerClientAdmin(BrokerClient):
         json={"telegram_user_id": telegram_user_id},
       )
     )
+
+  # The broker may have to wait for the NATS server before it answers, longer
+  # than the default timeout allows.
+  _ANSWER_TIMEOUT = 20.0
+
+  async def _ask(
+    self, method: str, endpoint: Endpoint, body: Optional[dict] = None, **params: Any
+  ) -> BrokerAnswer:
+    path = self._path(endpoint, **params)
+    try:
+      resp = await self._client.request(
+        method, self._url(path), json=body, timeout=self._ANSWER_TIMEOUT
+      )
+      payload = resp.json()
+    except (httpx.HTTPError, ValueError) as exc:
+      log.error("Broker request %s %s failed: %s", method, path, exc)
+      return BrokerAnswer(None, "no answer from the broker", unsure=True)
+    if resp.status_code < 400:
+      return BrokerAnswer(payload)
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    reason = detail if isinstance(detail, str) else f"error {resp.status_code}"
+    log.error("Broker %s %s returned %s: %s", method, path, resp.status_code, reason)
+    return BrokerAnswer(None, reason)
+
+  # ── Worker keys ─────────────────────────────────────────────────────
+
+  async def list_workers(self) -> BrokerAnswer:
+    return await self._ask("GET", self.ENDPOINTS.WORKER_KEYS)
+
+  async def match_workers(self, selector: str) -> BrokerAnswer:
+    """Workers by name, full key, its last 4 characters, or ``all``."""
+    return await self._ask(
+      "POST", self.ENDPOINTS.WORKER_KEYS_MATCH, {"selector": selector}
+    )
+
+  async def issue_worker_key(
+    self, name: str, strategies: Optional[list[str]]
+  ) -> BrokerAnswer:
+    """*strategies* ``None`` is every strategy, ``[]`` is none."""
+    return await self._ask(
+      "POST", self.ENDPOINTS.WORKER_KEYS, {"name": name, "strategies": strategies}
+    )
+
+  async def set_worker_strategies(
+    self, name: str, strategies: Optional[list[str]]
+  ) -> BrokerAnswer:
+    return await self._ask(
+      "PUT", self.ENDPOINTS.WORKER_STRATEGIES, {"strategies": strategies}, name=name
+    )
+
+  async def revoke_workers(self, ids: list[str]) -> BrokerAnswer:
+    return await self._ask("POST", self.ENDPOINTS.WORKER_KEYS_REVOKE, {"ids": ids})
 
   async def admin_get_settings(self) -> Optional[list[dict[str, Any]]]:
     """Current state of the broker toggle settings."""
@@ -568,18 +658,11 @@ class BrokerClientAdmin(BrokerClient):
       await self._request("GET", self._path(self.ENDPOINTS.STRATEGY_MAGIC_MAP))
     )
 
-  async def set_strategy_magic_map(
-    self, magic_map: dict[str, int]
-  ) -> Optional[dict[str, Any]]:
-    """Replace the strategy → magic-number map. Returns the stored value, or
-    None on failure (an invalid map the broker rejects, or a transport error —
-    the broker's error response is logged in ``_request``)."""
-    return self._json_or_none(
-      await self._request(
-        "POST",
-        self._path(self.ENDPOINTS.STRATEGY_MAGIC_MAP),
-        json={"magic_map": magic_map},
-      )
+  async def set_strategy_magic_map(self, magic_map: dict[str, int]) -> BrokerAnswer:
+    """Replace the strategy → magic-number map. The data is the stored value; a
+    refusal says which number is still in use."""
+    return await self._ask(
+      "POST", self.ENDPOINTS.STRATEGY_MAGIC_MAP, {"magic_map": magic_map}
     )
 
   async def get_crypto_allowed_symbol(self) -> Optional[dict[str, Any]]:

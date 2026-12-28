@@ -20,6 +20,12 @@ class FakeNC:
 
   def __init__(self):
     self.published: list[tuple[str, dict]] = []
+    self.is_connected = True
+    self.stats = {"reconnects": 0}
+    self.flushes: list[float] = []
+
+  async def flush(self, timeout):
+    self.flushes.append(timeout)
 
   async def publish(self, subject, payload):
     self.published.append((subject, json.loads(payload.decode())))
@@ -195,7 +201,11 @@ async def test_publish_system_ack():
   # nothing to send, so a worker can parse them unconditionally.
   assert body["strategy_magic_map"] == {}
   assert body["retry_signals"] == []
-  assert body["settings"] == {"signal_blocked": False, "max_open_orders": None}
+  assert body["settings"] == {
+    "signal_blocked": False,
+    "max_open_orders": None,
+    "risk_level": 0,
+  }
   assert body["crypto_leverage_init"] is None
 
 
@@ -222,7 +232,11 @@ async def test_publish_system_ack_carries_the_whole_handshake_config():
   assert body["strategy_magic_map"] == {"MT5_GOLD_M5_V1": 20260409}
   assert len(body["retry_signals"]) == 1
   assert body["retry_signals"][0]["signal_id"] == "sig-1"
-  assert body["settings"] == {"signal_blocked": True, "max_open_orders": None}
+  assert body["settings"] == {
+    "signal_blocked": True,
+    "max_open_orders": None,
+    "risk_level": 0,
+  }
   assert body["crypto_leverage_init"] == {
     "symbols": ["BTC", "ETH"],
     "default_leverage": 10,
@@ -323,3 +337,53 @@ async def test_replayed_signals_keep_the_live_signal_shape():
   assert replayed["strategy"] == "wt_cross_v1"
   assert replayed["action"] == SignalActionEnum.LONG.value
   assert replayed["symbol"] == "XAUUSD"
+
+
+# ── Who a signal goes to, and what that costs ───────────────────────
+
+
+class FakeWorkers:
+  def __init__(self, *logins):
+    self.logins = logins
+
+  async def signal_recipients(self, strategy, action, symbol):
+    return list(self.logins)
+
+
+async def test_a_signal_is_confirmed_once_however_many_workers_it_goes_to():
+  conn = FakeConn()
+  publisher = NatsPublisher(connection=conn, workers=FakeWorkers("a", "b"))
+  await publisher.publish(_signal())
+
+  assert [subject for subject, _ in conn.nc.published] == [
+    "WORKER.a.SIGNAL",
+    "WORKER.b.SIGNAL",
+  ]
+  assert len(conn.nc.flushes) == 1
+
+
+async def test_a_signal_for_nobody_is_normal_and_needs_no_connection(caplog):
+  """The broker also runs as a signal channel with no worker at all."""
+  conn = FakeConn(is_connected=False)
+  publisher = NatsPublisher(connection=conn, workers=FakeWorkers())
+
+  with caplog.at_level("INFO", logger="broker.services.nats_service"):
+    await publisher.publish(_signal())
+
+  assert conn.nc.published == [] and conn.nc.flushes == []
+  (record,) = [r for r in caplog.records if "sent to nobody" in r.message]
+  assert record.levelname == "INFO"
+
+
+async def test_an_exit_is_not_sent_without_a_connection_either():
+  conn = FakeConn(is_connected=False)
+
+  with pytest.raises(ConnectionError):
+    await NatsPublisher(connection=conn).publish_flat(
+      signal_id="s",
+      symbol="XAUUSD",
+      timestamp=datetime.now(timezone.utc),
+      strategy="gold",
+    )
+
+  assert conn.nc.published == []

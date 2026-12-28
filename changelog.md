@@ -5,6 +5,238 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-28
+
+### Added
+
+- **`/risk` sets how much an account risks per trade: level 1, 2, 3, 4, 5 or
+  Default.** Level N risks N percent on every new entry of every book; Default
+  goes back to the worker's own `.env` or each book's risk. The level is stored on
+  the account (`accounts.settings.risk_level`), pushed to a running worker at once
+  and sent again on every connect. Backed by `GET` and `POST
+  /v1/telegram/{telegram_user_id}/settings/risk-level`. No database change is
+  required. Update the workers first: an older one ignores the setting and logs an
+  error about it on every connect.
+- **An entry can carry the same trade at five risks.** `position.risk_levels` is
+  optional and holds price, quantity, SL, TP and risk for the levels `"1"` to
+  `"5"`. It is forwarded to the workers as it came. The other fields stay the
+  book's default. The private broadcast chats list every level, the public ones
+  and `/signal` show only the default. An unusable level is dropped and logged; it
+  never refuses the signal.
+- **The sample messages are checked field by field.** `examples/nats/` now holds
+  what the broker and the worker really send, `null` fields included, and the same
+  files are kept in `algo-trading-worker`; the webhook, chart and drill samples are
+  the same in `quant-trading-engine`. A test fails when a field is renamed or added
+  on one side only. No message changed.
+- **`scaling` is documented as what it is: multipliers.** `docs/api.md` and the
+  scale-in sample described price levels and lots; every sender and the worker use
+  factors, such as `0.5` for half.
+- **`make lock-check` catches a stale lockfile.** It fails when `uv.lock` or
+  `bot/uv.lock` no longer matches its `pyproject.toml`, and `make check` now
+  runs it before the linter.
+- **`/admin_signal` says where each public message stands.** Every public copy
+  gets a `Status` line: `opened`, `closed` (with when it is due to be collapsed)
+  or `cleaned` (with when it was). `GET /admin/broadcast-messages/{signal_uxid}`
+  now returns `chats[].collapsed_at` and `expiry_enabled`; no time is promised
+  while collapsing is switched off. No database change is required.
+- **Workers are managed from Telegram.** `/admin_worker_add` issues a key and
+  shows the lines to paste into the worker's `.env`, `/admin_worker_list` shows
+  who is online, offline or has never connected, `/admin_worker_strategies`
+  changes which strategies a worker is sent, and `/admin_worker_revoke`
+  disconnects one or all of them at once. A key works for the first trading
+  account that uses it. The database gains a `worker_keys` table.
+- **The broker decides which strategies a worker receives.** A change applies
+  from the next signal, without a reconnect. A strategy taken away sends no new
+  entries, but while the account has a position open on it, its TP, SL and FLAT
+  still arrive. A worker cannot claim such a position on a strategy it was never
+  given; the operator channel is told when one tries. "All strategies" means those of the worker's own market, told
+  apart by the signal's symbol.
+- **A new magic number reaches the workers that are already running.** Saving the
+  map sends each worker with a key the numbers of its strategies; it used to take
+  a restart of the worker. An open MT5 position keeps the number it was opened
+  under until it is closed, and that number cannot be given to another strategy
+  meanwhile; the bot now says why a map was refused.
+- **Workers can connect from outside your network.** With Tailscale on and
+  `NATS_USER=broker`, NATS is reachable over TLS at port 8443 of the node's
+  public name. Whoever runs the worker does not need Tailscale.
+
+### Changed
+
+- **The docs say that no worker is needed.** The broker is a complete signal
+  publisher to Telegram on its own, so a signal that no worker takes is a normal
+  outcome and not a delivery failure. Nothing in the broker changed.
+- **The Telegram message no longer waits for the workers.** A signal appears in
+  the channel on the first attempt even when it could not be handed to NATS; it
+  used to wait for a retry, and never appeared when every retry failed. The
+  channel can therefore show an entry that no worker received, and the
+  `Attempt: N` line is now rare.
+- **A signal that no worker is to receive is logged at `info`.** It is normal
+  for a broker that only feeds Telegram.
+- **Image builds fail on a stale lockfile.** The broker and bot images run
+  `uv sync --locked`, so an `uv.lock` that no longer matches its
+  `pyproject.toml` stops the build instead of being relocked inside the image.
+- **A new closed-message lifetime reaches trades already closed.** Setting it
+  with `/admin_closed_ttl` or `POST /admin/settings/closed-message-ttl` used to
+  apply only to later closes. It now also moves the deadline of closed trades
+  still waiting to be collapsed, counted from when the broker recorded their
+  close, and the response
+  carries how many as `rescheduled`. A shorter value can make some due at the
+  next midnight. No database change is required.
+- **`broker/api/admin.py` and `broker/api/telegram.py` are packages**, one module
+  per subject. Paths, responses and the generated API docs are unchanged. The
+  logger names in the broker's log gain the module, e.g.
+  `broker.api.admin.trading`.
+- **`broker/services/broadcast_service.py` keeps only the writer.** The dispatcher
+  that edits the Telegram messages is in `broadcast_dispatcher.py`, with
+  `broadcast_chat_delivery.py`, `broadcast_collapse.py` and `broadcast_charts.py`
+  beside it. Messages are unchanged; log lines carry the new module names.
+
+### Fixed
+
+- **The broker starts again with `TELEGRAM_LOG_ERRORS_ENABLED=true`.** With that
+  and `TELEGRAM_ENABLED` on, the migration step crashed on a circular import
+  (`cannot import name 'Account'`) and the container restarted forever.
+- **The block switch no longer drops the exits of open trades.** With
+  `signal_blocked` on (`POST /admin/settings/block-signal`, `/admin_settings`) the
+  broker dropped every signal, the TP, SL and `FLAT` of positions already open
+  included, and nothing sent them later. It now stops `LONG` and `SHORT` only. A
+  blocked entry is stored as `REJECTED` instead of leaving no trace, so the exits
+  of its own cycle are refused, also after the block is lifted: they used to reach
+  the workers then and could close another trade on the symbol. The operator
+  message names the strategy, action and cycle. **If you used the switch to freeze
+  open positions, it no longer does that.** `/prevent` for one account is decided
+  in the worker, which has the same fix. **Update with the switch off**: an entry
+  the old version blocked left no record, so its exits would be sent. The same
+  holds for producers that send no `signal_uxid`, whose exits cannot be tied to
+  the entry they belong to.
+- **A database error no longer lifts `/prevent` or an account's own limits.** When a
+  worker connected while the broker could not read its account, it was told the
+  defaults: not blocked, the broker-wide cap on open positions. The broker now
+  answers `WORKER_CONNECTED_ERROR` ("broker settings unavailable") and the worker
+  asks again every 30 seconds. A running worker trades on with the settings it has.
+  One that has just started opens nothing until the database answers.
+  `/maxorders` now fails with nothing changed when the broker-wide cap cannot be
+  read, instead of pushing the built-in one.
+- **Settings reach a worker in the order they were given.** `/maxorders`, a change of
+  the broker-wide cap and a handshake each send the account's whole block, and one
+  composed just before a `/prevent` could arrive after it and unblock the worker.
+- **An entry is no longer sent after its own FLAT.** An entry whose first
+  publish failed was sent again up to three times whatever had happened since,
+  and nothing closed the position it opened. It is now given up on when signals
+  are blocked, when an exit of its cycle has been handled, or when it is past
+  `SIGNAL_MAX_AGE_SECONDS`; the row ends `FAILED` and the operator is told why.
+  Alerts that carry no `signal_uxid` are matched by strategy and symbol.
+  Exits are still retried unconditionally. A worker that connects meanwhile is
+  not handed such an entry in its replay either.
+- **A late exit no longer closes the next trade.** An exit whose publish failed
+  went out up to half a minute later, possibly behind the next entry of the same
+  strategy, and a worker that closes by symbol then closed the new position. The
+  broker now sends owed exits first and holds the entry back while that fails.
+- **A signal counts as `PUBLISHED` only once the NATS server has it.** While the
+  broker was reconnecting, signals were recorded as sent although they were only
+  waiting in memory. They now fail and are retried, and an outage does not use
+  up the attempts of an exit.
+- **The broker recovers when NATS closes its connection for good.** After an
+  error such as a refused login it stayed up without NATS until it was
+  restarted. It now builds a new connection, restores its subscriptions and
+  tells the operator once if that takes more than a minute.
+- **A NATS outage reports each error once, not once per attempt.** With
+  `TELEGRAM_LOG_ERRORS_ENABLED` on, Telegram repeated the same one about once a
+  minute. A login that is refused after the connection was lost is reported too,
+  as the reason why waiting does not bring it back.
+- **Stopping the broker while NATS is reconnecting no longer raises**, and an
+  ordinary stop no longer announces `NATS Disconnected`.
+- **A rejected order with a long reason is no longer lost.** A worker's `comment`,
+  `reject_reason` or `account_name` of more than 255 characters did not fit its
+  column, so the whole report was refused, sent again for about an hour and then
+  dropped, and the owner never learned that the order had been rejected. Such a
+  text is now cut to 255 characters, ending in `…`. No worker or database change
+  is required.
+
+### Security
+
+- **A linked Telegram user only sees and closes the trades of their own account.**
+  Two accounts on different markets or gateways can have the same account id, and
+  `/trades`, `/status` and the endpoints behind them (`GET
+  /v1/telegram/{telegram_user_id}/trades` and `/positions`) then showed each
+  owner the trades of both. They now match on market and gateway as well. A
+  trade stored without a gateway is still shown, unless another account with the
+  same id and market could own it. An account whose gateway was never recorded
+  used to match every gateway of its market, so its owner could also open another
+  owner's trade card and close the position with its Exit button. It now gets a
+  trade only when no other account with the same id and market could own it. The
+  live trade cards follow the same rule. Two accounts linked to the same user do
+  not hide such a trade from that user. One gap is left: an account with no
+  gateway that nobody is linked to does not count as another account, so trades
+  its worker reports without a gateway still show under the other one. No
+  database change is required.
+- **A trade card stops following a trade its reader may no longer see.** A card
+  already in a chat kept receiving the price and status until the trade closed,
+  even after `/unlink` or a token rotation, or when the trade was another
+  owner's and the card had been sent before the rule above. The next report on
+  the trade now replaces the card with "This trade is no longer available.",
+  without buttons. A card is still updated after `/unsubscribe`, and cards of
+  finished trades are left as they are. No database change is required.
+- **A worker no longer takes over another owner's account that has no gateway on
+  file.** The first worker to connect or report a trade with the same account id
+  and market used to write its own gateway onto that account, whoever was linked
+  to it. The linked user then saw that worker's trades and could close its
+  positions, and the worker was given that user's `/prevent` and `/maxorders`
+  settings. A missing gateway is now filled in only by a worker on the one gateway
+  the broker supports for that market (`MT5` for forex, `BINANCE` for crypto); any
+  other worker gets an account of its own. A blank gateway now counts as a missing
+  one instead of being stored, and rows that already hold one are still found. The
+  takeover could happen only with the shared NATS token, where a worker can name
+  any gateway; one that falsely names the supported gateway is stopped only by a
+  key per worker. Accounts already taken over are not repaired. No database change
+  is required.
+- **NATS can give everybody a login of their own, and workers get theirs from
+  Telegram.** One `NATS_TOKEN` shared by the broker, QTE and every worker meant
+  that a token leaked from one worker host could flatten every account, send
+  signals to every worker and delete the streams. With `NATS_USER=broker` in
+  `.env`, QTE may only hand in signals and charts, and each worker has a key
+  that reads its own messages and reports for its own account. Off by default,
+  and nothing changes until it is set. Switching needs `NATS_ENGINE_TOKEN`, a
+  new `NATS_TOKEN` (24 characters or more each), a key per worker, the worker
+  version that uses keys, and QTE on a NATS server of its own; the steps are in
+  `docs/nats.md`, "Authentication". Change `BROKER_API_KEY` too if a worker's
+  `.env` ever held it: older workers asked for it without using it, and it opens
+  the whole admin API.
+- **A signal whose strategy is named after a system subject is rejected.** The
+  strategy is the subject the broker publishes on, so a producer could have the
+  broker write on `ADMIN` or `$JS.API...`, where its own login may not. Such a
+  signal is now stored as `REJECTED` and reported to the operator channel, and
+  nothing is published. It applies when the name up to its first dot is `ADMIN`,
+  `SYSTEM`, `TRADE`, `SIGNALS`, `SIGNALS_DEMO`, `CHARTS`, `CHART_REDRAW`,
+  `WORKER` or `WORKER_CONNECTED`, or starts with `$` or `_INBOX`; rename a
+  strategy called exactly that.
+- **Rotating a link token always hits the account you chose.** Two accounts on
+  different markets or gateways can have the same account id, and the rotation
+  took whichever the database returned first. It could unlink another owner's
+  Telegram users and give out a token that opens that owner's account.
+  `/admin_rotate` now shows market and gateway, asks which account is meant when
+  the typed id belongs to several, and says before you confirm that every linked
+  user is unlinked. **The endpoint changed**: it is now `POST
+  /admin/accounts/{account_uuid}/link-token/rotate`, with the `id` from `GET
+  /v1/accounts`, and a call with the old account id is refused with `422`. Its
+  answer also carries `market` and `gateway`. Update the broker and the bot
+  together; until both are, a rotation fails and changes nothing. Rotate buttons
+  already in a chat have expired. No database change is required.
+- **Link tokens are only shown in a private chat.** `/admin_rotate`,
+  `/admin_newaccount` and `/admin_invite_url` also answered in a group, where any
+  member could open the spoiler and link themselves to the account. They are now
+  ignored there, like the worker commands.
+- **Users are no longer asked for their link code in a group.** `/link` and
+  `/start` did so, and the code still works for whoever copies it. They now point
+  to a private chat, and a code sent with `/start` in a group is not used.
+- **Link tokens stay out of the logs.** A database error while linking wrote the
+  still valid token to the log and, with `TELEGRAM_LOG_ERRORS_ENABLED`, to the log
+  chat. Database errors no longer show the values of the failed statement.
+- **After a rotation, the new token really is the only way in.** Two rotations of
+  one account at the same moment left two valid tokens, and somebody sending the
+  old token just as it was being revoked could still be linked. Rotations of an
+  account now run one after the other, and a token being revoked is refused.
+
 ## [1.4.0] - 2026-12-18
 
 ### Added

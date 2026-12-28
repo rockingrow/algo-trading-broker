@@ -27,10 +27,12 @@ which is not gated on linking.
 
 1. Every account has at least one link token (UUID) in `account_link_tokens`. An
    admin reads it as `link_token` from `GET /v1/accounts` (or rotates it via
-   `POST /admin/accounts/{account_id}/link-token/rotate`) and hands it to the user.
-2. The user sends `/start` to the bot and pastes the token. The bot calls
-   `POST /v1/telegram/link`, which records an `account_bot_links` row joining
-   their Telegram id to the account.
+   `POST /admin/accounts/{account_uuid}/link-token/rotate`, where `account_uuid`
+   is the `id` from the same list) and hands it to the user. Rotating revokes the
+   old tokens and unlinks every user of that account.
+2. The user sends `/start` to the bot in a private chat and pastes the token.
+   The bot calls `POST /v1/telegram/link`, which records an `account_bot_links`
+   row joining their Telegram id to the account.
 3. Linked users can then query trades (`/trades`) and issue control commands.
 
 ### Many-to-many: accounts ↔ bot users
@@ -50,7 +52,7 @@ drops the caller's own.
 
 For each user, exactly one of their linked accounts is **active** at a time, and
 every single-account command (`/status`, `/trades`, `/flat`, `/prevent`,
-`/allow`, `/maxorders`, `/subscribe`, `/unsubscribe`, `/unlink`) acts on whichever
+`/allow`, `/maxorders`, `/risk`, `/subscribe`, `/unsubscribe`, `/unlink`) acts on whichever
 one that is.
 
 - `/link` — add another account (paste a second token). The first account
@@ -70,9 +72,10 @@ repairs the row.
 | Command | Admin action | Persisted on the account | Notes |
 | ------- | ------------ | ------------------------ | ----- |
 | `/flat` | `FLAT` | — (an action, not a state) | Close positions for the **active** account. |
-| `/prevent` | `BLOCK_SIGNAL` | `settings.signal_blocked = true` | Block new signals (worker must honor it). |
-| `/allow` | `ALLOW_SIGNAL` | `settings.signal_blocked = false` | Re-enable new signals. |
+| `/prevent` | `BLOCK_SIGNAL` | `settings.signal_blocked = true` | Block new entries (worker must honor it). Open positions still get their TP, SL and `FLAT`; a worker older than that change drops them as well. |
+| `/allow` | `ALLOW_SIGNAL` | `settings.signal_blocked = false` | Re-enable new entries. |
 | `/maxorders` | — (SYSTEM `WORKER_SETTINGS_UPDATE`, not ADMIN) | `settings.max_open_orders` | Cap on concurrently open positions for the **active** account; `0` = no cap, `-` clears it and inherits the broker-wide default. |
+| `/risk` | — (SYSTEM `WORKER_SETTINGS_UPDATE`, not ADMIN) | `settings.risk_level` | Risk of every new entry of the **active** account: level 1–5 (percent), or Default. |
 
 > `BLOCK_SIGNAL` / `ALLOW_SIGNAL` are scoped by `account_id` in the `AdminSignal`
 > payload. Enforcement is the **worker's** responsibility — worker code lives
@@ -219,6 +222,11 @@ Notes:
 - Older broadcasts sent as Telegram photos keep their picture. Only their
   caption changes. Existing reply notices stay under either type of message.
   The dispatcher identifies legacy photos even if the local chart index is lost.
+- Changing the time to live also moves the deadline of closed trades still
+  waiting to be collapsed, counted again from when the broker recorded their
+  close (not the timestamp the producer sent). A shorter value can
+  make some of them due at the next midnight. A trade with a message already
+  collapsed keeps its deadline.
 - The switch and the time to live are read when a trade closes. A trade that
   closed while the feature was off keeps its full message for good, and so does
   every trade that closed before the feature was deployed. Switching the feature
@@ -302,6 +310,13 @@ whole `[CLOSED]Signal: 4330216F2E02A8B9` line, or just the id, in either case.
 Long histories arrive in several messages. The admin lookup, its
 `/find_signal` alias, the id prompt and page controls work only in a private
 chat. Turning a page updates the list and its buttons together.
+
+Each public copy in the `/admin_signal` list has a `Status` line: `opened` while
+the trade is live, `closed` with the time its message is due to be collapsed (if
+it has one and collapsing is switched on), or `cleaned` with the time it was collapsed, by either the nightly
+job or a clean run. `deleted` marks a cleaned copy that is no longer in the chat:
+clean runs used to delete messages. A copy that was never posted, or was deleted
+by hand before it was collapsed, has no `Status` line.
 
 Both answer from the events in
 [`broadcast_messages.events`](database.md#broadcast_messages-table), not from

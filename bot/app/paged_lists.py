@@ -60,6 +60,11 @@ EXISTING_ACCOUNT_IDS: PagedList[Any] = PagedList(
   "naccids", ScreenLayout(fixed_lines=8, lines_per_item=1)
 )
 
+# Two table rows' worth per worker: name and status, then account and strategies.
+WORKERS: PagedList[dict[str, Any]] = PagedList(
+  "wkl", ScreenLayout(fixed_lines=6, lines_per_item=3)
+)
+
 # ── Pickers ─────────────────────────────────────────────────────────
 # A short prompt above one button per item.
 
@@ -74,6 +79,9 @@ AFLAT_CANDIDATES: PagedList[Any] = PagedList("pg:aflc", _PICKER)
 NEW_ACCOUNT_MARKETS: PagedList[str] = PagedList("pg:naccm", _PICKER)
 # Args: market.
 NEW_ACCOUNT_GATEWAYS: PagedList[str] = PagedList("pg:naccg", _PICKER)
+
+# "Which worker?", for the command named in the only arg: "s" or "r".
+WORKER_PICKER: PagedList[dict[str, Any]] = PagedList("wkp", _PICKER)
 
 # One per command that asks "which account?", keyed by the callback prefix its
 # account buttons send.

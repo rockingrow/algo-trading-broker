@@ -15,7 +15,8 @@ screen:
   contract, so nothing is sent to them. The NATS server's own connection list
   (``/connz`` on the monitoring port) is read instead: QTE names its
   connection ``qte-broker-sink``, and a worker is the client subscribed to its
-  private ``ADMIN.<market>.<gateway>.<account_id>`` subject. Connected workers
+  private ``ADMIN.<market>.<gateway>.<account_id>`` subject, or to
+  ``WORKER.<login>.>`` when it has a login of its own. Connected workers
   are then set against the ``accounts`` table, so an account that has gone
   missing is listed as offline rather than simply absent.
 
@@ -44,7 +45,13 @@ from nats.js.errors import NotFoundError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from broker.nats import BROKER_CLIENT_NAME, JETSTREAM_SIGNAL_STREAM
+from broker.nats import (
+  BROKER_CLIENT_NAME,
+  JETSTREAM_SIGNAL_STREAM,
+  SHARED_INBOX_ROOT,
+  SYSTEM_CLIENT_NAME,
+  WORKER_SUBJECT,
+)
 from broker.schemas.publisher_schema import PublishTopicEnum
 from broker.settings import settings
 
@@ -57,6 +64,7 @@ ENGINE_CLIENT_NAME = "qte-broker-sink"
 
 # This probe's own connection, so it can be left out of the client list.
 STATUS_CLIENT_NAME = "broker-status"
+_OWN_CLIENT_NAMES = (STATUS_CLIENT_NAME, BROKER_CLIENT_NAME, SYSTEM_CLIENT_NAME)
 
 CONNECT_TIMEOUT_SECONDS = 3
 HTTP_TIMEOUT_SECONDS = 3.0
@@ -72,7 +80,7 @@ _MARKERS: dict[Verdict, str] = {"ok": "[ OK ]", "warn": "[WARN]", "fail": "[FAIL
 # First tokens of subscriptions that are plumbing rather than a strategy subject.
 _RESERVED_SUBJECT_ROOTS = frozenset(
   {
-    "_INBOX",
+    SHARED_INBOX_ROOT,
     PublishTopicEnum.ADMIN.value,
     PublishTopicEnum.SYSTEM.value,
     PublishTopicEnum.TRADE.value,
@@ -107,13 +115,16 @@ class KnownAccount:
 
 @dataclass(frozen=True)
 class ConnectedWorker:
-  """A NATS client holding a private ``ADMIN.<market>.<gateway>.<id>`` subject."""
+  """A NATS client holding a worker's private subject."""
 
   market: str
   gateway: str
   account_id: str
   address: str
   strategies: tuple[str, ...]
+  # Set for a worker with a login of its own; the broker then picks its
+  # strategies, and /admin_worker_list shows them.
+  login: str | None = None
 
   @property
   def worker_id(self) -> str:
@@ -199,9 +210,8 @@ async def probe_nats(accounts: list[KnownAccount] | None) -> list[LinkReport]:
     # The failure is reported once, as this probe's own line — not as the
     # traceback nats-py prints for every attempt by default.
     "error_cb": _ignore_connection_error,
+    **settings.nats.auth_options,
   }
-  if settings.nats.TOKEN:
-    options["token"] = settings.nats.TOKEN
   try:
     # nats-py retries the *initial* connect too, for minutes against a dead
     # server, so the whole dial is bounded here rather than per attempt.
@@ -320,7 +330,7 @@ def classify_connections(connections: Sequence[dict[str, Any]]) -> NatsClients:
   clients = NatsClients()
   for entry in connections:
     subscriptions = entry.get("subscriptions_list") or []
-    if entry.get("name") in (STATUS_CLIENT_NAME, BROKER_CLIENT_NAME):
+    if entry.get("name") in _OWN_CLIENT_NAMES:
       continue
     if PublishTopicEnum.TRADE.value in subscriptions:
       continue
@@ -332,6 +342,21 @@ def classify_connections(connections: Sequence[dict[str, Any]]) -> NatsClients:
       for tokens in (subject.split(".") for subject in subscriptions)
       if len(tokens) == 4 and tokens[0] == PublishTopicEnum.ADMIN.value
     ]
+    login = _worker_login(subscriptions)
+    if login is not None:
+      # The worker names its connection after itself.
+      market, gateway, account_id = _split_worker_id(entry.get("name") or "")
+      clients.workers.append(
+        ConnectedWorker(
+          market=market,
+          gateway=gateway,
+          account_id=account_id,
+          address=str(entry.get("ip", "?")),
+          strategies=(),
+          login=login,
+        )
+      )
+      continue
     if not private_subjects:
       clients.unidentified.append(entry)
       continue
@@ -356,6 +381,22 @@ def classify_connections(connections: Sequence[dict[str, Any]]) -> NatsClients:
   return clients
 
 
+def _worker_login(subscriptions: Sequence[str]) -> str | None:
+  """The login in ``WORKER.<login>.>``, which only that worker may hold."""
+  for subject in subscriptions:
+    tokens = subject.split(".")
+    if len(tokens) == 3 and tokens[0] == WORKER_SUBJECT and tokens[2] == ">":
+      return tokens[1]
+  return None
+
+
+def _split_worker_id(worker_id: str) -> tuple[str, str, str]:
+  """``<market>-<gateway>-<account_id>``; the account id may hold dashes."""
+  market, _, rest = worker_id.partition("-")
+  gateway, _, account_id = rest.partition("-")
+  return market or "?", gateway or "?", account_id or "?"
+
+
 def engine_report(clients: NatsClients) -> LinkReport:
   if not clients.engines:
     return LinkReport(
@@ -376,7 +417,11 @@ def workers_report(
   """Connected workers, and the known accounts with no worker connected."""
   online = [
     f"online   {worker.worker_id}  from {worker.address}  "
-    f"strategies: {', '.join(worker.strategies) or 'none'}"
+    + (
+      f"login: {worker.login}"
+      if worker.login
+      else f"strategies: {', '.join(worker.strategies) or 'none'}"
+    )
     for worker in sorted(clients.workers, key=lambda worker: worker.worker_id)
   ]
   if accounts is None:

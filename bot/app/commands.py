@@ -29,6 +29,7 @@ USER_COMMANDS = [
   BotCommand(command="prevent", description="Block new orders"),
   BotCommand(command="allow", description="Allow new orders"),
   BotCommand(command="maxorders", description="Max open positions"),
+  BotCommand(command="risk", description="Risk level of new entries"),
   BotCommand(command="signal", description="Show a signal by its id"),
   BotCommand(command="myaccounts", description="List linked accounts"),
   BotCommand(command="link", description="Add another account"),
@@ -67,6 +68,14 @@ ADMIN_EXTRA_COMMANDS = [
   BotCommand(command="admin_trades", description="[ADMIN] Trades for an account"),
   BotCommand(command="admin_flat", description="[ADMIN] FLAT system-wide / account"),
   BotCommand(command="admin_rotate", description="[ADMIN] Rotate token + unlink users"),
+  BotCommand(command="admin_worker_add", description="[ADMIN] New worker key"),
+  BotCommand(command="admin_worker_list", description="[ADMIN] Workers and status"),
+  BotCommand(
+    command="admin_worker_strategies", description="[ADMIN] Strategies of a worker"
+  ),
+  BotCommand(
+    command="admin_worker_revoke", description="[ADMIN] Revoke + disconnect workers"
+  ),
   BotCommand(command="admin_settings", description="[ADMIN] Broker settings"),
   BotCommand(command="admin_magicmap", description="[ADMIN] Edit strategy magic map"),
   BotCommand(

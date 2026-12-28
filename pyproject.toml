@@ -1,6 +1,6 @@
 [project]
 name = "algo-trading-broker"
-version = "1.4.0"
+version = "1.4.1"
 description = "Decentralized trading signal broker using FastAPI and NATS"
 authors = []
 readme = "README.md"
@@ -17,6 +17,7 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0.30",
     "alembic>=1.13.1",
     "emoji>=2.0.0",
+    "bcrypt>=4.2.0",
 ]
 
 [dependency-groups]

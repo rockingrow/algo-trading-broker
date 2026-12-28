@@ -20,8 +20,13 @@ from broker.db.models import (
   BotSession,
 )
 from broker.db.repository import _session
+from broker.db.repository._ownership import select_worker_account
 from broker.logger import get_logger
-from broker.schemas.account_schema import AccountLinkSummary, MarketTypeEnum
+from broker.schemas.account_schema import (
+  AccountLinkSummary,
+  MarketTypeEnum,
+  clean_gateway,
+)
 from broker.schemas.core import BotPlatformTypeEnum
 
 log = get_logger(__name__)
@@ -53,9 +58,13 @@ class SqlAlchemyAccountRepository:
 
     Scoped by ``account_id`` + ``market`` (not ``account_id`` alone — that no
     longer identifies a single row, see ``uq_accounts_market_gateway_account_id``),
-    matching either the exact gateway already on file or a legacy row whose
-    gateway is still NULL (predates this column, being backfilled now).
+    matching the exact gateway already on file. A legacy row whose gateway is
+    still NULL is filled in only when *gateway* is the one gateway of its market;
+    any other worker gets a new row (see ``select_worker_account``). A blank
+    *gateway* leaves nothing to record.
     """
+    if clean_gateway(gateway) is None:
+      return
     # Read-then-insert, so two writers can both find nothing and both insert.
     # That is not hypothetical: this runs on the SYSTEM subscription while
     # ``TradeRepository._upsert_account`` runs on the TRADES consumer, and a
@@ -67,17 +76,7 @@ class SqlAlchemyAccountRepository:
       try:
         async with _session.get_session() as session:
           result = await session.execute(
-            select(Account)
-            .where(
-              Account.account_id == account_id,
-              Account.market == market,
-              or_(Account.gateway == gateway, Account.gateway.is_(None)),
-            )
-            # An exact-gateway row wins over a legacy NULL one. Without an
-            # order the choice is up to Postgres, so repeated calls could pick
-            # different rows and write the gateway onto the legacy row —
-            # leaving two rows for one logical account.
-            .order_by(Account.gateway.is_(None))
+            select_worker_account(account_id, market, gateway)
           )
           row: Optional[Account] = result.scalars().first()
 
@@ -466,8 +465,12 @@ class SqlAlchemyAccountRepository:
     now = datetime.now(timezone.utc)
     try:
       async with _session.get_session() as session:
+        # Locked so that a rotation under way decides first: this read then waits
+        # for it and finds the token revoked, instead of adding a link the
+        # rotation has already swept past.
         result = await session.execute(
-          select(AccountLinkToken).where(
+          select(AccountLinkToken)
+          .where(
             AccountLinkToken.token == token,
             AccountLinkToken.revoked_at.is_(None),
             or_(
@@ -475,6 +478,7 @@ class SqlAlchemyAccountRepository:
               AccountLinkToken.expires_at > now,
             ),
           )
+          .with_for_update()
         )
         link_token: Optional[AccountLinkToken] = result.scalars().first()
         if link_token is None:
@@ -534,12 +538,9 @@ class SqlAlchemyAccountRepository:
         )
         return account
     except Exception as exc:
-      log.exception(
-        "Failed to link telegram_user_id=%s with token=%s: %s",
-        telegram_user_id,
-        token,
-        exc,
-      )
+      # Never the token: it is still valid after the rollback, and errors are
+      # forwarded to the operator chat.
+      log.exception("Failed to link telegram_user_id=%s: %s", telegram_user_id, exc)
       return None
 
   async def admin_link_telegram(
@@ -692,9 +693,12 @@ class SqlAlchemyAccountRepository:
       log.exception("Failed to unlink telegram_user_id=%s: %s", telegram_user_id, exc)
       return False
 
-  async def rotate_link_token(self, account_id: str) -> uuid.UUID | None:
-    """Issue a fresh link token for an account, revoking every token that was
-    still valid. Returns the new token, or None if the account doesn't exist.
+  async def rotate_link_token(
+    self, account_uuid: uuid.UUID
+  ) -> tuple[Account, uuid.UUID] | None:
+    """Issue a fresh link token for the account with row id ``account_uuid``,
+    revoking every token that was still valid. Returns the account and its new
+    token, or None if no account with that id exists.
 
     Revoking is a state change (``revoked_at``), not a delete, so an issued
     secret's history survives rotation.
@@ -706,30 +710,35 @@ class SqlAlchemyAccountRepository:
     from the previous holders — the account_bot_links for it are deleted, not
     just the token revoked.
 
-    KNOWN LIMITATION: resolves by bare ``account_id`` alone, which is not
-    guaranteed unique (see ``uq_accounts_market_gateway_account_id`` — the
-    same id can exist under different market/gateway pairs). If it collides,
-    this rotates whichever matching row Postgres returns first,
-    non-deterministically. Not fixed here: doing so needs the admin-facing
-    callers (bot ``/rotate``, ``POST /admin/accounts/{account_id}/...``) to
-    also pass market + gateway, which is a wider UX change than this
-    schema migration. Avoid reusing account_id across gateways until then.
+    Keyed off ``accounts.id`` for the same reason as ``admin_link_telegram``: a
+    bare ``account_id`` may belong to two owners, and picking the wrong row here
+    locks one of them out and hands the other a way into their account.
     """
     now = datetime.now(timezone.utc)
     try:
       async with _session.get_session() as session:
+        # One rotation of an account at a time: the next one waits here, then
+        # sees and revokes the token this one issued. ``key_share`` (NO KEY
+        # UPDATE) because a link being added needs a key-share lock on this row
+        # while it holds the token's; a full FOR UPDATE would deadlock with it.
         result = await session.execute(
-          select(Account).where(Account.account_id == account_id)
+          select(Account)
+          .where(Account.id == account_uuid)
+          .with_for_update(key_share=True)
         )
         account: Optional[Account] = result.scalars().first()
         if account is None:
           return None
 
         result = await session.execute(
-          select(AccountLinkToken).where(
+          select(AccountLinkToken)
+          .where(
             AccountLinkToken.account_id == account.id,
             AccountLinkToken.revoked_at.is_(None),
           )
+          # Waits for a link being made with one of these tokens, so that the
+          # delete below removes it too (see ``link_telegram``).
+          .with_for_update()
         )
         for stale in result.scalars().all():
           stale.revoked_at = now
@@ -754,11 +763,15 @@ class SqlAlchemyAccountRepository:
             token=new_token,
           )
         )
-        log.info("Rotated link token for account_id=%s", account_id)
-        return new_token
+        log.info(
+          "Rotated link token for account_id=%s (uuid=%s)",
+          account.account_id,
+          account.id,
+        )
+        return account, new_token
     except Exception as exc:
       log.exception(
-        "Failed to rotate link token for account_id=%s: %s", account_id, exc
+        "Failed to rotate link token for account uuid=%s: %s", account_uuid, exc
       )
       return None
 
@@ -770,33 +783,23 @@ class SqlAlchemyAccountRepository:
     """Return the ``settings`` blob of a worker's account row.
 
     Read on every ``WORKER_CONNECTED`` handshake to fill the ``settings`` block
-    of the ACK. Scoped by ``account_id`` + ``market`` + ``gateway`` — the same
-    (gateway or legacy NULL) match ``upsert_gateway`` uses, since that call runs
-    first on the handshake and may just have inserted the row.
+    of the ACK. Finds the row the way ``upsert_gateway`` does
+    (``select_worker_account``), since that call runs first on the handshake and
+    may just have inserted it. It may also have failed, so a legacy row without a
+    gateway still counts where it is certain to be this worker's.
 
-    Returns ``{}`` for an unknown account or a failed read: a worker gets the
-    schema defaults rather than no configuration at all.
+    Returns ``{}`` for an unknown account: an owner who set nothing. A failed read
+    raises, because the two must not look alike — the defaults of the first lift a
+    ``/prevent`` when they are the answer to the second.
     """
-    try:
-      async with _session.get_session() as session:
-        result = await session.execute(
-          select(Account.settings).where(
-            Account.account_id == account_id,
-            Account.market == market,
-            or_(Account.gateway == gateway, Account.gateway.is_(None)),
-          )
+    async with _session.get_session() as session:
+      result = await session.execute(
+        select_worker_account(account_id, market, gateway).with_only_columns(
+          Account.settings
         )
-        raw = result.scalars().first()
-        return raw if isinstance(raw, dict) else {}
-    except Exception as exc:
-      log.exception(
-        "Failed to read settings for account_id=%s market=%s gateway=%s: %s",
-        account_id,
-        market,
-        gateway,
-        exc,
       )
-      return {}
+      raw = result.scalars().first()
+      return raw if isinstance(raw, dict) else {}
 
   async def update_settings(self, account_uuid: uuid.UUID, patch: dict) -> dict | None:
     """Merge *patch* into an account's ``settings`` and return the new blob.

@@ -185,11 +185,13 @@ class SignalStatusEnum(str, Enum):
   has not yet successfully fanned it out to workers. May still be retried by
   the retry job as long as ``attempts > 0``.
 
-  ``PUBLISHED`` — the handler successfully published the signal to the
-  strategy subject (and ran the notification pipeline).
+  ``PUBLISHED`` — the NATS server confirmed the signal. It says nothing about
+  workers: one that no worker is to receive is ``PUBLISHED`` as well.
 
   ``FAILED`` — every attempt exhausted (``attempts`` decremented to ``0``)
-  without a successful publish. Terminal — the retry job stops re-picking it.
+  without a confirmed publish, or an entry that may no longer be sent again
+  (signals blocked, too old, an exit of its cycle handled since). Terminal —
+  the retry job stops re-picking it.
 
   ``REJECTED`` — the broker refused the signal before any attempt was made:
   an entry whose ``timestamp`` is outside ``SIGNAL_MAX_AGE_SECONDS``, or a

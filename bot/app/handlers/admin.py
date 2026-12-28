@@ -26,8 +26,8 @@ String(50) and never contains ':'):
 - aclean:pick:{scope}          /admin_clean_signals scope buttons
 - aclean:confirm|cancel        picked scope kept in FSM data with the message id
 - aclean:status                refresh the clean run's progress
-- arotp:{account_id}           picker → rotate confirm
-- arot:{account_id}:ok|no      rotate confirm
+- arotp:{account_uuid}         picker → rotate confirm
+- arot:{account_uuid}:ok|no    rotate confirm
 - aset:{slug}                  toggle a broker setting
 - nacc:m:{market}               /newaccount → gateway picker
 - nacc:g:{market}:{gateway}     gateway picker → prompt for account_id
@@ -71,7 +71,7 @@ from app.states import (
   CreateAccount,
   SetStrategyMagicMap,
 )
-from app.utils.invite import to_payload
+from app.utils.invite import parse_code, to_payload
 from app.utils.signal_id import parse_signal_id
 from app.utils.pagination import PagedList
 from app.utils.telegram import safe_edit_reply_markup, safe_edit_text
@@ -82,6 +82,12 @@ from app.services.broker_client import BrokerClientAdmin
 router = Router(name="admin")
 router.message.filter(IsAdmin())
 router.callback_query.filter(IsAdmin())
+
+# For every step that leads to a link token. The router checks who asks, not who
+# reads the answer: in a group, any member could lift the spoiler and link
+# themselves to the account.
+_PRIVATE_CHAT = F.chat.type == ChatType.PRIVATE
+_PRIVATE_CHAT_BUTTON = F.message.chat.type == ChatType.PRIVATE
 
 
 # ── /accounts ───────────────────────────────────────────────────────
@@ -256,12 +262,10 @@ async def _new_account_gateways_page(
 
 
 def _account_picker_page(action_prefix: str) -> PickerBuilder:
-  # The link and invite pickers address an account by row UUID, the others by
-  # account_id — see the two builders in keyboards/inline.py.
+  # The trades picker addresses an account by account_id, the others by row
+  # UUID — see the two builders in keyboards/inline.py.
   build = (
-    inline.accounts_uuid_picker
-    if action_prefix in ("alink", "ainv")
-    else inline.accounts_picker
+    inline.accounts_picker if action_prefix == "atrp" else inline.accounts_uuid_picker
   )
 
   async def _page(
@@ -565,56 +569,94 @@ async def cb_aflat(
 
 
 # ── /rotate ─────────────────────────────────────────────────────────
+# The account is always addressed by row UUID: rotating unlinks everyone holding
+# it, and two owners may share an account_id. A typed id is looked up first.
+
+# Also what a button sent before the UUIDs gets: it carries a bare account_id.
+_ROTATE_EXPIRED = f"{emojis.WARNING} Expired — run /admin_rotate again."
 
 
-def _rotate_prompt(account_id: str) -> str:
-  return (
-    f"{emojis.WARNING} Rotate link token for <code>{html.escape(account_id)}</code>? "
-    "The old token will be revoked."
+def _rotate_confirm(account: dict) -> tuple[str, InlineKeyboardMarkup]:
+  """The confirm step for one resolved account; its buttons carry the row UUID."""
+  text = (
+    f"{emojis.WARNING} Rotate the link token for "
+    f"<code>{html.escape(str(account.get('account_id')))}</code> "
+    f"({html.escape(str(account.get('market')))}/"
+    f"{html.escape(str(account.get('gateway') or '?'))})?\n"
+    "The old token is revoked and every Telegram user linked to this account is "
+    "unlinked."
   )
+  return text, inline.admin_confirm("arot", str(account.get("id")))
 
 
-@router.message(Command("admin_rotate", "rotate"))
+@router.message(_PRIVATE_CHAT, Command("admin_rotate", "rotate"))
 async def cmd_rotate(
   message: Message, command: CommandObject, broker_admin: BrokerClientAdmin
 ) -> None:
+  accounts = await broker_admin.admin_list_accounts()
+  if accounts is None:
+    await message.answer(f"{emojis.WARNING} Failed to fetch account list.")
+    return
+
   arg = (command.args or "").strip()
-  if arg:
+  if not arg:
+    if not accounts:
+      await message.answer("No accounts.")
+      return
     await message.answer(
-      _rotate_prompt(arg), reply_markup=inline.admin_confirm("arot", arg)
+      "Choose an account to rotate its token:",
+      reply_markup=inline.accounts_uuid_picker(accounts, "arotp"),
     )
     return
-  accounts = await broker_admin.admin_list_accounts()
-  if not accounts:
-    await message.answer("No accounts.")
+
+  matches = [a for a in accounts if a.get("account_id") == arg]
+  if not matches:
+    await message.answer(
+      f"{emojis.WARNING} No account found with id <code>{html.escape(arg)}</code>."
+    )
     return
-  await message.answer(
-    "Choose an account to rotate its token:",
-    reply_markup=inline.accounts_picker(accounts, "arotp"),
-  )
+  if len(matches) > 1:
+    await message.answer(
+      f"{emojis.WARNING} <code>{html.escape(arg)}</code> matches {len(matches)} "
+      "accounts — pick the one to rotate:",
+      reply_markup=inline.accounts_uuid_picker(matches, "arotp"),
+    )
+    return
+  text, keyboard = _rotate_confirm(matches[0])
+  await message.answer(text, reply_markup=keyboard)
 
 
-@router.callback_query(F.data.startswith("arotp:"))
-async def cb_rotate_pick(call: CallbackQuery) -> None:
-  account_id = call.data.split(":", 1)[1]
-  await safe_edit_text(
-    call.message, _rotate_prompt(account_id), inline.admin_confirm("arot", account_id)
-  )
+@router.callback_query(_PRIVATE_CHAT_BUTTON, F.data.startswith("arotp:"))
+async def cb_rotate_pick(call: CallbackQuery, broker_admin: BrokerClientAdmin) -> None:
+  account_uuid = call.data.split(":", 1)[1]
+  accounts = await broker_admin.admin_list_accounts()
+  if accounts is None:
+    await call.answer("Failed to load data", show_alert=True)
+    return
+  account = next((a for a in accounts if str(a.get("id")) == account_uuid), None)
+  if account is None:
+    await call.answer(_ROTATE_EXPIRED, show_alert=True)
+    return
+  text, keyboard = _rotate_confirm(account)
+  await safe_edit_text(call.message, text, keyboard)
   await call.answer()
 
 
-@router.callback_query(F.data.startswith("arot:"))
+@router.callback_query(_PRIVATE_CHAT_BUTTON, F.data.startswith("arot:"))
 async def cb_rotate(call: CallbackQuery, broker_admin: BrokerClientAdmin) -> None:
-  parts = call.data.split(":")  # ["arot", account_id, decision]
+  parts = call.data.split(":")  # ["arot", account_uuid, decision]
   if len(parts) != 3:
     await call.answer()
     return
-  account_id, decision = parts[1], parts[2]
+  account_uuid, decision = parts[1], parts[2]
   if decision != "ok":
     await safe_edit_text(call.message, "Cancelled.")
     await call.answer()
     return
-  result = await broker_admin.admin_rotate_token(account_id)
+  if parse_code(account_uuid) is None:
+    await call.answer(_ROTATE_EXPIRED, show_alert=True)
+    return
+  result = await broker_admin.admin_rotate_token(account_uuid)
   if result is None:
     await safe_edit_text(call.message, f"{emojis.CROSS} Token rotation failed.")
   else:
@@ -740,7 +782,7 @@ async def _answer_invite_url(
   await message.answer(messages.AdminMessages.format_invite_url(url, account))
 
 
-@router.message(Command("admin_invite_url", "invite_url", "invite"))
+@router.message(_PRIVATE_CHAT, Command("admin_invite_url", "invite_url", "invite"))
 async def cmd_invite_url(
   message: Message, command: CommandObject, broker_admin: BrokerClientAdmin
 ) -> None:
@@ -759,7 +801,7 @@ async def cmd_invite_url(
   )
 
 
-@router.callback_query(F.data.startswith("ainv:"))
+@router.callback_query(_PRIVATE_CHAT_BUTTON, F.data.startswith("ainv:"))
 async def cb_invite_url_pick(
   call: CallbackQuery, broker_admin: BrokerClientAdmin
 ) -> None:
@@ -782,7 +824,7 @@ async def cb_invite_url_pick(
 # spares the admin from typing/misformatting the <market>-<gateway>- prefix.
 
 
-@router.message(Command("admin_newaccount", "newaccount"))
+@router.message(_PRIVATE_CHAT, Command("admin_newaccount", "newaccount"))
 async def cmd_newaccount(message: Message, state: FSMContext) -> None:
   await state.clear()
   await message.answer(
@@ -791,7 +833,7 @@ async def cmd_newaccount(message: Message, state: FSMContext) -> None:
   )
 
 
-@router.callback_query(F.data.startswith("nacc:m:"))
+@router.callback_query(_PRIVATE_CHAT_BUTTON, F.data.startswith("nacc:m:"))
 async def cb_newaccount_market(call: CallbackQuery) -> None:
   market = call.data.split(":", 2)[2]
   if market not in MARKETS:
@@ -805,7 +847,7 @@ async def cb_newaccount_market(call: CallbackQuery) -> None:
   await call.answer()
 
 
-@router.callback_query(F.data.startswith("nacc:g:"))
+@router.callback_query(_PRIVATE_CHAT_BUTTON, F.data.startswith("nacc:g:"))
 async def cb_newaccount_gateway(
   call: CallbackQuery, state: FSMContext, broker_admin: BrokerClientAdmin
 ) -> None:
@@ -866,7 +908,11 @@ async def cb_newaccount_ids_page(
   await call.answer()
 
 
-@router.message(CreateAccount.waiting_for_account_id, F.text & ~F.text.startswith("/"))
+@router.message(
+  _PRIVATE_CHAT,
+  CreateAccount.waiting_for_account_id,
+  F.text & ~F.text.startswith("/"),
+)
 async def receive_new_account_id(
   message: Message, state: FSMContext, broker_admin: BrokerClientAdmin
 ) -> None:
@@ -964,7 +1010,7 @@ async def cb_settings_toggle(
 # ── /admin_magicmap ─────────────────────────────────────────────────
 # Edit the strategy → magic-number map (broker setting `strategy_magic_map`)
 # by typing a JSON object. The broker validates + stores it; workers pick up
-# the new map on their next connect. `/admin_magicmap {"X": 1}` sets it in one
+# the new map at once when they have a key of their own, else on their next connect. `/admin_magicmap {"X": 1}` sets it in one
 # shot; bare `/admin_magicmap` shows the current value and waits for the text.
 
 
@@ -1000,14 +1046,14 @@ async def _apply_magic_map(
   if error is not None:
     await message.answer(f"{emojis.WARNING} {error}")
     return False
-  result = await broker_admin.set_strategy_magic_map(parsed)
-  if result is None:
+  answer = await broker_admin.set_strategy_magic_map(parsed)
+  if answer.data is None:
     await message.answer(
-      f"{emojis.CROSS} Failed to update the strategy magic map. Please try again."
+      messages.AdminMessages.format_magic_map_refused(answer.reason, answer.unsure)
     )
     return False
   await message.answer(
-    messages.AdminMessages.format_magic_map_updated(str(result.get("value")))
+    messages.AdminMessages.format_magic_map_updated(str(answer.data.get("value")))
   )
   return True
 
@@ -1513,14 +1559,25 @@ async def cmd_closed_ttl(
 
   result = await broker_admin.set_closed_message_ttl(seconds)
   if result is None:
+    # The broker may have saved the value and failed only to move the trades
+    # already closed, so the retry has to send the number again.
     await message.answer(
-      f"{emojis.CROSS} Failed to update the lifetime. Run /admin_closed_ttl to retry."
+      f"{emojis.CROSS} Failed to update the lifetime, or it was only partly "
+      f"applied. Send <code>/admin_closed_ttl {seconds}</code> again."
     )
     return
+  rescheduled = result.get("rescheduled")
+  if rescheduled is None:
+    # A broker from before the setting reached trades already closed.
+    applies = "Applies to trades that close from now on."
+  else:
+    applies = (
+      "Applies to trades that close from now on, and to the "
+      f"<b>{rescheduled}</b> closed trade(s) still waiting to be collapsed."
+    )
   await message.answer(
     f"{emojis.CHECK} <b>Closed broadcast message lifetime</b>: "
-    f"<b>{seconds}s ({_format_duration(seconds)})</b>\n"
-    "Applies to trades that close from now on."
+    f"<b>{seconds}s ({_format_duration(seconds)})</b>\n{applies}"
   )
 
 
@@ -1733,7 +1790,10 @@ async def _show_admin_signal(
     return False
 
   page = paged_lists.SIGNAL_CHATS.page(trade.get("chats") or [])
-  *details, listing = messages.AdminMessages.format_broadcast_signal(trade, page)
+  tz_offset = offset_hours_from_payload(await broker_admin.get_notification_timezone())
+  *details, listing = messages.AdminMessages.format_broadcast_signal(
+    trade, page, tz_offset
+  )
   for part in details:
     await message.answer(part)
   await message.answer(
@@ -1812,9 +1872,10 @@ async def cb_signal_chats_page(
     await call.answer("Could not load the signal.", show_alert=True)
     return
   page = paged.page(trade.get("chats") or [], offset)
+  tz_offset = offset_hours_from_payload(await broker_admin.get_notification_timezone())
   await safe_edit_text(
     call.message,
-    messages.AdminMessages.format_signal_chats(signal_uxid, page),
+    messages.AdminMessages.format_signal_chats(trade, page, tz_offset),
     inline.signal_links_keyboard(page, signal_uxid),
     disable_link_preview=True,
   )

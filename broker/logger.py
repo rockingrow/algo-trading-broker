@@ -15,6 +15,10 @@ from broker.settings import settings
 LOGS_DIR = Path("logs")
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
+# Every logger handed out, so a handler registered later still reaches them.
+_loggers: dict[str, logging.Logger] = {}
+_telegram_log_handler: logging.Handler | None = None
+
 
 class _DailyFileHandler(logging.FileHandler):
   """FileHandler that rolls over to a new dated log file at midnight without restarting the process."""
@@ -81,25 +85,29 @@ def get_logger(name: str) -> logging.Logger:
     logger.addHandler(file_handler)
     logger.propagate = False
 
+  _loggers[name] = logger
   _maybe_attach_telegram_handler(logger)
 
   return logger
 
 
-def _maybe_attach_telegram_handler(logger: logging.Logger) -> None:
-  """Attach the shared Telegram error handler when enabled in settings.
+def set_telegram_log_handler(handler: logging.Handler) -> None:
+  """Forward errors of every logger, existing and future, to *handler*.
 
-  Imported lazily to avoid a circular import (``notification_service`` imports
-  this module). Skipped while ``notification_service`` is still initializing —
-  its own logger is filtered from forwarding anyway."""
+  Called by ``notification_service`` once its handler exists. This module must
+  not import it instead: that pulls in the database models, so any module they
+  import would crash at start-up just by creating a logger."""
+  global _telegram_log_handler
+  _telegram_log_handler = handler
+  for logger in _loggers.values():
+    _maybe_attach_telegram_handler(logger)
+
+
+def _maybe_attach_telegram_handler(logger: logging.Logger) -> None:
+  """Attach the shared Telegram error handler when enabled in settings."""
   if not (settings.telegram.ENABLED and settings.telegram.LOG_ERRORS_ENABLED):
     return
-
-  from broker.services import notification_service
-
-  handler = getattr(notification_service, "telegram_log_handler", None)
-  if handler is None:
-    return
-
-  if handler not in logger.handlers:
-    logger.addHandler(handler)
+  if _telegram_log_handler is None:
+    return  # not registered yet: set_telegram_log_handler() catches up
+  if _telegram_log_handler not in logger.handlers:
+    logger.addHandler(_telegram_log_handler)

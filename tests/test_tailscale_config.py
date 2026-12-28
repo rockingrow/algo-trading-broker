@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from broker import settings as settings_module
+
 yaml = pytest.importorskip("yaml")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -118,14 +120,21 @@ def test_every_port_granted_to_the_broker_is_served(policy, serve_config):
       assert port in served_ports, f"{rule} is granted but not forwarded"
 
 
+def _nats_ports(compose) -> set[str]:
+  """The ports NATS listens on. Its two modes, flags and ``nats.conf``, must
+  agree, or switching modes would cut the forwards off."""
+  script = compose["services"]["nats"]["command"][-1]
+  roles = (REPO_ROOT / "config" / "nats" / "nats.conf").read_text(encoding="utf-8")
+  by_flags = set(re.findall(r"--(?:http_)?port (\d+)", script))
+  by_file = set(re.findall(r"(?m)^(?:http_)?port: (\d+)", roles))
+  assert len(by_flags) == 2 and by_flags == by_file
+  return by_flags
+
+
 def test_serve_forwards_reach_the_ports_the_services_listen_on(serve_config, compose):
   services = compose["services"]
-  nats_command = services["nats"]["command"]
   listening = {
-    "nats": {
-      nats_command[nats_command.index("--port") + 1],
-      nats_command[nats_command.index("--http_port") + 1],
-    },
+    "nats": _nats_ports(compose),
     "postgres": {"5432"},
     "broker": {services["broker"]["environment"]["WEBHOOK_PORT"].strip('"$ {}').split(":-")[-1]},
   }
@@ -176,13 +185,36 @@ def test_the_funnel_handler_stays_mounted_at_the_root(serve_config):
   the config change alone."""
   funnelled = set(serve_config["AllowFunnel"])
 
-  assert funnelled == {f"{FQDN}:443"}
-  for host_port in funnelled:
+  # 8443 is NATS, which is no HTTP handler: see the test below.
+  assert funnelled == {f"{FQDN}:443", f"{FQDN}:8443"}
+  for host_port in funnelled - {f"{FQDN}:8443"}:
     handlers = serve_config["Web"][host_port]["Handlers"]
     assert set(handlers) == {"/"}, (
       "Tailscale strips the mount point: a deeper mount makes the broker "
       "receive a path that matches no route"
     )
+
+
+def test_nats_reaches_the_internet_only_behind_tls_and_logins(serve_config):
+  """Funnel hands the bytes on as they come, so TLS has to end at the node. And
+  the lines must go when every client shares one token: ``make`` drops whatever
+  mentions 8443, which only works while each entry is one line of its own."""
+  assert serve_config["TCP"]["8443"] == {
+    "TCPForward": "nats:4222",
+    "TerminateTLS": FQDN,
+  }
+  assert "Web" in serve_config and f"{FQDN}:8443" not in serve_config["Web"]
+  assert settings_module.PUBLIC_NATS_PORT == 8443
+
+  makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+  assert "$(if $(filter broker,$(NATS_USER)),,-e '/8443/d')" in makefile
+  # Before anything is filled in, or WEBHOOK_PORT=8443 deletes the webhook too.
+  assert makefile.index("sed $(PUBLIC_NATS_FILTER)") < makefile.index("s|@WEBHOOK_PORT@")
+  template = (TAILSCALE_DIR / "serve.json.template").read_text()
+  private = "\n".join(line for line in template.splitlines() if "8443" not in line)
+  rendered = json.loads(private.replace("@TAILSCALE_FQDN@", FQDN))
+  assert set(rendered["AllowFunnel"]) == {f"{FQDN}:443"}
+  assert set(rendered["TCP"]) == set(serve_config["TCP"]) - {"8443"}
 
 
 def test_the_broker_http_port_is_not_forwarded_onto_the_tailnet(serve_config, policy):

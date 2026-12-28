@@ -1,4 +1,4 @@
-.PHONY: help install install-dev update lock fix format lint check run simulate-nats \
+.PHONY: help install install-dev update lock lock-check fix format lint check run simulate-nats \
         status tailscale-status tailscale-serve-config db-upgrade db-downgrade db-history db-current db-revision
 
 # Tailscale is opt-in: .env sets TAILSCALE_ENABLED=true (default false). That
@@ -30,6 +30,13 @@ TAILSCALE_HOSTNAME := $(call env-value,TAILSCALE_HOSTNAME)
 TAILSCALE_DNS_NAME := $(call env-value,TAILSCALE_DNS_NAME)
 TAILSCALE_FQDN := $(TAILSCALE_HOSTNAME).$(TAILSCALE_DNS_NAME)
 
+# With a login for everybody (NATS_USER=broker) NATS is also opened to the
+# internet on 8443, see tailscale-serve-config. PUBLIC_NATS_FILTER takes those
+# lines out of the template otherwise. It goes first in that sed: a WEBHOOK_PORT
+# of 8443, once filled in, would make the webhook's own line match.
+NATS_USER := $(call env-value,NATS_USER)
+PUBLIC_NATS_FILTER := $(if $(filter broker,$(NATS_USER)),,-e '/8443/d')
+
 # The port the broker container listens on, and so the port Funnel's handler
 # must proxy to. Rendered rather than hardcoded: WEBHOOK_PORT moving while
 # serve.json still said 80 would break the webhook with a 502 that looks like
@@ -49,10 +56,11 @@ help:
 	@echo "  make install-dev   - Install all dependencies including dev"
 	@echo "  make update        - Update dependencies and regenerate lock file"
 	@echo "  make lock          - Regenerate uv.lock"
+	@echo "  make lock-check    - Fail if uv.lock or bot/uv.lock is stale"
 	@echo "  make fix           - Run ruff format and check --fix"
 	@echo "  make format        - Run ruff format"
 	@echo "  make lint          - Run ruff check"
-	@echo "  make check         - Alias for lint"
+	@echo "  make check         - lock-check, then lint"
 	@echo "  make run           - Run the broker locally"
 	@echo "  make dev           - Run docker compose locally with hot module reload on code change"
 	@echo "  make status        - Containers, then every link: Postgres, NATS, JetStream, API, engine, workers"
@@ -80,6 +88,11 @@ update:
 lock:
 	uv lock
 
+# --check fails instead of rewriting a stale lockfile. bot/ is its own uv project.
+lock-check:
+	uv lock --check
+	uv lock --check --directory bot
+
 fix:
 	uv run ruff format .
 	uv run ruff check --fix .
@@ -90,7 +103,10 @@ format:
 lint:
 	uv run ruff check .
 
-check: lint
+# lint is a recipe line, not a second prerequisite, so that `make -j` cannot run
+# its `uv run` first: that relocks and hides what lock-check looks for.
+check: lock-check
+	$(MAKE) lint
 
 run:
 	uv run python -m broker.main
@@ -110,13 +126,16 @@ TS_CLI = MSYS_NO_PATHCONV=1 docker compose $(COMPOSE_PROFILE) exec tailscale tai
 # directory, so writing it while the container runs is applied without a
 # restart.
 #
-# Two exposure levels come out of that one file:
+# Three exposure levels come out of that one file:
 #   - tailnet-only: the TCP forwards (4222, 8222, 5432), reachable only by the
 #     nodes config/tailscale/policy.hujson grants and never from the internet;
 #   - public: Funnel on 443, whose handler is mounted at "/". Funnel ignores
 #     tailnet grants, so everything FastAPI serves is a public endpoint behind
 #     BROKER_API_PREFIX and, for the webhook, the in-payload token - rotate the
-#     two together.
+#     two together;
+#   - public, only with NATS_USER=broker: Funnel on 8443, TLS in front of NATS,
+#     for workers on machines outside the tailnet. Never with the shared token,
+#     which would then be all that stands between the internet and every worker.
 #
 # The handler is at "/" and not at the webhook path on purpose. Tailscale Serve
 # strips the mount point before proxying, and a mount matches its whole
@@ -141,7 +160,7 @@ ifeq ($(TAILSCALE_ACTIVE),1)
 		echo "admin console > DNS). Serve has no FQDN to bind without them." >&2; \
 		exit 1; \
 	fi
-	@sed -e 's/@TAILSCALE_FQDN@/$(TAILSCALE_FQDN)/g' \
+	@sed $(PUBLIC_NATS_FILTER) -e 's/@TAILSCALE_FQDN@/$(TAILSCALE_FQDN)/g' \
 		-e 's|@WEBHOOK_PORT@|$(WEBHOOK_PORT)|g' \
 		config/tailscale/serve.json.template > config/tailscale/serve.json
 	@echo "Rendered config/tailscale/serve.json for $(TAILSCALE_FQDN)"

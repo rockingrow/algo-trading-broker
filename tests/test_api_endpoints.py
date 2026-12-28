@@ -36,12 +36,14 @@ from broker.providers import (
   get_account_repository,
   get_admin_notifier,
   get_broadcast_cleaner,
+  get_broadcast_message_repository,
   get_publisher,
   get_setting_repository,
   get_signal_broadcaster,
   get_signal_lookup,
   get_signal_service,
   get_trade_repository,
+  get_worker_key_service,
 )
 from broker.router import get_core_router
 from broker.schemas.trade_schema import TradeStatusEnum
@@ -66,6 +68,7 @@ from broker.services.broadcast_clean_service import (
   CleanUnavailableError,
 )
 from broker.services.signal_lookup_service import SignalChatCopy, SignalLookup
+from tests.worker_key_fakes import World
 
 API_KEY = "test-api-key"
 
@@ -89,8 +92,14 @@ class FakeSettingRepo:
   def __init__(self):
     self.values = {}
     self.fail_set = False
+    self.fail_reads = False
 
   async def get(self, key):
+    return self.values.get(key)
+
+  async def get_strict(self, key):
+    if self.fail_reads:
+      raise ConnectionError("database unavailable")
     return self.values.get(key)
 
   async def get_many(self, keys):
@@ -101,6 +110,16 @@ class FakeSettingRepo:
       return False
     self.values[key] = value
     return True
+
+
+class FakeBroadcastMessageRepo:
+  def __init__(self):
+    self.ttls = []
+    self.rescheduled = 8
+
+  async def reschedule_expiry(self, *, ttl_seconds):
+    self.ttls.append(ttl_seconds)
+    return self.rescheduled
 
 
 class FakeNotifier:
@@ -162,6 +181,16 @@ class FakeAccountRepo:
   async def get_by_market(self, market):
     return [a for a in self.accounts if a.market == market]
 
+  async def get_settings(self, account_id, market, gateway):
+    for account in self.accounts:
+      if (account.account_id, account.market, account.gateway) == (
+        account_id,
+        market,
+        gateway,
+      ):
+        return dict(account.settings or {})
+    return {}
+
   async def update_settings(self, account_uuid, patch):
     for account in self.accounts:
       if account.id == account_uuid:
@@ -195,6 +224,10 @@ class FakeTradeRepo:
     self._total = total
     self._strategies = list(strategies) if strategies is not None else []
     self.list_kwargs = None
+    self.open_magics: dict[str, set[str]] = {}
+
+  async def list_open_magics(self):
+    return self.open_magics
 
   async def list_by_account(self, account_id, *, limit, offset, order, order_by):
     self.list_kwargs = dict(
@@ -284,14 +317,19 @@ def ctx():
   app.dependency_overrides[get_publisher] = lambda: publisher
   app.dependency_overrides[get_account_repository] = lambda: account_repo
   app.dependency_overrides[get_trade_repository] = lambda: trade_repo
+  broadcast_repo = FakeBroadcastMessageRepo()
+  app.dependency_overrides[get_broadcast_message_repository] = lambda: broadcast_repo
   broadcaster = FakeBroadcaster()
   app.dependency_overrides[get_signal_broadcaster] = lambda: broadcaster
   app.dependency_overrides[ensure_api_key] = lambda: None
+  # No worker has a key; tests/test_worker_key_endpoints.py covers those that do.
+  app.dependency_overrides[get_worker_key_service] = lambda: World(False).service
 
   client = TestClient(app)
   return {
     "client": client,
     "broadcaster": broadcaster,
+    "broadcast_repo": broadcast_repo,
     "signal_service": signal_service,
     "setting_repo": setting_repo,
     "notifier": notifier,
@@ -685,6 +723,7 @@ def _found() -> SignalLookup:
         message_id="102",
         telegram_state=BroadcastTelegramStateEnum.EXPIRED,
         link="https://t.me/signals/102",
+        collapsed_at=datetime(2026, 1, 5, tzinfo=timezone.utc),
       ),
     ],
   )
@@ -705,12 +744,14 @@ def test_a_trade_is_looked_up_by_its_signal_id(ctx):
   # The operator's copy, not the channel's: this is what the collapsed line
   # sends them looking for.
   assert body["body"] == "the private body"
+  assert body["expiry_enabled"] is True
   assert body["chats"] == [
     {
       "audience": "PRIVATE",
       "chat_id": "-1002173777783",
       "message_id": "101",
       "telegram_state": "ON_TELEGRAM",
+      "collapsed_at": None,
       "link": "https://t.me/c/2173777783/101",
     },
     {
@@ -718,6 +759,7 @@ def test_a_trade_is_looked_up_by_its_signal_id(ctx):
       "chat_id": "@signals",
       "message_id": "102",
       "telegram_state": "EXPIRED",
+      "collapsed_at": "2026-01-05T00:00:00Z",
       "link": "https://t.me/signals/102",
     },
   ]
@@ -1055,9 +1097,29 @@ def test_set_closed_message_ttl(ctx):
     json={"seconds": 86400},
   )
   assert resp.status_code == 200
-  assert resp.json() == {"setting": CLOSED_MESSAGE_TTL_KEY, "value": "86400"}
+  assert resp.json() == {
+    "setting": CLOSED_MESSAGE_TTL_KEY,
+    "value": "86400",
+    "rescheduled": 8,
+  }
   assert ctx["setting_repo"].values[CLOSED_MESSAGE_TTL_KEY] == "86400"
+  assert ctx["broadcast_repo"].ttls == [86400]
   assert len(ctx["notifier"].messages) == 1
+
+
+def test_a_closed_message_ttl_that_missed_the_closed_trades_is_500(ctx):
+  ctx["broadcast_repo"].rescheduled = None
+  resp = ctx["client"].post(
+    "/admin/settings/closed-message-ttl",
+    headers={"X-API-KEY": API_KEY},
+    json={"seconds": 86400},
+  )
+  assert resp.status_code == 500
+  assert "send it again" in resp.json()["detail"]
+  # Saved and in force for later closes, so the operator channel hears of it.
+  (notice,) = ctx["notifier"].messages
+  assert "86400s" in notice
+  assert "rescheduled: <b>failed</b>" in notice
 
 
 @pytest.mark.parametrize("seconds", [0, -1, 59, 999999999999, "soon", None])
@@ -1079,6 +1141,7 @@ def test_set_closed_message_ttl_persist_failure_is_500(ctx):
     json={"seconds": 3600},
   )
   assert resp.status_code == 500
+  assert ctx["broadcast_repo"].ttls == []
 
 
 # ── Admin settings — crypto ─────────────────────────────────────────
@@ -1228,6 +1291,53 @@ def test_set_max_open_orders_pushes_one_message_per_addressable_account(ctx):
 
   targets = {p["account_id"] for p in ctx["publisher"].settings_updates}
   assert targets == {"FOREX-MT5-acc-1", "CRYPTO-BINANCE-7654321"}
+
+
+def test_set_max_open_orders_does_not_lift_a_prevent_given_during_the_push(ctx):
+  """Every account's block is read when its turn comes, not all at the start."""
+  accounts = ctx["account_repo"].accounts
+  accounts[0].gateway = "MT5"
+  later = _make_account(
+    account_id="7654321", market=MarketTypeEnum.CRYPTO, gateway="BINANCE"
+  )
+  accounts.append(later)
+  publisher = ctx["publisher"]
+  send = publisher.publish_system_settings_update
+
+  async def send_while_the_other_owner_blocks(**kwargs):
+    # A new blob, as a committed row is: the one read at the start does not change.
+    later.settings = {"signal_blocked": True}
+    await send(**kwargs)
+
+  publisher.publish_system_settings_update = send_while_the_other_owner_blocks
+  get_all = ctx["account_repo"].get_all
+
+  async def detached():
+    return [
+      _make_account(account_id=a.account_id, market=a.market, gateway=a.gateway)
+      for a in await get_all()
+    ]
+
+  ctx["account_repo"].get_all = detached
+  ctx["client"].post(
+    "/admin/settings/max-open-orders",
+    json={"max_open_orders": 8},
+    headers={"X-API-KEY": API_KEY},
+  )
+  pushed = {p["account_id"]: p["settings"] for p in publisher.settings_updates}
+  assert pushed["CRYPTO-BINANCE-7654321"].signal_blocked is True
+
+
+def test_set_max_open_orders_pushes_nothing_it_could_not_read(ctx):
+  ctx["account_repo"].accounts[0].gateway = "MT5"
+  ctx["setting_repo"].fail_reads = True
+  resp = ctx["client"].post(
+    "/admin/settings/max-open-orders",
+    json={"max_open_orders": 8},
+    headers={"X-API-KEY": API_KEY},
+  )
+  assert resp.status_code == 200
+  assert ctx["publisher"].settings_updates == []
 
 
 def test_set_max_open_orders_accepts_zero(ctx):
@@ -1454,6 +1564,28 @@ def test_set_strategy_magic_map(ctx):
   }
   # The admin channel is notified.
   assert len(ctx["notifier"].messages) == 1
+
+
+def test_a_magic_number_under_an_open_position_goes_to_nobody_else(ctx):
+  def save(magic_map):
+    return ctx["client"].post(
+      "/admin/settings/strategy-magic-map", json={"magic_map": magic_map}
+    )
+
+  assert save({"GOLD": 1}).status_code == 200
+  ctx["trade_repo"].open_magics = {"1": {"GOLD"}}
+  swapped = save({"GOLD": 2, "FX": 1})
+  assert swapped.status_code == 409
+  assert "FX cannot have 1: GOLD" in swapped.json()["detail"]
+  assert '"GOLD": 1' in ctx["setting_repo"].values[STRATEGY_MAGIC_MAP_KEY]
+
+  # Its own number may change: the worker keeps the old one for that position.
+  assert save({"GOLD": 2, "FX": 3}).status_code == 200
+  ctx["trade_repo"].open_magics = {}
+  assert save({"GOLD": 2, "FX": 1}).status_code == 200
+  # One given earlier does not stand in the way of another change.
+  ctx["trade_repo"].open_magics = {"1": {"GOLD"}}
+  assert save({"GOLD": 2, "FX": 1, "BTC": 4}).status_code == 200
 
 
 def test_set_strategy_magic_map_rejects_empty(ctx):

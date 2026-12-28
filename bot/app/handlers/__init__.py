@@ -1,7 +1,7 @@
 """
 app/handlers/__init__.py — Router aggregation.
 
-- admin router: IsAdmin-gated (attached in admin.py), NO AuthMiddleware — admins
+- admin and worker_keys routers: IsAdmin-gated (attached in each), NO AuthMiddleware — admins
   don't need a linked account.
 - start / link: onboarding, public — /start is the only command an unlinked user
   is offered, so it must stay reachable without one.
@@ -30,6 +30,7 @@ from app.handlers import (
   start,
   trade_card,
   trades,
+  worker_keys,
 )
 from app.middlewares.auth import AuthMiddleware
 
@@ -49,6 +50,7 @@ def get_routers() -> list[Router]:
   # Admin first (its own IsAdmin gate), then onboarding, then user features.
   return [
     admin.router,
+    worker_keys.router,
     start.router,
     start.help_router,
     link.router,

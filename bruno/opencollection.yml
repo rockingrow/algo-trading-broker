@@ -25,7 +25,7 @@ docs:
 
     `url_prefix` maps to `BROKER_API_PREFIX` in the broker's `.env`. All request URLs are expressed as `{{url}}/v1/...` etc. — the prefix is baked into `{{url}}` so no individual request needs to be changed. Leave `url_prefix` empty (or omit it from `.env`) to use the default paths without a prefix.
 
-    A handful of additional values are read straight from `process.env.*` without being promoted to the environment file (matching `strategy`, `symbol`, `account_id`): `account_uuid` (an account's row UUID, used by `telegram/user/Set Active Account` and `admin/Accounts/Link Telegram`), `telegram_user_id`, and `link_token` (an `account_link_tokens.token` value, used by `telegram/user/Link`).
+    A handful of additional values are read straight from `process.env.*` without being promoted to the environment file (matching `strategy`, `symbol`, `account_id`): `account_uuid` (an account's row UUID, used by `telegram/user/Set Active Account`, `admin/Accounts/Rotate Link Token` and `admin/Accounts/Link Telegram`), `telegram_user_id`, and `link_token` (an `account_link_tokens.token` value, used by `telegram/user/Link`).
 
     ---
 
@@ -66,7 +66,7 @@ docs:
 
     ## `telegram/` folder — everything the Telegram bot service calls (`/v1/telegram/*`)
 
-    Folder config: [telegram/folder.yml](bruno/telegram/folder.yml) — injects header `X-API-KEY: {{api_key}}` for every request under `telegram/`. Every endpoint here is called by the trusted Telegram bot service only (see `broker/api/telegram.py`'s module docstring); the end-user's own identity is the `telegram_user_id` path/body value the bot forwards from a verified Telegram update, never user-typed text. Split into two subfolders by what the request *does*, not by who's allowed to call it — both still require `X-API-KEY` and both are triggered by any linked Telegram user:
+    Folder config: [telegram/folder.yml](bruno/telegram/folder.yml) — injects header `X-API-KEY: {{api_key}}` for every request under `telegram/`. Every endpoint here is called by the trusted Telegram bot service only (see `broker/api/telegram/__init__.py`'s module docstring); the end-user's own identity is the `telegram_user_id` path/body value the bot forwards from a verified Telegram update, never user-typed text. Split into two subfolders by what the request *does*, not by who's allowed to call it — both still require `X-API-KEY` and both are triggered by any linked Telegram user:
 
     ### `telegram/user/` subfolder — account & info self-service
 
@@ -88,7 +88,7 @@ docs:
 
     ### `telegram/admin/` subfolder — trading control commands
 
-    Folder config: [telegram/admin/folder.yml](bruno/telegram/admin/folder.yml) (auth inherited from `telegram/`). The two requests here both call `publisher.publish_admin_signal(action=AdminActionEnum.*, ...)` — the same publish path `broker/api/admin.py`'s admin endpoints use — scoped to the caller's own account instead of broker-wide.
+    Folder config: [telegram/admin/folder.yml](bruno/telegram/admin/folder.yml) (auth inherited from `telegram/`). The two requests here both call `publisher.publish_admin_signal(action=AdminActionEnum.*, ...)` — the same publish path `broker/api/admin/trading.py`'s FLAT endpoint uses — scoped to the caller's own account instead of broker-wide.
 
     | Seq | Request | Method & Endpoint | Notes |
     | --- | --- | --- | --- |
@@ -132,7 +132,7 @@ docs:
     | 1 | [List Accounts](bruno/admin/Accounts/List%20Accounts.yml) | `GET {{url}}/v1/accounts` | Every registered account, each with its current link token and linked bot users |
     | 2 | [Trades](bruno/admin/Accounts/Trades.yml) | `GET {{url}}/v1/{account_id}/trades` | Paginated trade list for any account_id; query params: `offset` (default `0`), `limit` (optional, default `20`) |
     | 3 | [Create Account](bruno/admin/Accounts/Create%20Account.yml) | `POST {{url}}/admin/accounts` | Pre-register an account before it has traded. Body: `market`, `gateway`, `account_id`, `account_name` |
-    | 4 | [Rotate Link Token](bruno/admin/Accounts/Rotate%20Link%20Token.yml) | `POST {{url}}/admin/accounts/{account_id}/link-token/rotate` | Issues a fresh link token, revoking every still-valid one. No body |
+    | 4 | [Rotate Link Token](bruno/admin/Accounts/Rotate%20Link%20Token.yml) | `POST {{url}}/admin/accounts/{account_uuid}/link-token/rotate` | Issues a fresh link token, revoking every still-valid one and unlinking every bot user of that account. No body |
     | 5 | [Link Telegram](bruno/admin/Accounts/Link%20Telegram.yml) | `POST {{url}}/admin/accounts/{account_uuid}/link-telegram` | Admin-bind a Telegram user to an account directly, skipping the token flow. Body: `telegram_user_id` |
 
     `Trades` response shape: `{ data: Trade[], page: { total, limit, offset, order, order_by } }`.

@@ -381,10 +381,15 @@ def test_format_settings():
 
 def test_format_rotate_result():
   out = messages.AdminMessages.format_rotate_result(
-    {"account_id": "acc-1", "link_token": "new-tok"}
+    {
+      "account_id": "acc-1",
+      "market": "FOREX",
+      "gateway": None,
+      "link_token": "new-tok",
+    }
   )
   assert "new-tok" in out
-  assert "acc-1" in out
+  assert "<code>acc-1</code> (FOREX/?)" in out
   assert "revoked" in out
 
 

@@ -1,0 +1,23 @@
+info:
+  name: Set Worker Strategies
+  type: http
+  seq: 4
+
+http:
+  method: PUT
+  url: "{{url}}/admin/worker-keys/tung/strategies"
+  body:
+    type: json
+    data: |-
+      {
+        "strategies": [
+          "MT5_GOLD_M5_V1"
+        ]
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

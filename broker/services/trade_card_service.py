@@ -36,6 +36,12 @@ Two rules keep the traffic proportional to what a human would notice:
   a user who unsubscribes mid-trade is left with a message that says OPENED
   and offers an Exit button forever.
 
+**A card follows the trade only while its reader may see it.** An owner who
+unlinked the account, or was carded for a trade that turned out to be another
+owner's, must not go on receiving its price and status. The next TRADE event
+replaces such a card with a short notice, without buttons, and forgets it. A card
+that already shows a finished trade is left alone: nothing more will reach it.
+
 Delivery is best-effort throughout: a lookup or send failure is logged and
 never propagates back into the TRADE consumer, which must still persist the
 event.
@@ -49,6 +55,8 @@ import uuid
 from broker.constants import NOTIFICATION_TIMEZONE_KEY
 from broker.db.models import Trade
 from broker.helpers.trade_card import (
+  CARD_UNAVAILABLE_TEXT,
+  TERMINAL_STATUSES,
   format_trade_card,
   trade_card_keyboard,
   trade_status,
@@ -77,6 +85,11 @@ log = get_logger(__name__)
 #: what ``QueuedNotifier`` does on the signal path.
 _QUEUE_MAXSIZE = 200
 
+#: Seconds to wait before each new try of a step that no later event would
+#: repeat. Kept short: one task serves every trade, and ``stop`` gives it three
+#: seconds to finish.
+_RETRY_DELAYS = (0.5, 2.0)
+
 
 class TradeCardService:
   """Posts and maintains one live Telegram card per trade, per subscribed owner."""
@@ -89,11 +102,13 @@ class TradeCardService:
     setting_repository: SettingRepository,
     notifier: TradeCardNotifier | None = None,
     maxsize: int = _QUEUE_MAXSIZE,
+    retry_delays: tuple[float, ...] = _RETRY_DELAYS,
   ) -> None:
     self._broadcasts = broadcast_repository
     self._cards = notification_repository
     self._settings = setting_repository
     self._notifier = notifier or TradeCardNotifier()
+    self._retry_delays = retry_delays
     self._queue: asyncio.Queue[Trade] = asyncio.Queue(maxsize=maxsize)
     self._task: asyncio.Task[None] | None = None
 
@@ -179,15 +194,33 @@ class TradeCardService:
     if not existing and not subscribers:
       return
 
+    may_see: set[str] | None = set()
+    if existing:
+      may_see = await self._users_with_access(trade)
+      if may_see is None:
+        # Neither answer is safe to guess: refreshing could show the trade to
+        # somebody who lost it, withdrawing would wipe valid cards. The cards
+        # keep their recorded status, so a later event, if one comes, picks
+        # them up again.
+        log.warning(
+          "Trade cards of account_id=%s ref_id=%s left as they are: "
+          "could not check who may see the trade",
+          trade.account_id,
+          trade.ref_id,
+        )
+
     timezone_offset = await self._settings.get(NOTIFICATION_TIMEZONE_KEY)
     body = format_trade_card(trade, timezone_offset=timezone_offset)
     markup = trade_card_keyboard(trade)
     status = trade_status(trade)
 
     carded = {card.chat_id for card in existing}
-    edited = 0
-    for card in existing:
-      if await self._refresh(card, trade.id, body, markup, status):
+    edited = withdrawn = 0
+    for card in existing if may_see is not None else ():
+      if card.chat_id not in may_see:
+        if await self._withdraw(card, last_event=status in TERMINAL_STATUSES):
+          withdrawn += 1
+      elif await self._refresh(card, trade.id, body, markup, status):
         edited += 1
 
     posted = 0
@@ -197,15 +230,33 @@ class TradeCardService:
       if await self._post(chat_id, trade, body, markup, status):
         posted += 1
 
-    if posted or edited:
+    if posted or edited or withdrawn:
       log.info(
-        "Trade card account_id=%s ref_id=%s status=%s posted=%d edited=%d",
+        "Trade card account_id=%s ref_id=%s status=%s posted=%d edited=%d withdrawn=%d",
         trade.account_id,
         trade.ref_id,
         status.value,
         posted,
         edited,
+        withdrawn,
       )
+
+  async def _users_with_access(self, trade: Trade) -> set[str] | None:
+    """Who may see *trade*, or ``None`` when the lookup keeps failing.
+
+    Tried again here because the event may be the one that closed the trade:
+    nothing follows it, and a card skipped now would show RUNNING for good.
+    """
+    for delay in (0, *self._retry_delays):
+      await asyncio.sleep(delay)
+      may_see = await self._broadcasts.list_users_with_access(
+        account_id=trade.account_id,
+        market=trade.market,
+        gateway=trade.gateway,
+      )
+      if may_see is not None:
+        return may_see
+    return None
 
   async def _refresh(
     self,
@@ -241,6 +292,34 @@ class TradeCardService:
       # later status changes stop retrying.
       await self._cards.delete(card.id)
     return False
+
+  async def _withdraw(self, card: TradeCard, *, last_event: bool) -> bool:
+    """Take the trade off a card whose reader may no longer see it.
+
+    The body is replaced rather than only its buttons: it holds the trade's
+    price and status. Forgetting the card afterwards keeps later events from
+    editing it again; until Telegram accepts the edit, each event retries.
+    With *last_event* the trade is over and no event would, so the retries happen
+    here. A running trade gets none: every other trade's cards would wait.
+    """
+    if card.status in TERMINAL_STATUSES:
+      return False
+    if card.message_id is not None:
+      for delay in (0, *self._retry_delays) if last_event else (0,):
+        await asyncio.sleep(delay)
+        outcome = await self._notifier.edit_message(
+          ChatTarget(card.chat_id),
+          str(card.message_id),
+          CARD_UNAVAILABLE_TEXT,
+          reply_markup=None,
+        )
+        if outcome in (EditOutcome.OK, EditOutcome.MISSING):
+          break
+      else:
+        return False
+    # Without a message id the card cannot be edited, only forgotten.
+    await self._cards.delete(card.id)
+    return True
 
   async def _post(
     self,
@@ -300,7 +379,7 @@ class TradeCardService:
   async def _send(self, chat_id: str, body: str, markup: dict | None) -> SendResult:
     """Post a card, tolerating a notifier that only hands back an id.
 
-    Mirrors ``BroadcastDispatcher._send``: the real notifier reports a
+    Mirrors ``ChatDelivery._send``: the real notifier reports a
     :class:`SendOutcome`, while a double in a test may only offer
     ``send_and_get_message_id``, where an id means OK and its absence FAILED.
     """

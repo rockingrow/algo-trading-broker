@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import html
 
-from app.handlers.admin import _parse_magic_map_input
+from app.handlers.admin import _apply_magic_map, _parse_magic_map_input
 from app.presenters import messages
+from app.services.broker_client import BrokerAnswer
 
 
 def test_parse_valid_object():
@@ -69,3 +70,18 @@ def test_format_magic_map_updated_shows_value():
   out = messages.AdminMessages.format_magic_map_updated('{"A": 1}')
   assert "updated" in out.lower()
   assert html.escape('{"A": 1}') in out
+
+
+async def test_a_refused_map_is_answered_with_the_reason():
+  class Broker:
+    async def set_strategy_magic_map(self, magic_map):
+      return BrokerAnswer(None, "FX cannot have <1>")
+
+  answers = []
+
+  class Reply:
+    async def answer(self, text):
+      answers.append(text)
+
+  assert await _apply_magic_map(Reply(), Broker(), '{"FX": 1}') is False
+  assert "FX cannot have &lt;1&gt;" in answers[0]

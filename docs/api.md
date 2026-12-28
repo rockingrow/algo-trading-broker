@@ -65,7 +65,7 @@ Missing or invalid keys return `401 Unauthorized`. If `BROKER_API_KEY` is unset,
 | `POST /admin/flat` | `X-API-KEY` |
 | `GET /admin/broadcast-messages` | `X-API-KEY` |
 | `POST /admin/broadcast-messages/clean` | `X-API-KEY` |
-| `POST /admin/accounts/{account_id}/link-token/rotate` | `X-API-KEY` |
+| `POST /admin/accounts/{account_uuid}/link-token/rotate` | `X-API-KEY` |
 | `POST /admin/accounts/{account_uuid}/link-telegram` | `X-API-KEY` |
 | `POST /v1/telegram/link` | `X-API-KEY` |
 | `GET /v1/telegram/{telegram_user_id}` | `X-API-KEY` |
@@ -135,9 +135,9 @@ The wait for that ack is capped at `WEBHOOK_ENQUEUE_TIMEOUT`: past it the respon
     "is_running": true,
     "is_scale_position": true,
     "scaling": {
-      "tp": 1925.0,
-      "sl": 1895.0,
-      "quantity": 0.05
+      "tp": 0.5,
+      "sl": 0.5,
+      "quantity": 0.5
     }
   },
   "indicators": {
@@ -243,12 +243,13 @@ To support this, the `position` block carries two sets of exit levels:
 | ----- | ------- |
 | `tp1`, `tp2`, `sl` | Base levels from the **primary** strategy logic. `tp1` is a partial close the worker runs only on a `TP1` signal; `tp2` is rested on the order. |
 | `tp` | A **single-target** entry's one take-profit, sent *instead of* `tp1`/`tp2` and rested on the order the same way. A position may carry both shapes: the broker routes signals and never judges a bracket, and the worker then rests `tp2` and keeps `tp` unused. The trade's exit is the `TP` action. A legacy entry with `tp2` and no `tp1` is still a single target and still closes with `TP2`. |
+| `risk_levels` | The same entry at other risks, keyed `"1"` to `"5"`, where level N risks N percent. Each holds `quantity`, `sl` and `risk_percent`, plus `price` and `tp` or `tp1`/`tp2`. Optional, entries only. The fields above stay the book's default and are all a public broadcast shows; the private one lists the levels too; a worker takes one of the levels when its account's [`risk_level`](nats.md#account-settings) or its own `.env` says so. A level the broker cannot read is dropped and logged, the signal still goes out. |
 | `use_equity_sizing` | `true` when the worker should size the position off account **equity** (balance + floating P/L) instead of the plain balance. Optional — omitted (or `null`) leaves the worker's own default in place. Forwarded as-is on the NATS `SIGNAL` payload. |
 | `is_scale_position` | `true` when a sub-strategy wants to **scale into** an existing open position rather than open a new one. |
 | `scale_strategy` | Name of the sub-strategy that triggered the scale-in (e.g. `LOW_RR_TIER`). Lets workers apply sub-strategy-specific position sizing or risk rules. |
-| `scaling.tp`, `scaling.sl`, `scaling.quantity` | **Override** levels and size for the scale-in leg. These replace `tp1`/`sl`/`quantity` for the additional entry — they are forwarded on the NATS `SIGNAL` payload only when `is_scale_position` is `true`. |
+| `scaling.tp`, `scaling.sl`, `scaling.quantity` | **Multipliers** the scale-in leg was built with (`0.5` = half the distance or size), never price levels or lots. The sender has already applied them, so `tp1`/`tp2`/`sl`/`quantity` in the same payload are final and a worker trades them as sent. The one exception is a worker that sizes entries from risk itself: it multiplies its own volume by `scaling.quantity`. Forwarded on the NATS `SIGNAL` payload only when `is_scale_position` is `true`. |
 
-**Example flow:** the main strategy fires a `LONG` signal with `tp1=1950, sl=1890`. At the same bar, the embedded `LOW_RR_TIER` sub-strategy decides to add to the position with a tighter target (`tp=1925`) and smaller size (`quantity=0.05`). The webhook sets `is_scale_position=true`, `scale_strategy="LOW_RR_TIER"`, and populates the `scaling` block accordingly. Workers that receive the signal can read `scale_strategy` to decide whether to apply the scale-in and by how much.
+**Example flow:** a full-size `LONG` at `1900` would carry `tp1=1950, sl=1890, quantity=0.1`. The embedded `LOW_RR_TIER` sub-strategy adds to the position with half of each: the webhook sends `tp1=1925, sl=1895, quantity=0.05`, sets `is_scale_position=true` and `scale_strategy="LOW_RR_TIER"`, and states `scaling={"tp": 0.5, "sl": 0.5, "quantity": 0.5}`.
 
 ---
 
@@ -369,7 +370,7 @@ Returns a paginated list of trades for the given account. Requires the `X-API-KE
 
 ## POST `/admin/settings/block-signal`
 
-Toggles the `SIGNAL_BLOCKED` broker setting between `"1"` (signals blocked) and `"0"` (signals forwarded). Requires the `X-API-KEY` header. Does not require a restart. Sends a Telegram notification on change.
+Toggles the `SIGNAL_BLOCKED` broker setting between `"1"` (new entries blocked) and `"0"` (everything forwarded). A blocked `LONG` / `SHORT` is stored as `REJECTED` and reaches no worker; the TP, SL and `FLAT` of trades already sent still go out, see [the block gate](nats.md#jetstream-signal-pipeline). Requires the `X-API-KEY` header. Does not require a restart. Sends a Telegram notification on change.
 
 ---
 
@@ -492,7 +493,25 @@ Sets the owner's own cap for that account. Requires the `X-API-KEY` header.
 
 A negative value is `422`. The response is the same shape as the `GET`, reporting the effective value after the write.
 
-The value is **persisted before it is published**, like `/commands/prevent`: `accounts.settings` is what every handshake replays, so a DB failure fails the call outright (`500`, nothing published), while a failed push still leaves the intent recorded for the worker to pick up when it reconnects. On success the broker pushes the account's resolved `settings` block as a `SYSTEM.WORKER_SETTINGS_UPDATE` so a running worker applies it right away.
+The value is **persisted before it is published**, like `/commands/prevent`: `accounts.settings` is what every handshake replays, so a DB failure, also one while reading the broker-wide default, fails the call outright (`500`, nothing stored or published), while a failed push still leaves the intent recorded for the worker to pick up when it reconnects. On success the broker pushes the account's resolved `settings` block as a `SYSTEM.WORKER_SETTINGS_UPDATE` so a running worker applies it right away.
+
+---
+
+## GET `/v1/telegram/{telegram_user_id}/settings/risk-level`
+
+The risk level the owner picked for the caller's **active** account. Requires the `X-API-KEY` header.
+
+```json
+{ "risk_level": 2 }
+```
+
+`1`–`5`: level N risks N percent on every new entry. `0` is the default: the worker follows its own `.env`, which the broker does not know, else the risk of each signal. `404` when the Telegram user has no linked account.
+
+---
+
+## POST `/v1/telegram/{telegram_user_id}/settings/risk-level`
+
+Sets that level. Same body and same response as the `GET`. The body may also name the account it is meant for, `"account_id": "<UUID>"`: when another one is active, nothing is changed and the answer is `409`. The bot always sends it, so a tap cannot reach an account the owner switched to meanwhile. Anything but a whole number from `0` to `5` is `422`. Persisted first and then pushed as a `SYSTEM.WORKER_SETTINGS_UPDATE`, like the cap above, with the same `500` when it cannot be stored. Open positions are not changed.
 
 ---
 
@@ -513,7 +532,7 @@ Returns the current `strategy_magic_map` broker setting as JSON text (`{}` when 
 
 ## POST `/admin/settings/strategy-magic-map`
 
-Sets the `strategy_magic_map` broker setting: the strategy → magic-number map sent to every worker in its `WORKER_CONNECTED_ACK` on connect (filtered to the strategies each worker announces). Requires the `X-API-KEY` header.
+Sets the `strategy_magic_map` broker setting: the strategy → magic-number map sent to every worker in its `WORKER_CONNECTED_ACK` on connect (filtered to the strategies of each worker). Requires the `X-API-KEY` header.
 
 **Request Body:**
 
@@ -526,7 +545,7 @@ Sets the `strategy_magic_map` broker setting: the strategy → magic-number map 
 }
 ```
 
-Values must be integers and at least one entry is required (`422` otherwise), so an accidental empty submission can't wipe the map. The map is stored as canonical JSON text. Unlike the crypto settings, there is **no live push** — the broker does not persist which strategies each connected worker holds, so workers pick up the new map on their next `WORKER_CONNECTED` (within the up-to-30s settings cache). The Telegram bot's `/admin_magicmap` command wraps this endpoint.
+Values must be integers and at least one entry is required (`422` otherwise), so an accidental empty submission can't wipe the map. `409` when a strategy is newly given the number another strategy has an MT5 position open under: the worker would hold that number back until the position is closed. The map is stored as canonical JSON text. Every worker with a [key of its own](nats.md#worker-keys) is then sent the entries of its strategies in a `WORKER_STRATEGIES_UPDATE`, so a strategy mapped while it runs is traded from the next signal on; the operator channel names any worker that could not be sent it. With the shared token (`NATS_USER` blank) the broker does not know who trades what, and workers pick the map up on their next `WORKER_CONNECTED`. The Telegram bot's `/admin_magicmap` command wraps this endpoint.
 
 ---
 
@@ -601,16 +620,19 @@ Reads or sets how long, in seconds, the message of a closed trade keeps its body
 }
 ```
 
-**Response** (both methods):
+**Response** (`POST`; `GET` has no `rescheduled`):
 
 ```json
 {
   "setting": "broadcast_closed_message_ttl_seconds",
-  "value": "259200"
+  "value": "259200",
+  "rescheduled": 8
 }
 ```
 
-`seconds` must be between `60` and `315360000` (10 years), `422` otherwise. While the setting is unset, `GET` returns `BROADCAST_CLOSED_MESSAGE_TTL_SECONDS` (default `259200`, 3 days). The deadline is stamped when a trade closes, so a new value applies to trades that close from then on.
+`seconds` must be between `60` and `315360000` (10 years), `422` otherwise. While the setting is unset, `GET` returns `BROADCAST_CLOSED_MESSAGE_TTL_SECONDS` (default `259200`, 3 days). A new value applies to trades that close from then on and to the closed ones still waiting to be collapsed: their deadline is counted again from when the broker recorded their close, and `rescheduled` is how many there were. A shorter value can make some of them due at the next midnight. Messages already collapsed, and trades that closed while the feature was off, are left as they are.
+
+`500` means the setting was not saved, or was saved but not applied to the closed trades. Sending it again is safe.
 
 ---
 
@@ -719,6 +741,7 @@ The id is matched case-insensitively. Nothing is posted and nothing is changed.
   "created_at": "2026-12-14T08:15:00Z",
   "expires_at": "2026-12-17T08:15:00Z",
   "cleaned_at": null,
+  "expiry_enabled": true,
   "body": "🟩✅ LONG XAGUSD · M15 · TP2\n-----------\n…",
   "chats": [
     {
@@ -726,14 +749,16 @@ The id is matched case-insensitively. Nothing is posted and nothing is changed.
       "chat_id": "-1002173777783",
       "message_id": "4821",
       "telegram_state": "ON_TELEGRAM",
-      "link": "https://t.me/c/2173777783/4821"
+      "link": "https://t.me/c/2173777783/4821",
+      "collapsed_at": null
     },
     {
       "audience": "PUBLIC",
       "chat_id": "@my_channel",
       "message_id": "915",
       "telegram_state": "EXPIRED",
-      "link": "https://t.me/my_channel/915"
+      "link": "https://t.me/my_channel/915",
+      "collapsed_at": "2026-12-18T17:00:00Z"
     }
   ]
 }
@@ -744,8 +769,10 @@ The id is matched case-insensitively. Nothing is posted and nothing is changed.
 | `body` | The **private** body, re-rendered whole from the trade's stored events: the position block, the action timeline, the strategy and the worker table. Rendered however the trade ended and whatever its messages were cut down to — this is the detail a collapsed message no longer carries |
 | `expires_at` | When this closed trade's public messages become due to be cut down. `null` while it is open, or if it closed with [the feature](#get--post-adminsettingsclosed-message-expiry) off |
 | `cleaned_at` | When an operator asked for this trade's messages to go, `null` if nobody did |
+| `expiry_enabled` | Whether closed messages are being collapsed at the moment. While `false`, `expires_at` is on hold |
 | `chats[].telegram_state` | What that chat's message is: `NOT_SENT`, `ON_TELEGRAM`, `UNCONFIRMED`, `GONE`, or the two collapsed states `EXPIRED` (the nightly job) and `CLEANED` (a clean run) |
 | `chats[].link` | `t.me` link that opens the message itself. `null` when Telegram publishes no link to the chat (a conversation with the bot) or nothing was posted there |
+| `chats[].collapsed_at` | When the broker cut that chat's message down to its one line, `null` while it is not collapsed |
 
 | Status | When |
 | --- | --- |
@@ -781,6 +808,18 @@ The trade itself is not scoped to the caller's account, because a broadcast is n
 | `503` | The trade could not be looked up |
 
 ---
+
+## `/admin/worker-keys`
+
+The NATS login of each worker ([docs/nats.md](nats.md#worker-keys)). All of them require the `X-API-KEY` header. `strategies` is `null` for every strategy and `[]` for none.
+
+| Request | Body | Answer |
+| --- | --- | --- |
+| `GET /admin/worker-keys` | | `in_force` (false while NATS runs on the shared token) and `workers`: name, `key_last4`, strategies, account, `status` (`online`, `offline`, `unactivated`, `unknown`), `connections`, `open_strategies` (one entry per open position), `unfollowed_strategies` (those among them it gets no exits for, because its key did not allow the strategy) |
+| `POST /admin/worker-keys/match` | `{"selector": "tung"}`: a name, a key, its last 4 characters or `all` | The same, matching workers only |
+| `POST /admin/worker-keys` | `{"name": "tung", "strategies": ["MT5_GOLD_M5_V1"]}`, both required | `201` with `key` and `nats_url`. **The only response that carries the key.** `409` name in use, `422` name or strategy not acceptable, `503` NATS did not take it and nothing was issued |
+| `PUT /admin/worker-keys/{name}/strategies` | `{"strategies": []}` | The worker. `422` when there is none by that name |
+| `POST /admin/worker-keys/revoke` | `{"ids": ["<uuid>"]}` | `names`, and `disconnected`: false when NATS has not cut them off yet, which the broker keeps retrying |
 
 ## POST `/admin/flat`
 

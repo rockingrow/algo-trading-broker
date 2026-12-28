@@ -1,7 +1,11 @@
 {
   "action": "WORKER_CONNECTED_ACK",
   "account_id": "FOREX-MT5-12345678",
-  "timestamp": "2026-06-30T00:00:00+00:00",
+  "timestamp": "2026-06-30T00:00:00Z",
+  "strategies": [
+    "MT5_GOLD_M5_V1",
+    "MT5_MULTI_M5_V1"
+  ],
   "strategy_magic_map": {
     "MT5_GOLD_M5_V1": 20260409,
     "MT5_MULTI_M5_V1": 20260708
@@ -9,8 +13,8 @@
   "retry_signals": [
     {
       "signal_id": "sig_123456789_long",
-      "signal_uxid": "9f2c4b7e18a3d605",
-      "timestamp": "2026-06-29T23:59:30+00:00",
+      "signal_uxid": "9F2C4B7E18A3D605",
+      "timestamp": "2026-06-29T23:59:30Z",
       "strategy": "MT5_GOLD_M5_V1",
       "action": "LONG",
       "symbol": "XAUUSD",
@@ -19,13 +23,22 @@
       "sl": 2340.0,
       "tp1": 2370.0,
       "tp2": 2390.0,
+      "tp": null,
+      "tp1_percent": null,
+      "move_sl_to_be": null,
+      "is_running": true,
       "risk_percent": 1.0,
-      "use_equity_sizing": true
+      "risk_levels": null,
+      "use_equity_sizing": true,
+      "is_scale_position": null,
+      "scale_strategy": null,
+      "scaling": null
     }
   ],
   "settings": {
     "signal_blocked": false,
-    "max_open_orders": 5
+    "max_open_orders": 5,
+    "risk_level": 0
   },
   "crypto_leverage_init": null
 }

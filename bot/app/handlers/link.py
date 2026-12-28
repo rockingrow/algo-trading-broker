@@ -1,10 +1,14 @@
 """
 app/handlers/link.py — FSM step: receive the UUID and link the account.
+
+The code opens the account to whoever sends it and stays valid after use, so it
+is only asked for and accepted in a private chat.
 """
 
 from __future__ import annotations
 
 from aiogram import F, Router
+from aiogram.enums import ChatType
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
@@ -24,7 +28,18 @@ async def start_link_flow(
 ) -> None:
   """Enter the "waiting for UUID token" FSM state, with wording that differs
   for a first-time linker vs. someone adding another account. Shared by
-  ``start.py``'s onboarding path and ``/link`` below."""
+  ``start.py``'s onboarding path and ``/link`` below. In a group it only sends
+  the user to a private chat."""
+  if message.chat.type != ChatType.PRIVATE:
+    # /start only prompts somebody who has no account yet.
+    command = "/link" if already_linked else "/start"
+    await message.answer(
+      f"{emojis.WARNING} Accounts are linked in a private chat: everyone here "
+      "could read your code and use it. Open a chat with me and send "
+      f"{command} there.\n\n"
+      "<i>If you already posted a code here, ask your admin for a new one.</i>"
+    )
+    return
   await state.set_state(LinkAccount.waiting_for_token)
   if already_linked:
     await message.answer(
@@ -96,7 +111,11 @@ async def apply_link_token(
 
 
 # Only treat non-command text as a candidate token while onboarding.
-@router.message(LinkAccount.waiting_for_token, F.text & ~F.text.startswith("/"))
+@router.message(
+  F.chat.type == ChatType.PRIVATE,
+  LinkAccount.waiting_for_token,
+  F.text & ~F.text.startswith("/"),
+)
 async def receive_token(
   message: Message, state: FSMContext, broker: BrokerClientUser, menu: CommandMenu
 ) -> None:

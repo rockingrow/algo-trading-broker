@@ -20,6 +20,36 @@ in the `accounts` table (e.g. `123456`, used on `ADMIN`/`TRADE`) and the
 **worker id** `<market>-<gateway>-<account_id>` (e.g. `CRYPTO-BINANCE-7654321`,
 used on `SYSTEM`).
 
+**Two sets of subjects.** The ones below are for workers on the shared token. A
+worker with a login of its own (the broker runs with `NATS_USER=broker`)
+exchanges the same payloads on subjects that carry its login, and may use no
+others:
+
+| Shared token | Own login |
+| ------------ | --------- |
+| `{strategy}` | `WORKER.<login>.SIGNAL` |
+| `ADMIN.<market>.<gateway>.<account_id>` | `WORKER.<login>.ADMIN` |
+| `SYSTEM`, broker → worker | `WORKER.<login>.SYSTEM` |
+| `SYSTEM`, worker → broker | `WORKER_CONNECTED.<login>` |
+| `TRADE` | `TRADE.<login>` |
+| `ADMIN` | `ADMIN` |
+
+Its strategies are chosen on the broker, not by what it subscribes to or
+announces. See [docs/nats.md](../../docs/nats.md#worker-keys).
+
+**These files are shared, byte for byte.** `algo-trading-worker/examples/nats/`
+holds the same `entry`, `close`, `admin`, `system` and `trade` files, and
+`quant-trading-engine/examples/algo-trading-broker/` the same `chart_*` and drill
+files. Each one is written exactly as its sender's model sends it, `null` fields
+included. Change one here and copy it there; `tests/test_message_contracts.py`
+checks this side, and compares the copies when it is told where they are:
+
+```bash
+ALGO_TRADING_WORKER_DIR=../algo-trading-worker \
+QUANT_TRADING_ENGINE_DIR=../quant-trading-engine \
+  uv run pytest tests/test_message_contracts.py -q
+```
+
 ---
 
 # Broker → Worker
@@ -36,8 +66,15 @@ only to the strategies it handles, so it never sees another strategy's traffic.
   optional `sl` / `tp1` / `tp2` / `tp` / `risk_percent` risk levels and the
   optional `use_equity_sizing` flag (size off account equity instead of
   balance). A **scale-in**
-  additionally sets `is_scale_position: true`, `scale_strategy`, and a `scaling`
-  block (`tp` / `sl` / `quantity`) describing the add.
+  additionally sets `is_scale_position: true`, `scale_strategy`, and a
+  `scaling` block of **multipliers** (`tp` / `sl` / `quantity`, `0.5` = half).
+  The sender has already applied them: the payload's own levels and quantity are
+  final, and a worker re-applies only `scaling.quantity`, when it sizes the entry
+  itself.
+- **`risk_levels`** (entries only, else `null`) is the same trade at other
+  risks, keyed `"1"` to `"5"`: `price`, `quantity`, `sl`, `tp1` / `tp2` / `tp` and
+  `risk_percent`. The top-level fields stay the book's default. A worker takes the
+  level its account's `settings.risk_level` names. `entry.long.tp.json` has all five.
 - **The FLAT directive** is a lighter payload carrying only `signal_id`,
   `signal_uxid`, `strategy`, `timestamp`, `action`, `symbol` — no
   price/quantity, because it means "close everything on this strategy".
@@ -123,8 +160,9 @@ travels inside one `WORKER_CONNECTED_ACK`:
   handler and de-duplicate by `signal_id`. Always present; `[]` means nothing
   to replay.
 - `settings` — the worker's own `accounts.settings` blob: what its owner set
-  from the bot — `signal_blocked` (`/prevent` → `true`, `/allow` → `false`) and
-  `max_open_orders` (`/maxorders`). Always present and always complete — an
+  from the bot — `signal_blocked` (`/prevent` → `true`, `/allow` → `false`),
+  `max_open_orders` (`/maxorders`) and `risk_level` (`/risk`, `0` = default,
+  never `null`). Always present and always complete — an
   account that has never run a command gets the defaults — so a worker
   connecting after a restart, or reconnecting after being offline, honours what
   was set while it was away instead of coming up unblocked. The
@@ -139,6 +177,8 @@ travels inside one `WORKER_CONNECTED_ACK`:
   default exists. It is also what the worker enforces instead of its own
   `MAX_OPEN_ORDERS` env var, which no longer exists: a worker falls back to its
   built-in default of `5` only if the broker sends no value at all.
+- `strategies` — the strategies the broker sends this worker: `null` for all,
+  `[]` for none.
 - `crypto_leverage_init` — allowed `symbols` + `default_leverage`, **only** for
   a crypto worker; `null` for every other market.
 
@@ -147,7 +187,8 @@ travels inside one `WORKER_CONNECTED_ACK`:
 | `WORKER_CONNECTED_ACK` | reply inbox (or `SYSTEM` for a fire-and-forget worker) | Handshake accepted; carries the worker's whole initial configuration | forex: [`system.worker_connected_ack.json`](system.worker_connected_ack.json) — crypto: [`system.worker_connected_ack.crypto.json`](system.worker_connected_ack.crypto.json) |
 | `WORKER_CONNECTED_ERROR` | reply inbox | Handshake received but the broker could not build the initial config (carries `reason`). Sent *instead of* the ACK, never after it | [`system.worker_connected_error.json`](system.worker_connected_error.json) |
 | `CRYPTO_LEVERAGE_INIT` | `SYSTEM` | Push allowed crypto `symbols` + `default_leverage` to workers that are **already connected**, after an admin changes the setting. A worker's connect-time copy rides inside the ACK instead | [`system.crypto_leverage_init.json`](system.crypto_leverage_init.json) |
-| `WORKER_SETTINGS_UPDATE` | `SYSTEM` | Push the account's resolved `settings` block to a worker that is **already connected**, after its owner changes a value from the bot (`/maxorders`) or an admin changes the broker-wide default. Same block, same values and same worker-side code path as the ACK's, so the two can never disagree. A worker that was offline for the change picks it up in its next handshake | [`system.worker_settings_update.json`](system.worker_settings_update.json) |
+| `WORKER_SETTINGS_UPDATE` | `SYSTEM` | Push the account's resolved `settings` block to a worker that is **already connected**, after its owner changes a value from the bot (`/maxorders`, `/risk`) or an admin changes the broker-wide default. Same block, same values and same worker-side code path as the ACK's, so the two can never disagree. A worker that was offline for the change picks it up in its next handshake | [`system.worker_settings_update.json`](system.worker_settings_update.json) |
+| `WORKER_STRATEGIES_UPDATE` | `WORKER.<login>.SYSTEM` | The operator changed which strategies a **connected** worker is sent. Carries the magic numbers it needs, those of strategies it still holds a position on included | [`system.worker_strategies_update.json`](system.worker_strategies_update.json) |
 
 ---
 
@@ -170,18 +211,24 @@ echoes back the id the worker was given on the SIGNAL payload, which ties the
 event to the originating signal — and, through that signal's `signal_uxid`, to
 the broadcast message the broker renders for the trade.
 
+What the events carry is worth knowing before reading them: `volume` is always the
+entry's, also after a partial close. `sl` / `tp1` / `tp2` / `tp`, `risk_percent` and
+`signal_id` come from the last signal that acted on the position, so they are `null`
+or the close's own once a close signal arrived, and still the entry's after a close
+by the platform or an `ADMIN` `FLAT`. Times are UTC, written without an offset.
+
 `status` is the **worker** position status; the broker maps it onto its own
 trade lifecycle state via `broker/domain/trade_status.py` (shown in the last
-column). A `REJECTED` event carries a `reject_reason` explaining why the worker
-refused the SIGNAL — e.g. its MAX ORDER limit was hit, or it already holds an
-open position for that symbol/strategy so the broker's new SIGNAL cannot be
-taken.
+column). A `REJECTED` event says in `comment` why the worker refused the SIGNAL —
+e.g. its MAX ORDER limit was hit, or it already holds an open position for that
+symbol/strategy so the broker's new SIGNAL cannot be taken. The broker also accepts
+a `reject_reason`, which `algo-trading-worker` does not send.
 
 | `event` | `status` | → Broker trade status | Example |
 | ------- | -------- | --------------------- | ------- |
 | `CREATED` | `OPENED` | `OPENED` | [`trade.created.opened.json`](trade.created.opened.json) |
-| `CREATED` | `REJECTED` | `REJECTED` (MAX ORDER limit, has `reject_reason`) | [`trade.created.rejected.json`](trade.created.rejected.json) |
-| `CREATED` | `REJECTED` | `REJECTED` (open position exists, has `reject_reason`) | [`trade.created.rejected.open_position.json`](trade.created.rejected.open_position.json) |
+| `CREATED` | `REJECTED` | `REJECTED` (MAX ORDER limit, reason in `comment`) | [`trade.created.rejected.json`](trade.created.rejected.json) |
+| `CREATED` | `REJECTED` | `REJECTED` (open position exists, reason in `comment`) | [`trade.created.rejected.open_position.json`](trade.created.rejected.open_position.json) |
 | `UPDATED` | `TP1` | `PARTIALLY_CLOSED` | [`trade.updated.tp1.json`](trade.updated.tp1.json) |
 | `UPDATED` | `TP2` | `CLOSED` | [`trade.updated.tp2.json`](trade.updated.tp2.json) |
 | `UPDATED` | `TP` | `CLOSED` | [`trade.updated.tp.json`](trade.updated.tp.json) |

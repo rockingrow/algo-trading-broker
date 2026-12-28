@@ -44,6 +44,10 @@ CALLBACK_EXIT = "tc:x"  # ask for confirmation
 CALLBACK_EXIT_CONFIRM = "tc:xy"  # publish the close
 CALLBACK_EXIT_CANCEL = "tc:xn"  # back to the normal card
 
+# Replaces the whole card in a chat that may no longer see the trade. The same
+# words the bot answers a tap on such a card with.
+CARD_UNAVAILABLE_TEXT = "This trade is no longer available."
+
 # Statuses where the trade is over: the card freezes and loses its buttons.
 TERMINAL_STATUSES = frozenset(
   {TradeStatusEnum.CLOSED, TradeStatusEnum.FLAT, TradeStatusEnum.REJECTED}

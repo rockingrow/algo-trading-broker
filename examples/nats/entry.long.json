@@ -1,6 +1,6 @@
 {
   "signal_id": "sig_123456789_long",
-  "signal_uxid": "9f2c4b7e18a3d605",
+  "signal_uxid": "9F2C4B7E18A3D605",
   "timestamp": "2026-04-18T21:55:00Z",
   "strategy": "MT5_GOLD_M5_V1",
   "action": "LONG",
@@ -10,6 +10,14 @@
   "sl": 2340.0,
   "tp1": 2370.0,
   "tp2": 2390.0,
+  "tp": null,
+  "tp1_percent": 50.0,
+  "move_sl_to_be": true,
+  "is_running": true,
   "risk_percent": 1.0,
-  "use_equity_sizing": true
+  "risk_levels": null,
+  "use_equity_sizing": true,
+  "is_scale_position": null,
+  "scale_strategy": null,
+  "scaling": null
 }

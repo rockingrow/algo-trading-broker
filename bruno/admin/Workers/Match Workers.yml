@@ -1,0 +1,21 @@
+info:
+  name: Match Workers
+  type: http
+  seq: 2
+
+http:
+  method: POST
+  url: "{{url}}/admin/worker-keys/match"
+  body:
+    type: json
+    data: |-
+      {
+        "selector": "tung"
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

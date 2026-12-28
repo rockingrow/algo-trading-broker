@@ -27,6 +27,13 @@ class AdminLinkAccount(StatesGroup):
   waiting_for_telegram_id = State()
 
 
+class AdminWorkerStrategies(StatesGroup):
+  """Admin flow: type the strategies of a new or an existing worker, or tap
+  "All" / "None"."""
+
+  waiting_for_strategies = State()
+
+
 class SetStrategyMagicMap(StatesGroup):
   """Admin flow: type the strategy → magic-number map as a JSON object."""
 

@@ -23,24 +23,33 @@ There are three entry points, all built on the same fan-out helper:
 * ``handle_enqueued`` — called by ``SignalWorker``, the JetStream consumer
   defined below. Runs the block gate, persists the row (``status=QUEUED``,
   ``attempts=SIGNAL_MAX_ATTEMPTS``) and delegates to ``_fanout``. First
-  attempt on a signal. The row is keyed by the JetStream message's identity
-  (``delivery_key``), so a *redelivery* of a message whose ack was lost finds
-  the row it already wrote instead of minting a second ``signal_id``.
+  attempt on a signal. The block stops entries only: an exit is sent once by
+  its producer, and the position it closes is still open. The row is keyed by
+  the JetStream message's identity (``delivery_key``), so a *redelivery* of a
+  message whose ack was lost finds the row it already wrote instead of minting
+  a second ``signal_id``.
 
 * ``retry_signal`` — called by the retry job. Loads the row (already
   persisted), rebuilds the payload from ``row.raw`` and delegates to
-  ``_fanout``. Second / third attempt on the same row.
+  ``_fanout``. Second / third attempt on the same row. An entry passes the
+  block, closed-cycle and age gates again first (``_retry_refusal``); an exit
+  is always sent.
+
+Whichever way an entry comes by, the exits its strategy is still owed go out
+before it (``_send_owed_exits``).
 
 ``_fanout`` publishes on the strategy subject and hands the signal to the
 broadcaster, which folds it into the one Telegram message that represents its
 signal cycle (see ``broker/services/broadcast_service.py``). Its two halves are
 recorded separately, because only one of them can be taken back: the row is
-flipped to ``PUBLISHED`` as soon as the workers have the signal, and
+flipped to ``PUBLISHED`` as soon as the NATS server has the signal, and
 ``broadcast_at`` is stamped once the cycle write lands. A publish failure
 decrements the row's ``attempts`` (and turns it into ``FAILED`` when it hits
 zero) so the retry job knows whether to pick it up again; a cycle-write failure
 spends no attempt and is resumed by a redelivery, which retries that write
-alone.
+alone. The halves do not wait for each other either: the subscribers' message is
+written on the first attempt even when the publish failed, because the broker
+also runs as a signal channel with no worker at all.
 
 The service depends only on abstractions (``SignalRepository``,
 ``SettingRepository``, ``SignalPublisher``, ``Notifier``, ``SignalBroadcaster``)
@@ -70,13 +79,14 @@ import json
 import secrets
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from pydantic import ValidationError
 
 from broker.constants import SIGNAL_BLOCKED
 from broker.helpers.message_formatter import (
-  format_blocked_message,
+  format_abandoned_entry_message,
   format_rejected_signal_message,
 )
 from broker.helpers.signal_helper import (
@@ -86,6 +96,7 @@ from broker.helpers.signal_helper import (
   payload_idempotency_key,
   signal_age_seconds,
 )
+from broker.helpers.timezone_helper import to_utc
 from broker.interfaces import (
   Notifier,
   SettingRepository,
@@ -99,6 +110,7 @@ from broker.nats import (
   JETSTREAM_SIGNAL_STREAM,
   JETSTREAM_SIGNAL_SUBJECT_FILTER,
   NatsClient,
+  is_reserved_subject,
 )
 from broker.schemas.core import SignalActionEnum, SignalStatusEnum
 from broker.schemas.webhook_schema import WebhookPayload
@@ -453,6 +465,14 @@ def _attempt_number_for_notification(
   return max_attempts - attempts_before + 1
 
 
+# Why an entry is not sent while the operator's block is on.
+_BLOCKED = f"new entries are blocked ({SIGNAL_BLOCKED} is on)"
+# Why an entry is given up on once its cycle has seen an exit.
+_CYCLE_MOVED_ON = (
+  "an exit of its cycle has been handled since, so nothing would close it"
+)
+
+
 def _first_fanout_unconfirmed(row) -> bool:
   """A row whose first fan-out started but was never confirmed either way."""
   return row.status == SignalStatusEnum.QUEUED and row.last_attempt is None
@@ -519,6 +539,10 @@ class SignalProcessingService:
       if max_age_gates_webhook is not None
       else settings.signal.MAX_AGE_GATES_WEBHOOK
     )
+    # The signal worker and the retry job run side by side. Held from reading or
+    # storing a signal until it is sent, so an exit cannot slip in between the
+    # check of an entry and the entry, nor be sent once more behind it.
+    self._send_order = asyncio.Lock()
 
   # ── Enqueue path (called from the webhook route) ───────────────────
 
@@ -612,12 +636,13 @@ class SignalProcessingService:
   ) -> Dict[str, Any]:
     """First-time processing of a JetStream envelope.
 
-    Checks the block gate (blocked signals get a notification and are dropped
-    without persisting — matches the pre-JetStream 403 behaviour aside from
-    the fact TradingView already got its 202), then the rejection gates (see
-    ``_rejection_reason``, whose refusals *are* persisted, as ``REJECTED``),
-    persists the row and delegates to the fan-out. Raises on persist failure so
-    JetStream redelivers.
+    Checks the block gate, for entries only, then the rejection gates (see
+    ``_rejection_reason``), persists the row and delegates to the fan-out. What
+    either gate refuses is persisted too, as ``REJECTED``. For a blocked entry
+    that row is what gets the exits of its cycle refused as well: no worker
+    opened anything for them, and one that holds a position per symbol would
+    close another trade with them. Raises on persist failure so JetStream
+    redelivers.
 
     *source* is the envelope's ``ENVELOPE_SOURCE_KEY``, which says which path
     the alert arrived on — the one thing the payload cannot say, since every
@@ -657,18 +682,14 @@ class SignalProcessingService:
     if existing is None and delivery_key is not None and redelivered:
       existing = await self._signals.get_by_delivery_key(delivery_key)
 
-    if await self._is_blocked(payload):
-      if existing is not None and _first_fanout_unconfirmed(existing):
+    if is_entry_action(payload.position.action) and await self._is_blocked():
+      if existing is None:
+        return await self._reject(payload, reason=_BLOCKED, delivery_key=delivery_key)
+      if _first_fanout_unconfirmed(existing):
         # The interrupted first fan-out will not be resumed under a block, and
         # left QUEUED with no recorded attempt the row would sit there for good
         # — the retry job never picks such a row. Close it.
-        log.warning(
-          "Redelivered signal_id=%s dropped by the block gate — marked FAILED",
-          existing.id,
-        )
-        if not await self._signals.mark_failed(str(existing.id)):
-          raise RuntimeError("Failed to mark blocked redelivery as FAILED")
-      return {"status": "blocked"}
+        return await self._abandon_entry(str(existing.id), payload, reason=_BLOCKED)
 
     if existing is not None:
       return await self._handle_redelivery(existing, payload)
@@ -677,17 +698,18 @@ class SignalProcessingService:
     if reason is not None:
       return await self._reject(payload, reason=reason, delivery_key=delivery_key)
 
-    signal_id = await self._signals.log_signal(
-      payload, delivery_key=delivery_key, attempts=self._max_attempts
-    )
-    if not signal_id:
-      raise RuntimeError("Failed to persist signal into database")
+    async with self._send_order:
+      signal_id = await self._signals.log_signal(
+        payload, delivery_key=delivery_key, attempts=self._max_attempts
+      )
+      if not signal_id:
+        raise RuntimeError("Failed to persist signal into database")
 
-    return await self._fanout(
-      signal_id=signal_id,
-      payload=payload,
-      attempts_before=self._max_attempts,
-    )
+      return await self._fanout(
+        signal_id=signal_id,
+        payload=payload,
+        attempts_before=self._max_attempts,
+      )
 
   def _freshness_limit_applies(self, source: str | None) -> bool:
     """Whether the freshness limit is enforced for an envelope from *source*.
@@ -710,9 +732,16 @@ class SignalProcessingService:
   ) -> str | None:
     """Why this signal must not be forwarded, or ``None`` to let it through.
 
-    Two refusals, both about a signal that would command something the market
-    or the broker's own records no longer support:
+    Three refusals. The first is about where the signal would go, the others
+    about a signal that would command something the market or the broker's own
+    records no longer support:
 
+    * **A strategy named after a system subject.** The strategy is the subject
+      the fan-out publishes on, with a login that may publish anywhere, so
+      ``ADMIN`` or ``$JS.API...`` would put the producer's message where only
+      the broker may write. Holds for every action and whatever path it came
+      by: the QTE login is kept off those subjects (``config/nats/users.base.conf``)
+      and must not reach them through the broker.
     * **A stale entry.** A ``LONG``/``SHORT`` whose ``timestamp`` is further
       than ``SIGNAL_MAX_AGE_SECONDS`` from the broker's clock, in either
       direction — a future stamp is a producer whose clock is wrong, not a
@@ -736,6 +765,9 @@ class SignalProcessingService:
     message goes back to JetStream and is retried, because reading "could not
     look" as "the entry is fine" is how an orphan close reaches a worker.
     """
+    if is_reserved_subject(payload.strategy):
+      return "its strategy has the name of a system subject"
+
     action = payload.position.action
     if is_entry_action(action):
       if not self._freshness_limit_applies(source):
@@ -819,16 +851,21 @@ class SignalProcessingService:
     """
     signal_id = str(row.id)
     if _first_fanout_unconfirmed(row):
-      log.warning(
-        "Signal_id=%s was never confirmed published — fanning out "
-        "again under the same signal_id",
-        signal_id,
-      )
-      return await self._fanout(
-        signal_id=signal_id,
-        payload=payload,
-        attempts_before=row.attempts,
-      )
+      async with self._send_order:
+        if is_entry_action(payload.position.action) and await self._cycle_moved_on(
+          row, payload
+        ):
+          return await self._abandon_entry(signal_id, payload, reason=_CYCLE_MOVED_ON)
+        log.warning(
+          "Signal_id=%s was never confirmed published — fanning out "
+          "again under the same signal_id",
+          signal_id,
+        )
+        return await self._fanout(
+          signal_id=signal_id,
+          payload=payload,
+          attempts_before=row.attempts,
+        )
     if _broadcast_record_owed(row):
       # The workers have this signal; only the cycle write is missing, and
       # that is all this delivery retries. Publishing again would be the one
@@ -856,10 +893,19 @@ class SignalProcessingService:
     """Second / third attempt on an already-persisted QUEUED signal.
 
     Loads the row, rebuilds the ``WebhookPayload`` from ``row.raw`` and calls
-    the same fan-out helper the first attempt uses — the only difference is
-    the ``attempts_before`` value, which drives the ``Attempt: N`` line on
-    the Telegram notification and the failure decrement.
+    the same fan-out helper the first attempt uses, with the ``attempts_before``
+    value that drives the failure decrement.
+
+    An **entry** has to pass the gates again first, because the time between two
+    attempts is time in which the operator can block signals, the trade can end
+    and the price can move. An **exit** is not gated: whatever happened since,
+    the position it closes may still be open.
     """
+    async with self._send_order:
+      # Read under the lock: an entry may just have sent this exit ahead of it.
+      return await self._retry(signal_id)
+
+  async def _retry(self, signal_id: str) -> Dict[str, Any]:
     row = await self._signals.get_by_id(signal_id)
     if row is None:
       return {"status": "not_found"}
@@ -880,11 +926,77 @@ class SignalProcessingService:
       await self._signals.record_attempt_failure(signal_id)
       return {"status": "invalid", "signal_id": signal_id}
 
+    broadcast_owed = row.broadcast_at is None
+    if not is_entry_action(payload.position.action):
+      return await self._fanout(
+        signal_id=signal_id,
+        payload=payload,
+        attempts_before=row.attempts,
+        broadcast_owed=broadcast_owed,
+      )
+
+    if await self._is_blocked():
+      return await self._abandon_entry(signal_id, payload, reason=_BLOCKED)
+    reason = await self._retry_refusal(row, payload)
+    if reason is not None:
+      return await self._abandon_entry(signal_id, payload, reason=reason)
     return await self._fanout(
       signal_id=signal_id,
       payload=payload,
       attempts_before=row.attempts,
+      broadcast_owed=broadcast_owed,
     )
+
+  async def _cycle_moved_on(self, row, payload: WebhookPayload) -> bool:
+    """Whether an exit of this entry's trade was taken on after the entry."""
+    return await self._signals.cycle_exited_since(
+      strategy=payload.strategy,
+      signal_uxid=payload.signal_uxid,
+      symbol=payload.symbol,
+      since=row.createdAt,
+    )
+
+  async def _retry_refusal(self, row, payload: WebhookPayload) -> str | None:
+    """Why a stored entry must not be sent again, or ``None`` to send it.
+
+    The age runs from the producer's ``timestamp`` when that was current on
+    arrival, and from the moment the broker stored the entry otherwise. The row
+    does not say which path the signal came by, and a webhook template may stamp
+    the bar's open time (see ``_freshness_limit_applies``): measured from that,
+    no such entry could ever be retried.
+    """
+    if await self._cycle_moved_on(row, payload):
+      return _CYCLE_MOVED_ON
+    if self._max_age_seconds <= 0:
+      return None
+    received_at = to_utc(row.createdAt)
+    age = (datetime.now(timezone.utc) - received_at).total_seconds()
+    if abs(signal_age_seconds(payload, received_at)) <= self._max_age_seconds:
+      age = max(age, signal_age_seconds(payload))
+    if age <= self._max_age_seconds:
+      return None
+    return f"it is {age:.1f}s old, past the {self._max_age_seconds:g}s limit"
+
+  async def _abandon_entry(
+    self, signal_id: str, payload: WebhookPayload, *, reason: str
+  ) -> Dict[str, Any]:
+    """Give up on an entry whose earlier attempt was never confirmed.
+
+    ``FAILED`` and not ``REJECTED``: a publish that timed out may have reached a
+    worker all the same, and the exits of a cycle whose entry is ``REJECTED``
+    are refused (``cycle_entry_was_rejected``) — which would leave that worker
+    holding a position nobody closes.
+    """
+    log.warning("Entry signal_id=%s not sent again: %s", signal_id, reason)
+    if not await self._signals.mark_failed(signal_id):
+      raise RuntimeError(f"Failed to mark abandoned entry {signal_id} FAILED")
+    try:
+      await self._notifier.send_message(
+        format_abandoned_entry_message(payload, reason=reason)
+      )
+    except Exception as exc:
+      log.warning("Abandoned-entry notification failed: %s", exc)
+    return {"status": "abandoned", "signal_id": signal_id}
 
   # ── Shared fan-out ─────────────────────────────────────────────────
 
@@ -894,13 +1006,19 @@ class SignalProcessingService:
     signal_id: str,
     payload: WebhookPayload,
     attempts_before: int,
+    broadcast_owed: bool = True,
   ) -> Dict[str, Any]:
-    """Publish to workers and notify; record success or attempt failure."""
+    """Publish to workers and notify; record success or attempt failure.
+
+    Called with ``_send_order`` held.
+
+    *broadcast_owed* is ``False`` on a retry whose first attempt already wrote
+    the signal onto its Telegram cycle.
+    """
     try:
-      if payload.position.action == SignalActionEnum.FLAT:
-        await self._publish_flat(payload, signal_id)
-      else:
-        await self._publish_signal(payload, signal_id)
+      if is_entry_action(payload.position.action):
+        await self._send_owed_exits(payload.strategy)
+      await self._publish(payload, signal_id)
     except SignalParseError as exc:
       # Deterministic: the same payload fails the same way on every attempt,
       # so give up now rather than spend the remaining retries on it.
@@ -923,6 +1041,18 @@ class SignalProcessingService:
         raise RuntimeError(
           f"Fan-out failed and the attempt could not be recorded: {signal_id}"
         ) from exc
+      if broadcast_owed:
+        try:
+          await self._broadcast(
+            payload, attempts_before=attempts_before, signal_id=signal_id
+          )
+        except Exception as broadcast_exc:
+          # Still owed, so the next attempt writes it.
+          log.exception(
+            "Broadcast of unpublished signal_id=%s failed: %s",
+            signal_id,
+            broadcast_exc,
+          )
       return {
         "status": "retry_scheduled",
         "signal_id": signal_id,
@@ -953,13 +1083,50 @@ class SignalProcessingService:
     # (the retry job skips it), so it goes back to JetStream instead.
     if not await self._signals.mark_published(signal_id):
       raise RuntimeError(f"Signal {signal_id} was published but not recorded")
-    await self._broadcast(payload, attempts_before=attempts_before, signal_id=signal_id)
+    if broadcast_owed:
+      await self._broadcast(
+        payload, attempts_before=attempts_before, signal_id=signal_id
+      )
 
     return {
       "status": "accepted",
       "signal_id": signal_id,
       "timestamp": payload.timestamp.isoformat(),
     }
+
+  async def _send_owed_exits(self, strategy: str) -> None:
+    """Send the exits of *strategy* whose publish failed, before an entry goes.
+
+    A worker that holds one position per symbol closes by strategy and symbol,
+    not by trade cycle: an exit that arrives behind the next entry closes the
+    position that entry has just opened.
+
+    Raises when one cannot be sent, which holds the entry back. That costs the
+    exit none of its attempts, or a burst of entries would use them up; the
+    retry job keeps counting, and an exit it has given up on is not owed any
+    more, so an entry is never held for good.
+    """
+    for row in await self._signals.list_owed_exits(strategy):
+      signal_id = str(row.id)
+      try:
+        payload = payload_from_stored(row.raw)
+        await self._publish(payload, signal_id)
+      except (SignalParseError, ValidationError) as exc:
+        # It can never be sent, so there is nothing to wait for. The retry job
+        # comes to the same result and closes the row.
+        log.warning("Owed exit signal_id=%s cannot be sent: %s", signal_id, exc)
+        continue
+      if not await self._signals.mark_published(signal_id):
+        raise RuntimeError(f"Exit {signal_id} was published but not recorded")
+      log.info("Owed exit signal_id=%s sent ahead of a new entry", signal_id)
+      if row.broadcast_at is None:
+        try:
+          await self._broadcast(
+            payload, attempts_before=row.attempts, signal_id=signal_id
+          )
+        except Exception as exc:
+          # Its own line only; the entry does not wait for that.
+          log.exception("Broadcast of owed exit %s failed: %s", signal_id, exc)
 
   # ── Steps ──────────────────────────────────────────────────────────
 
@@ -974,19 +1141,19 @@ class SignalProcessingService:
       log.warning("Invalid token received in webhook payload")
       raise SignalError(401, "Invalid token received in webhook payload")
 
-  async def _is_blocked(self, payload: WebhookPayload) -> bool:
+  async def _is_blocked(self) -> bool:
+    """Whether the operator has stopped new entries. Never asked for an exit."""
     # ``get_strict`` raises on a failed read instead of answering "not set":
     # the gate fails closed, the handler NAKs, and JetStream redelivers once
     # the database answers again — rather than a block an operator switched
     # on being skipped because one read timed out.
-    if await self._settings.get_strict(SIGNAL_BLOCKED) != "1":
-      return False
-    log.warning("Signal blocked: %s is enabled", SIGNAL_BLOCKED)
-    try:
-      await self._notifier.send_message(format_blocked_message(payload))
-    except Exception as exc:
-      log.warning("Blocked-signal notification failed: %s", exc)
-    return True
+    return await self._settings.get_strict(SIGNAL_BLOCKED) == "1"
+
+  async def _publish(self, payload: WebhookPayload, signal_id: str) -> None:
+    if payload.position.action == SignalActionEnum.FLAT:
+      await self._publish_flat(payload, signal_id)
+    else:
+      await self._publish_signal(payload, signal_id)
 
   async def _publish_flat(self, payload: WebhookPayload, signal_id: str) -> None:
     """Publish the FLAT directive with both ids, like a full TradingSignal:
