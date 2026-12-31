@@ -141,7 +141,8 @@ def test_format_trades_shows_signed_pnl_when_balance_pair_present():
         "status": "CLOSED",
         "price": 100.0,
         "quantity": 1.0,
-        "account_balance": 1010.0,
+        "realized_pnl": 10.0,
+        "account_balance": 210.01,
         "account_balance_init": 1000.0,
         "updatedAt": "2026-01-01T00:00:00Z",
       },
@@ -151,7 +152,8 @@ def test_format_trades_shows_signed_pnl_when_balance_pair_present():
         "status": "CLOSED",
         "price": 100.0,
         "quantity": 1.0,
-        "account_balance": 950.0,
+        "realized_pnl": -50.0,
+        "account_balance": 210.01,
         "account_balance_init": 1000.0,
         "updatedAt": "2026-01-01T00:00:00Z",
       },
@@ -172,7 +174,7 @@ def test_format_trades_shows_signed_pnl_when_balance_pair_present():
   # A gain is signed so a scanning eye can pick winners from losers.
   assert "+10.00" in out
   assert "-50.00" in out
-  # No initial balance means PnL is unknown — never zero, which would read wrong.
+  # No reported result means PnL is unknown — never zero, which would read wrong.
   assert "—" in out
 
 

@@ -151,14 +151,6 @@ def _last_action_block(trade: Trade, status: TradeStatusEnum) -> list[str]:
   ]
 
 
-def _pnl(trade: Trade) -> float | None:
-  """Realised PnL against the balance recorded when the trade opened, or None
-  when either side of the subtraction is unknown."""
-  if trade.account_balance is None or trade.account_balance_init is None:
-    return None
-  return float(trade.account_balance) - float(trade.account_balance_init)
-
-
 def format_trade_card(
   trade: Trade,
   *,
@@ -171,7 +163,7 @@ def format_trade_card(
   "Actions:" section for whatever moved the trade since it opened.
 
   The summary view carries what an owner glances at — direction, status,
-  price, size, the stop/target levels and the running PnL. ``detailed=True``
+  price, size, the stop/target levels and the realized PnL on close. ``detailed=True``
   adds the bookkeeping an owner only wants on request: which strategy and
   account it came from, the broker's reference id, leverage and the worker's
   own comment or reject reason.
@@ -209,10 +201,18 @@ def format_trade_card(
 
   if trade.account_balance is not None:
     lines.append(f"Balance: <b>{format_number(trade.account_balance)}</b>")
-  pnl = _pnl(trade)
-  if pnl is not None:
-    sign = "+" if pnl >= 0 else ""
-    lines.append(f"PnL: <b>{sign}{pnl:.2f}</b>")
+  if status in {TradeStatusEnum.CLOSED, TradeStatusEnum.FLAT}:
+    realized = trade.realized_pnl
+    amount = "N/A" if realized is None else f"{float(realized):+.2f}"
+    lines.append(f"PnL: <b>{amount}</b>")
+    reason = trade.exit_reason
+    if reason:
+      label = (
+        "Strong bearish 6h candle (H6_RED_CANDLE)"
+        if reason == "H6_RED_CANDLE"
+        else reason
+      )
+      lines.append(f"Exit reason: {_esc(label)}")
 
   if detailed:
     lines.append("")
@@ -229,7 +229,9 @@ def format_trade_card(
       lines.append(f"Comment: {_esc(trade.comment)}")
     if trade.reject_reason:
       lines.append(f"Reject reason: <b>{_esc(trade.reject_reason)}</b>")
-    lines.append(f"Opened: {format_notification_time(trade.createdAt, timezone_offset)}")
+    lines.append(
+      f"Opened: {format_notification_time(trade.createdAt, timezone_offset)}"
+    )
 
   lines.append(f"Updated: {format_notification_time(trade.updatedAt, timezone_offset)}")
   lines.extend(_last_action_block(trade, status))
@@ -263,4 +265,8 @@ def trade_card_keyboard(
     if detailed
     else _button(f"{em.DETAIL} Detail", CALLBACK_DETAIL, trade.id)
   )
-  return {"inline_keyboard": [[toggle, _button(f"{_CLOSE_ICON} Close", CALLBACK_EXIT, trade.id)]]}
+  return {
+    "inline_keyboard": [
+      [toggle, _button(f"{_CLOSE_ICON} Close", CALLBACK_EXIT, trade.id)]
+    ]
+  }

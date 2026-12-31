@@ -30,6 +30,7 @@ class SignalPublisher(Protocol):
     timestamp: datetime,
     strategy: str,
     signal_uxid: str | None = None,
+    exit_reason: str | None = None,
   ) -> None: ...
 
   async def publish_admin_signal(self, **kwargs) -> None: ...

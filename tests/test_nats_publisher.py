@@ -106,6 +106,7 @@ async def test_publish_flat_payload_shape():
   # signal_uxid names the trade cycle being closed.
   assert body == {
     "signal_id": "sig-flat-1",
+    "exit_reason": None,
     "signal_uxid": "9f2c4b7e18a3d605",
     "strategy": "strat-x",
     "timestamp": ts.isoformat(),

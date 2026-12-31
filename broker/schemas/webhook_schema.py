@@ -166,6 +166,7 @@ class WebhookPayload(BaseModel):
   # trade. Generated per payload when TradingView omits it, which degrades to
   # the old behaviour: one message per signal.
   signal_uxid: str = Field(default_factory=new_uxid)
+  exit_reason: str | None = None
   position: PositionSchema
   indicators: Optional[IndicatorsSchema] = None
   inputs: Optional[InputsSchema] = None

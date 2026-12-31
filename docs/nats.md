@@ -100,6 +100,13 @@ If NATS does not come up, `docker logs algo_trading_broker_nats` names the missi
 
 ## `TRADE` events
 
+A worker can return the optional `exit_reason` from a trading signal
+alongside its execution status. QTE reports early strategy exits as `R_SL` with
+the trigger reason, such as `H6_RED_CANDLE`, even on a profitable position. The optional numeric `realized_pnl` is the position
+total in account currency, including partial exits and costs. Zero means
+break-even. Missing or null means unknown. Balance snapshots remain
+account-wide and must never be subtracted to estimate position results.
+
 Workers publish a `TRADE` message (a `PositionEvent`) whenever a row in their local `positions` table is inserted or updated. The broker upserts it into the `trades` table keyed by `(market, gateway, account_id, ref_id)` — not `account_id` alone, since the same bare `account_id` can exist under a different market/gateway (see [`accounts` table](database.md#accounts-table)). A blank `gateway` is read as a missing one. The worker's position status becomes a broker trade `status`:
 
 | Worker position status | Broker trade `status` | Running? |

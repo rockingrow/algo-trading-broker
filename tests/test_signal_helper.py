@@ -243,3 +243,17 @@ def test_parse_signal_carries_a_single_target_tp():
 
 def test_tp_has_the_take_profit_glyph():
   assert action_to_emoji(SignalActionEnum.TP) == em.TP
+
+
+def test_exit_reason_follows_the_exit_only():
+  payload = _payload(exit_reason="H6_RED_CANDLE")
+  assert parse_signal(payload, "entry").exit_reason is None
+  payload.position.action = SignalActionEnum.TP
+  assert parse_signal(payload, "close").exit_reason == "H6_RED_CANDLE"
+
+
+def test_exit_annotation_does_not_change_replay_identity():
+  payload = _payload(position=PositionSchema(action=SignalActionEnum.TP))
+  original = payload_idempotency_key(payload)
+  payload.exit_reason = "H6_RED_CANDLE"
+  assert payload_idempotency_key(payload) == original

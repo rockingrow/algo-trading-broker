@@ -231,6 +231,10 @@ class SqlAlchemyTradeRepository:
           )
           return row
         row.status = trade_status
+        if event.exit_reason and not is_running:
+          row.exit_reason = event.exit_reason[:128]
+        if event.realized_pnl is not None:
+          row.realized_pnl = event.realized_pnl
         row.last_action = last_action
         row.is_running = is_running
         row.price = price
@@ -263,6 +267,10 @@ class SqlAlchemyTradeRepository:
         market=market,
         gateway=event.gateway,
         account_leverage=event.account_leverage,
+        exit_reason=event.exit_reason[:128]
+        if event.exit_reason and not is_running
+        else None,
+        realized_pnl=event.realized_pnl,
         account_balance_init=event.account_balance,
         account_balance=event.account_balance,
         ref_id=event.ref_source_id,
