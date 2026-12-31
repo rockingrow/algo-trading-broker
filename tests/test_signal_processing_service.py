@@ -265,10 +265,11 @@ class FakePublisher:
     self.sent.append(signal.signal_id)
 
   async def publish_flat(
-    self, *, signal_id, signal_uxid=None, symbol, timestamp, strategy
+    self, *, signal_id, signal_uxid=None, symbol, timestamp, strategy, exit_reason=None
   ):
     if self._publish_fails:
       raise RuntimeError("worker publish failed")
+    self.flat_reason = exit_reason
     self.flats.append((signal_id, signal_uxid, symbol, timestamp, strategy))
     self.sent.append(signal_id)
 
@@ -587,8 +588,10 @@ async def test_handle_enqueued_persists_publishes_notifies_and_marks_published()
 async def test_handle_enqueued_flat_uses_publish_flat():
   service, publisher, notifier, broadcaster, signal_repo = _make_service()
   payload = _payload(action=SignalActionEnum.FLAT)
+  payload.exit_reason = "WEEKEND"
   result = await service.handle_enqueued(payload=payload)
 
+  assert publisher.flat_reason == "WEEKEND"
   assert result["status"] == "accepted"
   # signal_id identifies this directive; signal_uxid ties it back to the cycle.
   assert publisher.flats == [

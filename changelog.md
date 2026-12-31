@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Closed Telegram cards now accept late PnL and exit reason corrections without repeating unchanged edits.
+- Telegram trade cards and lists now use worker-reported net position PnL. Closed cards show the strategy exit reason when supplied. Apply Alembic revision `8df12aeb6051` before starting the broker.
+
 ## [1.4.1] - 2026-12-28
 
 ### Added

@@ -1253,6 +1253,7 @@ class NatsPublisher:
     timestamp: datetime,
     strategy: str,
     signal_uxid: str | None = None,
+    exit_reason: str | None = None,
   ) -> None:
     """Send a FLAT (close-all) directive to the workers of *strategy*.
 
@@ -1266,6 +1267,7 @@ class NatsPublisher:
       {
         "signal_id": signal_id,
         "signal_uxid": signal_uxid,
+        "exit_reason": exit_reason,
         "strategy": strategy,
         "timestamp": timestamp.isoformat(),
         "action": SignalActionEnum.FLAT.value,

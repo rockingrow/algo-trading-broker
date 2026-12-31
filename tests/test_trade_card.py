@@ -76,7 +76,9 @@ class FakeCardRepo:
   async def list_for_trade(self, trade_id, platform=None):
     return list(self._cards.values())
 
-  async def record(self, trade_id, chat_id, message_id, status, platform=None):
+  async def record(
+    self, trade_id, chat_id, message_id, status, platform=None, result_key=None
+  ):
     # Keyed on the chat, like ``uq_trade_notifications_trade_platform_chat``:
     # recording twice for one recipient updates that row, it does not add a
     # second card.
@@ -89,15 +91,18 @@ class FakeCardRepo:
       chat_id=chat_id,
       message_id=message_id,
       status=status,
+      result_key=result_key,
     )
     self._cards[card.id] = card
     return True
 
-  async def mark_status(self, card_id, status):
+  async def mark_status(self, card_id, status, result_key=None):
     card = self._cards.get(card_id)
     if card is None:
       return False
-    self._cards[card_id] = card.model_copy(update={"status": status})
+    self._cards[card_id] = card.model_copy(
+      update={"status": status, "result_key": result_key}
+    )
     return True
 
   async def delete(self, card_id):
@@ -656,7 +661,7 @@ def test_card_omits_the_actions_box_when_the_row_predates_the_column():
 def test_summary_card_has_pnl_and_hides_the_detail_block():
   body = format_trade_card(_make_trade())
   assert "BTCUSDT" in body
-  assert "+120.00" in body  # 1120 - 1000
+  assert "PnL: <b>N/A</b>" in body
   assert "[" + em.CYCLE_CLOSED + "CLOSED]" in body
   assert "Strategy" not in body
   assert "Account:" not in body
@@ -900,3 +905,49 @@ def test_split_card_still_shows_both_targets():
   body = format_trade_card(_make_trade())
   assert "TP1: <code>67000</code>" in body
   assert "TP2: <code>69000</code>" in body
+
+
+def test_closed_card_never_uses_account_delta():
+  trade = _make_trade()
+  trade.account_balance_init = 253.60
+  trade.account_balance = 210.01
+  assert "PnL: <b>N/A</b>" in format_trade_card(trade)
+  for result in (0.0, 7.08, -0.93):
+    trade.realized_pnl = result
+    assert f"PnL: <b>{result:+.2f}</b>" in format_trade_card(trade)
+
+
+def test_exit_reason_is_escaped_on_the_summary():
+  trade = _make_trade()
+  trade.exit_reason = "<manual>"
+  assert "Exit reason: &lt;manual&gt;" in format_trade_card(trade)
+
+
+async def test_closed_card_refreshes_only_when_a_visible_result_changes():
+  notifier = FakeCardNotifier()
+  repo = FakeCardRepo()
+  service = _service(targets=["111"], card_repo=repo, notifier=notifier)
+  trade = _make_trade(last_action="R_SL")
+  await _deliver(service, _event("R_SL"), trade)
+  trade.realized_pnl = 0.0
+  await _deliver(service, _event("R_SL"), trade)
+  trade.exit_reason = "H6_RED_CANDLE"
+  await _deliver(service, _event("R_SL"), trade)
+  restarted = _service(targets=["111"], card_repo=repo, notifier=notifier)
+  await _deliver(restarted, _event("R_SL"), trade)
+  assert len(notifier.sent) == 1
+  assert len(notifier.edits) == 2
+  assert "+0.00" in notifier.edits[0][2]
+  assert "H6_RED_CANDLE" in notifier.edits[1][2]
+
+
+async def test_late_result_never_reposts_an_unconfirmed_closed_card():
+  card = TradeCard(
+    id=uuid.uuid4(), chat_id="111", message_id=None, status=TradeStatusEnum.CLOSED
+  )
+  notifier = FakeCardNotifier()
+  service = _service(targets=["111"], cards=[card], notifier=notifier)
+  trade = _make_trade(last_action="TP")
+  trade.realized_pnl = 4.0
+  await _deliver(service, _event("TP"), trade)
+  assert not notifier.sent and not notifier.edits

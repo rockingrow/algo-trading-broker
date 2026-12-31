@@ -43,6 +43,7 @@ class TradeCard(BaseModel):
   # The row still exists, which is what stops the card being posted again.
   message_id: int | None
   status: TradeStatusEnum
+  result_key: str | None = None
 
   model_config = {"from_attributes": True}
 
@@ -56,6 +57,8 @@ class TradeResponse(BaseModel):
   gateway: Optional[str] = None
   account_leverage: Optional[int]
   account_balance_init: Optional[float]
+  exit_reason: Optional[str] = None
+  realized_pnl: Optional[float] = None
   account_balance: Optional[float]
   ref_id: Optional[str]
   comment: Optional[str]

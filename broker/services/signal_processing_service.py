@@ -1163,6 +1163,7 @@ class SignalProcessingService:
       signal_id=signal_id,
       signal_uxid=payload.signal_uxid,
       symbol=flat_symbol,
+      exit_reason=(payload.exit_reason or "").strip()[:128] or None,
       timestamp=payload.timestamp,
       strategy=payload.strategy,
     )

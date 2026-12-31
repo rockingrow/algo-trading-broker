@@ -28,9 +28,9 @@ same trade can never be applied out of order.
 
 Two rules keep the traffic proportional to what a human would notice:
 
-* **Only status transitions edit.** Workers re-emit TRADE events for changes a
-  card doesn't show (an SL nudge, a sync tick). ``trade_notifications.status``
-  records what the message currently displays, so those are skipped.
+* **Edit on a status transition or a corrected result.** Remember the displayed
+  PnL and reason per recipient so a late fill can repair a closed card without
+  editing it again on a duplicate delivery.
 * **Existing cards are refreshed even after unsubscribing.** The opt-in decides
   who gets a *new* card; once a card exists it must keep telling the truth, or
   a user who unsubscribes mid-trade is left with a message that says OPENED
@@ -89,6 +89,16 @@ _QUEUE_MAXSIZE = 200
 #: repeat. Kept short: one task serves every trade, and ``stop`` gives it three
 #: seconds to finish.
 _RETRY_DELAYS = (0.5, 2.0)
+
+
+def _result_key(trade: Trade) -> str | None:
+  """Compare only visible position results, independent of balance and timestamps."""
+  if trade_status(trade) not in {TradeStatusEnum.CLOSED, TradeStatusEnum.FLAT}:
+    return None
+  if trade.realized_pnl is None and not trade.exit_reason:
+    return None
+  amount = "" if trade.realized_pnl is None else f"{float(trade.realized_pnl):+.2f}"
+  return f"{amount}|{trade.exit_reason or ''}"
 
 
 class TradeCardService:
@@ -220,7 +230,7 @@ class TradeCardService:
       if card.chat_id not in may_see:
         if await self._withdraw(card, last_event=status in TERMINAL_STATUSES):
           withdrawn += 1
-      elif await self._refresh(card, trade.id, body, markup, status):
+      elif await self._refresh(card, trade, body, markup, status):
         edited += 1
 
     posted = 0
@@ -261,13 +271,16 @@ class TradeCardService:
   async def _refresh(
     self,
     card: TradeCard,
-    trade_id: uuid.UUID,
+    trade: Trade,
     body: str,
     markup: dict | None,
     status: TradeStatusEnum,
   ) -> bool:
-    """Edit one existing card, unless it already shows this status."""
-    if card.status == status:
+    """Never repost an unconfirmed send solely for a late correction."""
+    result_key = _result_key(trade)
+    if card.status == status and (
+      card.message_id is None or card.result_key == result_key
+    ):
       return False
 
     if card.message_id is None:
@@ -275,7 +288,9 @@ class TradeCardService:
       # edit — but the chat has it. Post a fresh one and let ``record``
       # overwrite the row: at most one orphan is left behind, where re-sending
       # on every event would leave one per event.
-      return await self._post_card(card.chat_id, trade_id, body, markup, status)
+      return await self._post_card(
+        card.chat_id, trade.id, body, markup, status, result_key
+      )
 
     outcome = await self._notifier.edit_message(
       ChatTarget(card.chat_id),
@@ -284,7 +299,7 @@ class TradeCardService:
       reply_markup=markup,
     )
     if outcome is EditOutcome.OK:
-      await self._cards.mark_status(card.id, status)
+      await self._cards.mark_status(card.id, status, result_key)
       return True
     if outcome is EditOutcome.MISSING:
       # A DM that can no longer be edited cannot be re-sent either — the user
@@ -336,7 +351,9 @@ class TradeCardService:
     A trade that is already over still gets its card; it simply arrives without
     buttons, which is exactly the completion DM the old broadcast sent.
     """
-    return await self._post_card(chat_id, trade.id, body, markup, status)
+    return await self._post_card(
+      chat_id, trade.id, body, markup, status, _result_key(trade)
+    )
 
   async def _post_card(
     self,
@@ -345,6 +362,7 @@ class TradeCardService:
     body: str,
     markup: dict | None,
     status: TradeStatusEnum,
+    result_key: str | None,
   ) -> bool:
     """Send one card and record what became of it.
 
@@ -365,6 +383,7 @@ class TradeCardService:
       chat_id=chat_id,
       message_id=int(message_id) if message_id is not None else None,
       status=status,
+      result_key=result_key,
     )
     if outcome is SendOutcome.UNKNOWN:
       log.warning(

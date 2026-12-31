@@ -109,6 +109,7 @@ class TradingSignal(BaseModel):
   # it to tie a close back to the position it opened. Optional, because a
   # payload that predates the field has none.
   signal_uxid: Optional[str] = None
+  exit_reason: Optional[str] = None
   timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
   strategy: str
