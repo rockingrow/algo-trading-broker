@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A market or gateway filter on an admin FLAT also limits which Telegram
   cycles close. A worker outside the filter can still hold the position.
-- The cTrader registration prompt and examples identify accounts by the
+- The cTrader documentation and examples identify accounts by the
   Open API `ctidTraderAccountId`. The displayed login is a separate field.
 
 ## [1.4.1] - 2026-12-28

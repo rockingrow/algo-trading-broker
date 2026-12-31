@@ -423,14 +423,16 @@ ACCOUNT_CREATED = {
 }
 
 
-def test_ctrader_registration_asks_for_the_open_api_account_id():
+def test_new_account_prompt_requests_a_bare_id_for_every_gateway():
   page = Page([], **_page(0))
-  prompt = messages.AdminMessages.format_new_account_prompt("FOREX", "CTRADER", page)
-  assert "ctidTraderAccountId" in prompt
-  assert "[ctrader].account_id" in prompt
-  assert "ctidTraderAccountId" not in messages.AdminMessages.format_new_account_prompt(
-    "FOREX", "MT5", page
-  )
+  for market, gateway in (
+    ("FOREX", "MT5"),
+    ("FOREX", "CTRADER"),
+    ("CRYPTO", "BINANCE"),
+  ):
+    prompt = messages.AdminMessages.format_new_account_prompt(market, gateway, page)
+    assert "Send the account_id to register" in prompt
+    assert "no market/gateway prefix" in prompt
 
 
 def test_format_account_created():
