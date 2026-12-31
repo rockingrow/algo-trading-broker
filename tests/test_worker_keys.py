@@ -217,6 +217,7 @@ async def test_an_account_has_one_active_key():
     # Joined, this reads CRYPTO-BINANCE-me@my-mail.com: another worker's account.
     ("BINANCE-me@my", "mail.com"),
     ("MT5", "1"),  # a FOREX gateway
+    ("CTRADER", "1"),
     ("", "1"),
     ("BINANCE", ""),
     ("BINANCE", "x" * 51),
@@ -520,14 +521,42 @@ def _system_consumer(world, envelopes=()):
   return consumer, publisher, signals
 
 
-def _handshake(login, account="1", reply=None, strategies=None):
+def _handshake(login, account="1", reply=None, strategies=None, gateway="MT5"):
   payload = _worker_connected_payload(
-    account_id=f"FOREX-MT5-{account}",
+    account_id=f"FOREX-{gateway}-{account}",
     market="FOREX",
-    gateway="MT5",
+    gateway=gateway,
     strategies=strategies,
   )
   return _msg(f"WORKER_CONNECTED.{login}", payload, reply or f"_INBOX_{login}.a.1")
+
+
+async def test_ctrader_handshake_and_reports_are_separate_from_the_same_mt5_id():
+  world = World()
+  await world.add("mt5", ["gold"], account="1")
+  await world.add("ctrader", ["gold"])
+  consumer, publisher, _ = _system_consumer(world)
+
+  await consumer.handle_worker_connected(_handshake("ctrader", gateway="CTRADER"))
+
+  assert publisher.order == ["WORKER_CONNECTED_ACK"]
+  (ack,) = publisher.acks
+  assert ack["account_id"] == "FOREX-CTRADER-1"
+  assert ack["strategy_magic_map"] == {"gold": 1}
+  assert ack["crypto_leverage_init"] is None
+  assert world.service.login_of("FOREX-CTRADER-1") == "ctrader"
+  assert world.service.login_of("FOREX-MT5-1") == "mt5"
+  assert set(await _sent_to(world, "gold", LONG, "XAUUSD")) == {"mt5", "ctrader"}
+
+  repo = FakeTradeRepo()
+  reports = WorkerTradeEventConsumer(trade_repository=repo, workers=world.service)
+  event = {**_valid_event_dict(), "account_id": "1", "gateway": "CTRADER"}
+  payload = json.dumps(event).encode()
+  accepted = await reports.handle_subject_trade(_msg("TRADE.ctrader", payload))
+  refused = await reports.handle_subject_trade(_msg("TRADE.mt5", payload))
+  assert accepted is TradeOutcome.PERSISTED
+  assert refused is TradeOutcome.UNREADABLE
+  assert [event.gateway for event in repo.events] == ["CTRADER"]
 
 
 async def test_the_handshake_answers_with_the_strategies_of_the_key():

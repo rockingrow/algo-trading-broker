@@ -14,6 +14,7 @@ from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from broker.schemas.core import CryptoGatewayEnum, ForexGatewayEnum
 from broker.schemas.risk_schema import RISK_LEVEL_DEFAULT, RISK_LEVELS
 
 
@@ -24,17 +25,15 @@ class MarketTypeEnum(str, Enum):
   CRYPTO = "CRYPTO"
 
 
-# Gateways an admin may register an account under, per market. The broker is
-# the source of truth for this mapping — it's mirrored (for keyboard display
-# only) in the bot's app/constants.py, which never validates against it.
+# Account registration and worker key binding share this mapping. The bot
+# mirrors it in app/constants.py for the admin pickers.
 #
-# Before giving a market a second gateway, fill in ``accounts.gateway`` where it is
-# still NULL in that market. Such a row is taken to be on the market's one gateway
-# (``repository._ownership.select_worker_account``); with two, nothing says which,
-# and the row is no longer filled in when its worker connects.
+# Before adding a second gateway, resolve accounts and open trades that
+# lack one. See the Forex migration 1a5a13884d8b. With two gateways a
+# reconnect can no longer infer which worker owns the row.
 GATEWAYS_BY_MARKET: dict[MarketTypeEnum, list[str]] = {
-  MarketTypeEnum.FOREX: ["MT5"],
-  MarketTypeEnum.CRYPTO: ["BINANCE"],
+  MarketTypeEnum.FOREX: [gateway.value for gateway in ForexGatewayEnum],
+  MarketTypeEnum.CRYPTO: [gateway.value for gateway in CryptoGatewayEnum],
 }
 
 

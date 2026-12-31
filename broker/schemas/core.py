@@ -23,6 +23,7 @@ class MarketEnum(str, Enum):
 
 class ForexGatewayEnum(str, Enum):
   MT5 = "MT5"
+  CTRADER = "CTRADER"
 
 
 class CryptoGatewayEnum(str, Enum):

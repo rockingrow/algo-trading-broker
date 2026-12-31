@@ -581,6 +581,11 @@ class AdminMessages:
     if page.items:
       ids = "\n".join(f"• <code>{_esc(a.get('account_id'))}</code>" for a in page.items)
       text += f"Existing account_id(s) for this pair ({page.range_label}):\n{ids}\n\n"
+    if gateway == "CTRADER":
+      return text + (
+        "Send the numeric <code>ctidTraderAccountId</code> from the Worker's "
+        "<code>[ctrader].account_id</code>. The displayed login can differ."
+      )
     return text + (
       "Send the account_id to register (no market/gateway prefix — just the "
       "raw id, no ':' or spaces):"

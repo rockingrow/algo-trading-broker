@@ -28,7 +28,7 @@ graph TD
         W1A[Signal Handler] --> W1B[(SQLite)]
         W1B -. "NATS TRADE event" .-> NATS
     end
-    subgraph W2["Worker — Forex (MT5)"]
+    subgraph W2["Worker — Forex (cTrader)"]
         W2A[Signal Handler] --> W2B[(SQLite)]
         W2B -. "NATS TRADE event" .-> NATS
     end

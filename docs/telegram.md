@@ -403,7 +403,8 @@ Three sources move a cycle to closed:
 
 | FLAT scope | Cycles closed |
 | --- | --- |
-| no account (admin, all workers) | every open cycle, narrowed by `strategy` / `symbol` when given |
+| no account, market or gateway filter | every open cycle, including signals with no workers, narrowed by `strategy` / `symbol` when given |
+| market or gateway filter, or both | a worker matching every filter took the cycle and no worker outside the scope still holds it. A holder missing a filtered field keeps the cycle open. Strategy and symbol filters still apply. |
 | one account (admin with `account_id`, `/flat`) | open cycles that account took — a worker row on the same account id, market and gateway that is not `REJECTED` — and that no *other* account still holds (`OPENED` / `PARTIALLY_CLOSED`); narrowed by `strategy` / `symbol` |
 | one position (a trade card's Exit) | as for one account, scoped to the trade's strategy and symbol, but only when exactly one cycle matches: a trade row does not name its cycle, so with two concurrent cycles on that scope neither is closed |
 
@@ -487,9 +488,17 @@ from `broadcast_message_workers` and re-rendered on every update:
 Workers (3)
 Name              Status    Last
 MT5 ****5678      OPENED    TP1
-MT5 ****4321      CLOSED    TERMINATED
+CTRADER ****4321  CLOSED    TERMINATED
 BINANCE ****9087  REJECTED
 ```
+
+The public message and chart caption omit this table. They can still show
+the cycle closing when the last worker exits. Keep private destinations
+restricted to operators. A destination listed as both private and public
+receives the private copy. The table shows the gateway, account label and
+execution status for every worker, including prop accounts. IDs of four
+characters or fewer appear in full. A worker's local reporting settings
+cannot hide its row here.
 
 **`Status`** answers one question — is this account still in the trade?
 

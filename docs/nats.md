@@ -162,6 +162,16 @@ Enable JetStream on your NATS server (`nats-server -js -sd <path>`) — the bund
 
 ## `SYSTEM` handshake
 
+The broker accepts worker keys for `FOREX/MT5`, `FOREX/CTRADER` and
+`CRYPTO/BINANCE`. Use a separate key per account. Both Forex gateways receive
+the same handshake format and strategy magic map rules.
+
+For cTrader, the numeric ID is the Open API `ctidTraderAccountId` configured
+in `[ctrader].account_id`. The Worker checks `traderLogin` separately.
+Send `FOREX-CTRADER-<ctidTraderAccountId>` on `SYSTEM` and the bare ID as a
+string on `TRADE` and account-scoped `ADMIN`. All three use `market: "FOREX"`
+and `gateway: "CTRADER"`. See the [example](../examples/nats/subjects.md).
+
 When a worker successfully connects to NATS, it announces itself on the `SYSTEM` subject. `account_id`, `market`, and `gateway` are all required — messages missing any of them are rejected by validation. `strategies` is optional; when set, it lists the strategy subjects the worker subscribes to and selects both the magic-map entries and the signal replay it gets back. A worker with its own login sends the same message on `WORKER_CONNECTED.<login>`; its `strategies` are ignored, because its key says what it may have.
 
 ```json

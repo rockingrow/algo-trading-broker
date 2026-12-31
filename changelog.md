@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Forex accounts can use `CTRADER` alongside `MT5` in account registration,
+  worker key binding and Telegram's gateway pickers. Deploy the broker and
+  bot before starting the cTrader worker. Crypto still uses `BINANCE`.
+
+### Changed
+
+- Forex workers now require an exact gateway match to update an existing
+  account or trade. [Check legacy rows](docs/database.md#before-enabling-ctrader)
+  before upgrading. Migration `1a5a13884d8b` backfills verified MT5 rows and
+  stops the upgrade if any Forex account or open trade remains ambiguous
+  or an open broadcast has conflicting legacy and MT5 holders.
+
+### Fixed
+
+- A market or gateway filter on an admin FLAT also limits which Telegram
+  cycles close. A worker outside the filter can still hold the position.
+- The cTrader registration prompt and examples identify accounts by the
+  Open API `ctidTraderAccountId`. The displayed login is a separate field.
+
 ## [1.4.1] - 2026-12-28
 
 ### Added

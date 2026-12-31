@@ -283,7 +283,7 @@ Returns all trading accounts ordered by most recent activity. Requires the `X-AP
 `account_bot_links`); it is empty for an unclaimed account, and can hold more
 than one id since an account may be managed by several people.
 
-Accounts are automatically created or updated each time a `TRADE` event arrives from a worker (or manually via `POST /admin/accounts`, below). `gateway` records the exchange the account trades through (e.g. `MT5` for forex, `BINANCE` for crypto), taken from the `TRADE` event; combined with `market` and `account_id` it forms the `<market>-<gateway>-<account_id>` worker id the broker uses to address `SYSTEM` messages.
+The broker creates or updates accounts on worker connection and on each `TRADE` event. An admin can also register one via `POST /admin/accounts` before the worker connects. The broker uses `<market>-<gateway>-<account_id>` to address `SYSTEM` messages.
 
 `account_id` alone is **not** unique — the same bare id can exist under a different `market`/`gateway` pair (two unrelated real accounts, e.g. an MT5 login and a Binance account, can coincidentally share a number). The unique key is the full `(market, gateway, account_id)` triple.
 
@@ -304,7 +304,15 @@ Manually registers an account — `market`, `gateway`, and an `account_id` chose
 }
 ```
 
-`gateway` must be valid for `market` (currently `FOREX` → `MT5`, `CRYPTO` → `BINANCE`) or the request is rejected with `422`. `account_id` may not contain `:` or whitespace (it's embedded verbatim in the Telegram bot's callback data) and must be at most 50 characters. Returns `409` if the `(market, gateway, account_id)` triple already exists — reusing the same `account_id` under a *different* gateway is allowed and creates a distinct account.
+`FOREX` accepts `MT5` and `CTRADER`. `CRYPTO` accepts only `BINANCE`. Other combinations return `422`.
+
+For cTrader register the Open API `ctidTraderAccountId` as a decimal string.
+It is the Worker's `[ctrader].account_id`. The displayed `traderLogin` is
+separate. Using it here can create a second account with different links and
+settings. [Trade reports](nats.md#trade-events) use the same bare account ID.
+The [handshake](nats.md#system-handshake) uses the full worker ID.
+
+`account_id` may not contain `:` or whitespace (it's embedded verbatim in the Telegram bot's callback data) and must be at most 50 characters. The endpoint returns `409` if the `(market, gateway, account_id)` triple already exists. The same ID on MT5 and cTrader identifies two distinct accounts.
 
 **Response** (`201`): the created account, shaped like a row in [`GET /v1/accounts`](#get-v1accounts) — including a freshly generated `link_token`.
 

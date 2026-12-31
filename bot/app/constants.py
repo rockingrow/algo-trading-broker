@@ -13,7 +13,7 @@ from __future__ import annotations
 MARKETS: list[str] = ["FOREX", "CRYPTO"]
 
 GATEWAYS_BY_MARKET: dict[str, list[str]] = {
-  "FOREX": ["MT5"],
+  "FOREX": ["MT5", "CTRADER"],
   "CRYPTO": ["BINANCE"],
 }
 

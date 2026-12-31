@@ -423,6 +423,16 @@ ACCOUNT_CREATED = {
 }
 
 
+def test_ctrader_registration_asks_for_the_open_api_account_id():
+  page = Page([], **_page(0))
+  prompt = messages.AdminMessages.format_new_account_prompt("FOREX", "CTRADER", page)
+  assert "ctidTraderAccountId" in prompt
+  assert "[ctrader].account_id" in prompt
+  assert "ctidTraderAccountId" not in messages.AdminMessages.format_new_account_prompt(
+    "FOREX", "MT5", page
+  )
+
+
 def test_format_account_created():
   out = messages.AdminMessages.format_account_created(ACCOUNT_CREATED)
   assert "7654321" in out

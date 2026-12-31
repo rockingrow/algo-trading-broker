@@ -20,6 +20,17 @@ in the `accounts` table (e.g. `123456`, used on `ADMIN`/`TRADE`) and the
 **worker id** `<market>-<gateway>-<account_id>` (e.g. `CRYPTO-BINANCE-7654321`,
 used on `SYSTEM`).
 
+For a cTrader worker configured with `account_id = 123456` and `login = 7890`,
+only `ctidTraderAccountId` (`123456`) identifies the account on the broker.
+The displayed `traderLogin` (`7890`) stays on the Worker. Use these fields
+in the [handshake](system.worker_connected.json) and [trade report](trade.created.opened.json).
+
+| Message | `market` | `gateway` | `account_id` |
+| --- | --- | --- | --- |
+| `WORKER_CONNECTED` | `FOREX` | `CTRADER` | `FOREX-CTRADER-123456` |
+| `TRADE` | `FOREX` | `CTRADER` | `123456` |
+| Account-scoped `ADMIN` | `FOREX` | `CTRADER` | `123456` |
+
 **Two sets of subjects.** The ones below are for workers on the shared token. A
 worker with a login of its own (the broker runs with `NATS_USER=broker`)
 exchanges the same payloads on subjects that carry its login, and may use no

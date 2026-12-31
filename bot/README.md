@@ -225,6 +225,11 @@ The handlers also still accept the old un-prefixed names (`/accounts`, `/rotate`
 | `/admin_signal [id]` | In a private chat with the bot, show the private trade history and browse its chat copies, states and available `t.me` links. Public copies also show `opened`, `closed` or `cleaned`, with the time. Paste a `[CLOSED]Signal: <id>` line or send the command alone to get a prompt. Long histories arrive in several messages. | `GET /admin/broadcast-messages/{signal_uxid}` |
 | `/admin_clean_signals` | Cut the signal messages still in the public broadcast chats down to one line (`[CLOSED]Signal: <id>`): pick **Only CLOSED** or **All** (which reaches the running trades too, and says so), confirm, then follow the run with **Refresh**. One run takes the oldest 500 trades — the confirmation says when there are more, and the progress message asks to run it again. Cannot be undone; nothing more is posted about the cleaned trades. The private chats are left whole — `/signal` and `/admin_signal` bring any of these trades back in full | `GET /admin/broadcast-messages`, `POST /admin/broadcast-messages/clean` |
 
+The gateway pickers in `/admin_newaccount` and `/admin_flat` offer `MT5` and
+`CTRADER` for `FOREX`, and `BINANCE` for `CRYPTO`. Register MT5 with its
+login and cTrader with the Open API `ctidTraderAccountId` from the Worker's
+`[ctrader].account_id`. The displayed cTrader login can be different.
+
 ### Link-token semantics
 
 A link token is a bearer secret: whoever sends it gains access to the account.

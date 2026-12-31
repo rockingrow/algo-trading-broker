@@ -441,10 +441,14 @@ def test_create_account_success(ctx):
   assert body["gateway"] == "BINANCE"
 
 
-def test_create_account_rejects_invalid_gateway_for_market(ctx):
+@pytest.mark.parametrize(
+  ("market", "gateway"),
+  [("FOREX", "BINANCE"), ("CRYPTO", "CTRADER"), ("FOREX", "CTRADE")],
+)
+def test_create_account_rejects_invalid_gateway_for_market(ctx, market, gateway):
   resp = ctx["client"].post(
     "/admin/accounts",
-    json={"market": "FOREX", "gateway": "BINANCE", "account_id": "7654321"},
+    json={"market": market, "gateway": gateway, "account_id": "7654321"},
     headers={"X-API-KEY": API_KEY},
   )
   assert resp.status_code == 422
@@ -462,17 +466,22 @@ def test_create_account_conflict_on_duplicate_id(ctx):
   assert resp.status_code == 409
 
 
-def test_create_account_allows_same_account_id_on_different_gateway(ctx):
+@pytest.mark.parametrize(
+  ("market", "gateway"), [("CRYPTO", "BINANCE"), ("FOREX", "CTRADER")]
+)
+def test_create_account_allows_same_account_id_on_different_gateway(
+  ctx, market, gateway
+):
   # "acc-1" already exists as a FOREX/MT5 account; the same bare account_id
   # under a different market/gateway is a distinct account and must succeed.
   ctx["account_repo"].accounts[0].gateway = "MT5"
   resp = ctx["client"].post(
     "/admin/accounts",
-    json={"market": "CRYPTO", "gateway": "BINANCE", "account_id": "acc-1"},
+    json={"market": market, "gateway": gateway, "account_id": "acc-1"},
     headers={"X-API-KEY": API_KEY},
   )
   assert resp.status_code == 201
-  assert resp.json()["gateway"] == "BINANCE"
+  assert resp.json()["gateway"] == gateway
 
 
 def test_create_account_rejects_colon_in_account_id(ctx):

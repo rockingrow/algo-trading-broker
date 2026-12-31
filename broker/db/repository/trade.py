@@ -22,6 +22,7 @@ from broker.domain.trade_status import TradeStatusPolicy
 from broker.db.repository import _session
 from broker.db.repository._ownership import (
   account_owns_trade,
+  is_only_gateway,
   select_worker_account,
   stored_gateway,
 )
@@ -198,9 +199,12 @@ class SqlAlchemyTradeRepository:
     follow_exits: bool,
   ) -> Trade | None:
     """One transaction's worth of :meth:`upsert_by_position_event`."""
-    on_gateway = or_(Trade.gateway == event.gateway, Trade.gateway.is_(None))
+    # Different gateways can reuse both the account ID and position reference.
+    on_gateway = Trade.gateway == event.gateway
     if event.gateway is None:
       on_gateway = stored_gateway(Trade.gateway).is_(None)
+    elif is_only_gateway(market, event.gateway):
+      on_gateway = or_(on_gateway, Trade.gateway.is_(None))
 
     async with _session.get_session() as session:
       await self._upsert_account(session, event)
