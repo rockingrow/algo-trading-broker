@@ -41,12 +41,15 @@ _VERIFIED = """
 
 # Use the same scope for the update and the guard. An existing MT5 row
 # reserves the identity even if that row already reported a close.
+# Compare the status as text: an empty database runs the whole chain in one
+# transaction, where PostgreSQL refuses an enum value an earlier revision added.
 _LIVE_LEGACY_HOLDER = """
   legacy.market = 'FOREX' AND nullif(trim(legacy.gateway), '') IS NULL
   AND legacy.worker_id = 'FOREX--' || legacy.account_id
   AND legacy.latest_status IN ('OPENED', 'PARTIALLY_CLOSED')
   AND legacy.broadcast_message_id IN (
-    SELECT id FROM broadcast_messages WHERE status IN ('RUNNING', 'TP1')
+    SELECT id FROM broadcast_messages
+    WHERE CAST(status AS TEXT) IN ('RUNNING', 'TP1')
   )
 """
 

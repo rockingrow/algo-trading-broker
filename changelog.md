@@ -29,6 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Open API `ctidTraderAccountId`. The displayed login is a separate field.
 - Closed Telegram cards now accept late PnL and exit reason corrections without repeating unchanged edits.
 - Telegram trade cards and lists now use worker-reported net position PnL. Closed cards show the strategy exit reason when supplied. Apply Alembic revision `8df12aeb6051` before starting the broker.
+- Migration `1a5a13884d8b` also runs on an empty database. It used the `TP1`
+  broadcast status in the transaction that adds it, so a new broker restarted
+  in a loop.
+- Migration `c41d7e09b2a5` joins `1a5a13884d8b` and `8df12aeb6051`. A database
+  that has only one of them gets the other on the next start. To roll back, name
+  the target: `make db-downgrade rev=f3b7c1d8e492`. Back up the database first: this
+  deletes the PnL and the exit reason of every trade, and a later upgrade does not
+  bring them back.
 
 ## [1.4.1] - 2026-12-28
 

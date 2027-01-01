@@ -482,6 +482,18 @@ def test_duplicate_live_holder_alone_blocks_the_upgrade(
     } == {(None, legacy_status), ("MT5", mt5_status)}
 
 
+def test_the_upgrade_compares_the_broadcast_status_as_text():
+  """An empty database runs the whole chain in one transaction. PostgreSQL
+  refuses ``TP1`` as an enum value there, because an earlier revision of that
+  transaction adds it. SQLite has no enums, so only the statement can be checked.
+  """
+  scripts = ScriptDirectory(str(Path(__file__).resolve().parents[1] / "alembic"))
+  sql = scripts.get_revision("1a5a13884d8b").module._UNRESOLVED
+
+  assert "CAST(status AS TEXT) IN ('RUNNING', 'TP1')" in sql
+  assert sql.count("'TP1'") == 1
+
+
 @pytest.mark.parametrize("close_by", ["report", "flat"])
 async def test_only_a_live_holder_on_the_same_cycle_blocks_mt5(
   engine, upgrade_forex, close_by

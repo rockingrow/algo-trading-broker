@@ -70,7 +70,7 @@ help:
 	@echo ""
 	@echo "Database (Alembic — runs inside broker container, requires stack up):"
 	@echo "  make db-upgrade          - Apply all pending migrations"
-	@echo "  make db-downgrade        - Roll back one migration step"
+	@echo "  make db-downgrade [rev=id] - Roll back one migration step, or down to revision id"
 	@echo "  make db-history          - Show migration history"
 	@echo "  make db-current          - Show current revision"
 	@echo "  make db-revision m='msg' - Create a new blank migration file"
@@ -220,7 +220,7 @@ db-upgrade:
 	$(ALEMBIC) upgrade head
 
 db-downgrade:
-	$(ALEMBIC) downgrade -1
+	$(ALEMBIC) downgrade $(or $(rev),-1)
 
 db-history:
 	$(ALEMBIC) history --verbose
