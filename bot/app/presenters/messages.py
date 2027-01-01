@@ -47,12 +47,12 @@ def _fmt_num(value: Optional[float]) -> str:
     return _esc(value)
 
 
-def _fmt_pnl(balance: Any, balance_init: Any) -> str:
-  """Signed realised PnL from a trade's balance pair, or ``—`` when unknown."""
-  if balance is None or balance_init is None:
+def _fmt_pnl(realized: Any) -> str:
+  """Signed realised PnL reported by the worker, or ``—`` when unknown."""
+  if realized is None:
     return "—"
   try:
-    pnl = float(balance) - float(balance_init)
+    pnl = float(realized)
   except (TypeError, ValueError):
     return "—"
   sign = "+" if pnl >= 0 else ""
@@ -69,7 +69,7 @@ def _trade_row(trade: dict[str, Any], tz_offset_hours: float) -> tuple[str, ...]
     _fmt_num(trade.get("price")),
     _fmt_num(trade.get("quantity")),
     _fmt_num(trade.get("account_balance")),
-    _fmt_pnl(trade.get("account_balance"), trade.get("account_balance_init")),
+    _fmt_pnl(trade.get("realized_pnl")),
     format_local_time(
       trade.get("updatedAt"), tz_offset_hours, fmt=SHORT_TIME_FMT, with_label=False
     ),

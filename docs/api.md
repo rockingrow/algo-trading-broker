@@ -110,6 +110,11 @@ Returns `{"status": "ok"}`. No authentication required.
 
 ## POST `/secret/webhook`
 
+The optional top-level `exit_reason` describes a close. For example,
+`H6_RED_CANDLE` means a strong bearish six-hour candle triggered the exit.
+Only the first 128 trimmed characters are forwarded. This annotation does
+not change execution or replay identity.
+
 Receives signals from **TradingView** and from **[Quant-Trading-Engine](https://github.com/rockingrow/quant-trading-engine)** — one endpoint, one payload schema, one `token`, no per-producer branch anywhere downstream. Verifies the in-payload `token` against `WEBHOOK_SECRET` (constant-time; `500` when the secret is not configured, `401` when it does not match) and pushes the raw envelope onto the JetStream `SIGNALS` stream (`SIGNALS.<strategy>`). Responds `202 Accepted` (`status=queued`) as soon as JetStream ack-s the write. Everything else — DB persist, block gate, publish to the `{strategy}` subject, Telegram notification, retries — runs from the background `SignalWorker` and, on failure, the periodic `SignalRetryJob`.
 
 The wait for that ack is capped at `WEBHOOK_ENQUEUE_TIMEOUT`: past it the response is still `202`, with `status=deferred`, and the enqueue is retried in the background (see [JetStream signal pipeline](nats.md#jetstream-signal-pipeline)). `503` means the enqueue failed *and* could not be deferred — the signal was dropped.
@@ -319,6 +324,10 @@ The [handshake](nats.md#system-handshake) uses the full worker ID.
 ---
 
 ## GET `/v1/{account_id}/trades`
+
+Trades expose nullable `realized_pnl` (net position result in account
+currency) and `exit_reason` (strategy explanation). Historical rows
+remain null when the worker supplied neither field.
 
 Returns a paginated list of trades for the given account. Requires the `X-API-KEY` header.
 

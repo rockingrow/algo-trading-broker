@@ -415,9 +415,12 @@ class TradeNotificationRepository(Protocol):
     message_id: int,
     status: TradeStatusEnum,
     platform: BotPlatformTypeEnum = BotPlatformTypeEnum.TELEGRAM,
+    result_key: str | None = None,
   ) -> bool: ...
 
-  async def mark_status(self, card_id: uuid.UUID, status: TradeStatusEnum) -> bool: ...
+  async def mark_status(
+    self, card_id: uuid.UUID, status: TradeStatusEnum, result_key: str | None = None
+  ) -> bool: ...
 
   async def delete(self, card_id: uuid.UUID) -> bool: ...
 

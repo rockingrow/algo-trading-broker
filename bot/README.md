@@ -163,7 +163,7 @@ The message is a **card**, not an alert: it is sent by this same bot into your
 existing chat and then **edits itself** as the trade moves — `Opened` →
 `Partially closed` (TP1) → `Closed` / `Flatted` / `Rejected` — so you end up with
 one message per trade rather than a stream of them. It shows symbol, direction,
-status, price, quantity, SL/TP1/TP2, balance and running PnL.
+status, price, quantity, SL/TP1/TP2, balance and, on close, realized position PnL and the strategy exit reason when available. Missing PnL appears as `N/A` on cards and a dash in lists.
 
 While the trade is still running the card carries two buttons:
 

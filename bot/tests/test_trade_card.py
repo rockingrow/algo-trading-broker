@@ -70,7 +70,7 @@ def test_summary_card_shows_the_essentials():
   assert "Price: <code>65000</code>" in body
   assert "Quantity: <code>0.01</code>" in body
   assert "SL: <code>63000</code>" in body
-  assert "PnL: <b>+120.00</b>" in body
+  assert "PnL:" not in body
   assert "Updated: 2026-01-02 10:04:00 (UTC+7)" in body
   # The bookkeeping block belongs to the detail view only.
   assert "Strategy:" not in body
@@ -327,7 +327,9 @@ async def test_summary_collapses_the_card_again():
 
 async def test_a_closed_trade_renders_without_buttons():
   call = FakeCall(f"{CB_TRADE_SUMMARY}:{TRADE_ID}")
-  await handlers.cb_summary(call, FakeBroker(_trade(status="CLOSED")), FakeBrokerAdmin())
+  await handlers.cb_summary(
+    call, FakeBroker(_trade(status="CLOSED")), FakeBrokerAdmin()
+  )
 
   assert f"[{emojis.CYCLE_CLOSED}CLOSED]" in call.message.text
   assert call.message.markup is None
@@ -415,3 +417,12 @@ def test_split_card_still_shows_both_targets():
   body = card.format_trade_card(_trade(), 7.0)
   assert "TP1: <code>67000</code>" in body
   assert "TP2: <code>69000</code>" in body
+
+
+def test_closed_card_displays_position_result_and_strategy_reason():
+  trade = _trade(status="CLOSED", realized_pnl=-0.93, exit_reason="H6_RED_CANDLE")
+  body = card.format_trade_card(trade, 7.0)
+  assert "PnL: <b>-0.93</b>" in body
+  assert "Strong bearish 6h candle (H6_RED_CANDLE)" in body
+  trade.pop("realized_pnl")
+  assert "PnL: <b>N/A</b>" in card.format_trade_card(trade, 7.0)

@@ -54,6 +54,7 @@ class SqlAlchemyTradeNotificationRepository:
     message_id: int | None,
     status: TradeStatusEnum,
     platform: BotPlatformTypeEnum = BotPlatformTypeEnum.TELEGRAM,
+    result_key: str | None = None,
   ) -> bool:
     """Remember a freshly posted card. Idempotent — a second call for the same
     recipient updates the existing row rather than violating the unique key,
@@ -76,6 +77,7 @@ class SqlAlchemyTradeNotificationRepository:
         if row is not None:
           row.message_id = message_id
           row.status = status
+          row.result_key = result_key
         else:
           session.add(
             TradeNotification(
@@ -85,6 +87,7 @@ class SqlAlchemyTradeNotificationRepository:
               chat_id=chat_id,
               message_id=message_id,
               status=status,
+              result_key=result_key,
             )
           )
       return True
@@ -97,7 +100,9 @@ class SqlAlchemyTradeNotificationRepository:
       )
       return False
 
-  async def mark_status(self, card_id: uuid.UUID, status: TradeStatusEnum) -> bool:
+  async def mark_status(
+    self, card_id: uuid.UUID, status: TradeStatusEnum, result_key: str | None = None
+  ) -> bool:
     """Record the status the card now displays, after a successful edit."""
     try:
       async with _session.get_session() as session:
@@ -105,6 +110,7 @@ class SqlAlchemyTradeNotificationRepository:
         if row is None:
           return False
         row.status = status
+        row.result_key = result_key
       return True
     except Exception as exc:
       log.exception("Failed to update trade card id=%s: %s", card_id, exc)

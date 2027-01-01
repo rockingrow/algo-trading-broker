@@ -161,11 +161,18 @@ def format_trade_card(
   balance = trade.get("account_balance")
   if balance is not None:
     lines.append(f"Balance: <b>{_num(balance)}</b>")
-  balance_init = trade.get("account_balance_init")
-  if balance is not None and balance_init is not None:
-    pnl = float(balance) - float(balance_init)
-    sign = "+" if pnl >= 0 else ""
-    lines.append(f"PnL: <b>{sign}{pnl:.2f}</b>")
+  if status in {"CLOSED", "FLAT"}:
+    realized = trade.get("realized_pnl")
+    amount = "N/A" if realized is None else f"{float(realized):+.2f}"
+    lines.append(f"PnL: <b>{amount}</b>")
+    reason = trade.get("exit_reason")
+    if reason:
+      label = (
+        "Strong bearish 6h candle (H6_RED_CANDLE)"
+        if reason == "H6_RED_CANDLE"
+        else reason
+      )
+      lines.append(f"Exit reason: {_esc(label)}")
 
   if detailed:
     lines.append("")

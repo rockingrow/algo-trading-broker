@@ -203,6 +203,8 @@ class Trade(Base):
   )
   gateway: Mapped[str | None] = mapped_column(String(50), nullable=True)
   account_leverage: Mapped[int | None] = mapped_column(Integer, nullable=True)
+  exit_reason: Mapped[str | None] = mapped_column(String(128))
+  realized_pnl: Mapped[float | None] = mapped_column(Numeric(20, 8))
   account_balance_init: Mapped[float] = mapped_column(Numeric(20, 8), nullable=True)
   account_balance: Mapped[float] = mapped_column(Numeric(20, 8), nullable=True)
 
@@ -901,6 +903,7 @@ class TradeNotification(Base):
   """
 
   __tablename__ = "trade_notifications"
+  result_key: Mapped[str | None] = mapped_column(String(160))
   __table_args__ = (
     UniqueConstraint(
       "trade_id",

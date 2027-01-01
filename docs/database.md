@@ -39,6 +39,8 @@
 | `market` | Enum (nullable) | `FOREX` or `CRYPTO`, copied from the owning `accounts` row |
 | `gateway` | String(50) (nullable) | Exchange the account trades through, copied from the owning `accounts` row |
 | `account_leverage` | Integer | Account leverage at time of trade |
+| `realized_pnl` | Numeric(20,8) | Net position result in account currency (nullable) |
+| `exit_reason` | String(128) | Strategy explanation of the close (nullable) |
 | `account_balance_init` | Numeric(20,8) | Account balance before trade (nullable) |
 | `account_balance` | Numeric(20,8) | Account balance after trade (nullable) |
 | `strategy` | String(50) | Strategy that originated the signal |
@@ -246,6 +248,7 @@ posting a new one.
 | `chat_id` | String(64) | Recipient's platform user id (their DM chat) |
 | `message_id` | Integer (Nullable) | The Telegram message to edit. `NULL` when the send timed out: the card is in the chat but its id never came back, so it cannot be edited — the row exists purely to stop the next TRADE event posting a second copy, and the next status change replaces it with a fresh card. |
 | `status` | Enum | The trade status the card currently shows |
+| `result_key` | String(160), nullable | Last displayed net PnL and exit reason, per recipient |
 | `createdAt` | DateTime | Record insertion time |
 | `updatedAt` | DateTime | Last update time |
 
@@ -304,9 +307,9 @@ the bookkeeping it was meant to stay out of.
 
 Two rules keep the Bot API traffic proportional to what a human would notice:
 
-- **Only status transitions edit.** Workers re-emit `TRADE` events for changes a
-  card doesn't show (an SL nudge, a sync tick); `status` here records what the
-  message currently displays, so those are skipped.
+- **Edit on a status change or a corrected result.** A late PnL or reason
+  edits the original closed card once. The stored result key ignores account
+  balance and timestamps. A correction alone never replaces an unknown send.
 - **Existing cards are refreshed even after unsubscribing.** The opt-in decides
   who gets a *new* card; once a card exists it keeps telling the truth, rather
   than freezing on `OPENED` with a live Exit button.

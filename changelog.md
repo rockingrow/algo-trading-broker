@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cycles close. A worker outside the filter can still hold the position.
 - The cTrader documentation and examples identify accounts by the
   Open API `ctidTraderAccountId`. The displayed login is a separate field.
+- Closed Telegram cards now accept late PnL and exit reason corrections without repeating unchanged edits.
+- Telegram trade cards and lists now use worker-reported net position PnL. Closed cards show the strategy exit reason when supplied. Apply Alembic revision `8df12aeb6051` before starting the broker.
 
 ## [1.4.1] - 2026-12-28
 

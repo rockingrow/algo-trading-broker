@@ -85,6 +85,7 @@ def test_the_levels_are_not_part_of_the_identity_of_an_alert():
   levels it did not know. An alert resent across the update must be recognised."""
   payload = _payload()
   before = payload.model_dump(mode="json", exclude={"token"})
+  del before["exit_reason"]
   del before["position"]["risk_levels"]
   text = json.dumps(before, sort_keys=True, separators=(",", ":"))
   digest = hashlib.sha256(text.encode()).hexdigest()
