@@ -23,6 +23,7 @@ don't have to be reviewed against the other's surface.
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 from typing import Any, NamedTuple, Optional
 
@@ -58,6 +59,30 @@ class BrokerAnswer(NamedTuple):
   reason: Optional[str] = None
   #: True when only the answer went missing: the change may have been made.
   unsure: bool = False
+
+
+class PropAnswer(NamedTuple):
+  """What came of asking a worker, through the broker, about its prop statistics."""
+
+  data: Optional[dict[str, Any]]
+  #: Why there is no data: the broker's own code (``PropErrorEnum`` over there),
+  #: or one of the three below when it gave none.
+  code: Optional[str] = None
+
+
+# Nothing was asked of the worker:
+BROKER_UNREACHABLE = "BROKER_UNREACHABLE"
+BROKER_REFUSED = "BROKER_REFUSED"
+# The request reached the broker and the answer went missing:
+NO_ANSWER = "NO_ANSWER"
+
+
+class TradesFile(NamedTuple):
+  """An account's whole trade history, ready to be sent on."""
+
+  name: str
+  content: bytes
+  count: int
 
 
 class BrokerClient:
@@ -138,6 +163,7 @@ class BrokerClientUser(BrokerClient):
     ACCOUNTS = "{telegram_id}/accounts"
     SWITCH = "{telegram_id}/active-account"
     TRADES = "{telegram_id}/trades"
+    TRADES_EXPORT = "{telegram_id}/trades/export"
     TRADE = "{telegram_id}/trades/{trade_id}"
     TRADE_EXIT = "{telegram_id}/trades/{trade_id}/exit"
     POSITIONS = "{telegram_id}/positions"
@@ -145,6 +171,8 @@ class BrokerClientUser(BrokerClient):
     PREVENT = "{telegram_id}/commands/prevent"
     MAX_OPEN_ORDERS = "{telegram_id}/settings/max-open-orders"
     RISK_LEVEL = "{telegram_id}/settings/risk-level"
+    PROP_STATS = "{telegram_id}/prop-stats"
+    PROP_STATS_RESET = "{telegram_id}/prop-stats/reset"
     UNLINK = "{telegram_id}/unlink"
     BROADCAST = "{telegram_id}/broadcast"
     BROADCAST_SUBSCRIBE = "{telegram_id}/broadcast/subscribe"
@@ -152,6 +180,10 @@ class BrokerClientUser(BrokerClient):
     BROADCAST_SUBSCRIBE_ALL = "{telegram_id}/broadcast/subscribe-all"
     BROADCAST_UNSUBSCRIBE_ALL = "{telegram_id}/broadcast/unsubscribe-all"
     SIGNAL = "{telegram_id}/signals/{signal_uxid}"
+
+  # The broker waits up to 8 s for the worker, and an export grows with the
+  # account. Giving up first would turn a clear answer into none.
+  _SLOW_TIMEOUT = 20.0
 
   async def link(self, token: str, telegram_user_id: int) -> Optional[dict[str, Any]]:
     """Bind a Telegram user to an account via its link token (None if invalid)."""
@@ -245,6 +277,68 @@ class BrokerClientUser(BrokerClient):
         self._path(self.ENDPOINTS.TRADES, telegram_id=telegram_user_id),
         params={"limit": limit, "offset": offset},
       )
+    )
+
+  async def export_trades(self, telegram_user_id: int) -> Optional[TradesFile]:
+    """Every trade of the user's account as a CSV file, or None on failure.
+
+    The broker names the file after the account it read, which a ``/switch``
+    meanwhile may have changed."""
+    resp = await self._request(
+      "GET",
+      self._path(self.ENDPOINTS.TRADES_EXPORT, telegram_id=telegram_user_id),
+      timeout=self._SLOW_TIMEOUT,
+    )
+    if resp is None or resp.status_code == 404:
+      return None
+    name = re.search(r'filename="([^"]+)"', resp.headers.get("Content-Disposition", ""))
+    return TradesFile(
+      name=name.group(1) if name else "trades.csv",
+      content=resp.content,
+      count=int(resp.headers["X-Trade-Count"]),
+    )
+
+  async def _ask_worker(
+    self, method: str, endpoint: Endpoint, telegram_user_id: int, **kwargs: Any
+  ) -> PropAnswer:
+    path = self._path(endpoint, telegram_id=telegram_user_id)
+    try:
+      resp = await self._client.request(
+        method, self._url(path), timeout=self._SLOW_TIMEOUT, **kwargs
+      )
+      payload = resp.json()
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+      log.error("Broker request %s %s never connected: %s", method, path, exc)
+      return PropAnswer(None, BROKER_UNREACHABLE)
+    except (httpx.HTTPError, ValueError) as exc:
+      log.error("Broker request %s %s failed: %s", method, path, exc)
+      return PropAnswer(None, NO_ANSWER)
+    if resp.status_code < 400:
+      return PropAnswer(payload)
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    code = detail.get("code") if isinstance(detail, dict) else None
+    log.warning("Broker %s %s returned %s: %s", method, path, resp.status_code, detail)
+    if code is None:
+      # A crash may have come after the worker was asked; any other refusal
+      # without a code is from before that.
+      code = NO_ANSWER if resp.status_code == 500 else BROKER_REFUSED
+    return PropAnswer(None, str(code))
+
+  async def get_prop_stats(self, telegram_user_id: int) -> PropAnswer:
+    """The prop statistics of the user's account, as its worker has them now."""
+    return await self._ask_worker("GET", self.ENDPOINTS.PROP_STATS, telegram_user_id)
+
+  async def reset_prop_stats(
+    self, telegram_user_id: int, account_uuid: str
+  ) -> PropAnswer:
+    """Delete the prop statistics of the user's account. Cannot be undone.
+
+    Refused when *account_uuid* is no longer the active account."""
+    return await self._ask_worker(
+      "POST",
+      self.ENDPOINTS.PROP_STATS_RESET,
+      telegram_user_id,
+      json={"account_id": account_uuid},
     )
 
   async def list_open_positions(

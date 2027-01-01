@@ -12,6 +12,8 @@ app/handlers/__init__.py — Router aggregation.
 - signals: /signal, the lookup of one trade by the id its message carries. On
   the protected router because the broker answers linked users only, though the
   trade itself is not scoped to an account — the id was read off a broadcast.
+- prop: /dailyreport and /resetpropstats, protected like the other commands that
+  act on the active account.
 - trade_card: NO AuthMiddleware — its buttons act on a specific trade, which
   the broker authorises against every account the caller is linked to rather
   than the active one. See the router's docstring.
@@ -26,6 +28,7 @@ from app.handlers import (
   admin,
   commands,
   link,
+  prop,
   signals,
   start,
   trade_card,
@@ -43,6 +46,7 @@ def get_routers() -> list[Router]:
     commands.router,
     account.router,
     signals.router,
+    prop.router,
   ):
     protected.message.middleware(auth)
     protected.callback_query.middleware(auth)
@@ -59,4 +63,5 @@ def get_routers() -> list[Router]:
     commands.router,
     account.router,
     signals.router,
+    prop.router,
   ]

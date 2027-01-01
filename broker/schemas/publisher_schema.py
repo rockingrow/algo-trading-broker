@@ -42,6 +42,11 @@ class AdminActionEnum(str, Enum):
   # must honor these to take effect — enforcement lives in the worker code.
   BLOCK_SIGNAL = "BLOCK_SIGNAL"
   ALLOW_SIGNAL = "ALLOW_SIGNAL"
+  # Read and delete the prop trading statistics a worker keeps. Unlike the ones
+  # above these are requests with an answer, and go to one worker only. They are
+  # never sent as an ``AdminSignal`` (see ``broker/schemas/prop_schema.py``).
+  PROP_REPORT = "PROP_REPORT"
+  PROP_STATS_RESET = "PROP_STATS_RESET"
 
 
 class SystemActionEnum(str, Enum):

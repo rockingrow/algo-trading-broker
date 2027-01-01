@@ -36,6 +36,7 @@ from broker.services.broadcast_dispatcher import BroadcastDispatcher
 from broker.services.broadcast_service import SignalBroadcastService
 from broker.services.chart_service import ChartStore
 from broker.services.notification_service import TelegramNotification
+from broker.services.prop_stats_service import PropStatsService
 from broker.services.signal_lookup_service import SignalLookupService
 from broker.services.signal_processing_service import (
   DeferredEnqueuer,
@@ -185,6 +186,13 @@ def get_worker_key_service(request: Request) -> WorkerKeyService:
       detail="The broker has not finished starting",
     )
   return service
+
+
+def get_prop_stats_service(
+  workers: WorkerKeyService = Depends(get_worker_key_service),
+) -> PropStatsService:
+  """Asks a worker for its prop trading statistics over the broker's NATS client."""
+  return PropStatsService(workers=workers)
 
 
 def get_deferred_enqueuer(request: Request) -> DeferredEnqueuer | None:

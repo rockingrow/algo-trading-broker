@@ -1,0 +1,28 @@
+{
+  "ok": true,
+  "action": "PROP_REPORT",
+  "account_id": "123456",
+  "generated_at": "2027-01-04T08:00:00Z",
+  "currency": "USD",
+  "total": {
+    "capital": 10000.0,
+    "balance": 1000.0,
+    "real_balance": 9880.0,
+    "trades": 2,
+    "profit": 40.0,
+    "loss": 160.0,
+    "max_loss": 1000.0,
+    "remaining_max_loss": 880.0
+  },
+  "daily": {
+    "day": "2027-01-04",
+    "balance": -120.0,
+    "trades": 2,
+    "profit": 40.0,
+    "loss": 160.0,
+    "max_daily_loss": 300.0,
+    "remaining_daily_loss": 180.0,
+    "remaining_daily_equity": 150.0
+  },
+  "unpriced_exits": 0
+}

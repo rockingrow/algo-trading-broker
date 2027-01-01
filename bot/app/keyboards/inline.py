@@ -67,6 +67,29 @@ def risk_level_keyboard(current: int, account_uuid: str) -> InlineKeyboardMarkup
   )
 
 
+CB_PROP_RESET = "prst"
+
+
+def prop_reset_keyboard(account_uuid: str) -> InlineKeyboardMarkup:
+  """Confirm/Cancel for deleting the prop statistics of one account.
+
+  Confirm carries the row id of the account it was shown for, like the buttons
+  of ``/risk``: this cannot be undone, and a tap may come after a ``/switch``."""
+  return InlineKeyboardMarkup(
+    inline_keyboard=[
+      [
+        InlineKeyboardButton(
+          text=f"{emojis.CHECK} Confirm",
+          callback_data=f"{CB_PROP_RESET}:confirm:{account_uuid}",
+        ),
+        InlineKeyboardButton(
+          text=f"{emojis.CANCEL} Cancel", callback_data=f"{CB_PROP_RESET}:cancel"
+        ),
+      ]
+    ]
+  )
+
+
 #: The scopes of ``/admin_clean_signals``, as the broker names them, safest
 #: first. There is none for the running trades alone — see
 #: ``BroadcastCleanScopeEnum`` on the broker side.

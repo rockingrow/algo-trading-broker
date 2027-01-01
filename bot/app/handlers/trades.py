@@ -1,5 +1,6 @@
 """
-app/handlers/trades.py — /trades with inline pagination (protected router).
+app/handlers/trades.py — /trades with inline pagination, and /exporttrades, the
+same history as one CSV file (protected router).
 """
 
 from __future__ import annotations
@@ -8,7 +9,12 @@ from typing import Any, Optional
 
 from aiogram import F, Router
 from aiogram.filters import Command
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.types import (
+  BufferedInputFile,
+  CallbackQuery,
+  InlineKeyboardMarkup,
+  Message,
+)
 
 from app import emojis, paged_lists
 from app.presenters import messages
@@ -40,6 +46,25 @@ async def cmd_trades(
   await message.answer(
     messages.UserMessages.format_trades(payload, tz_offset),
     reply_markup=_trades_keyboard(payload),
+  )
+
+
+@router.message(Command("exporttrades"))
+async def cmd_export_trades(message: Message, broker: BrokerClientUser) -> None:
+  export = await broker.export_trades(message.from_user.id)
+  if export is None:
+    await message.answer(
+      f"{emojis.WARNING} Failed to export your trades. Try again later."
+    )
+    return
+  if export.count == 0:
+    await message.answer(
+      f"{emojis.EMPTY_MAILBOX} No trades yet, so there is nothing to export."
+    )
+    return
+  await message.answer_document(
+    BufferedInputFile(export.content, filename=export.name),
+    caption=messages.UserMessages.format_export_caption(export.count),
   )
 
 

@@ -52,8 +52,8 @@ drops the caller's own.
 
 For each user, exactly one of their linked accounts is **active** at a time, and
 every single-account command (`/status`, `/trades`, `/flat`, `/prevent`,
-`/allow`, `/maxorders`, `/risk`, `/subscribe`, `/unsubscribe`, `/unlink`) acts on whichever
-one that is.
+`/allow`, `/maxorders`, `/risk`, `/exporttrades`, `/dailyreport`, `/resetpropstats`,
+`/subscribe`, `/unsubscribe`, `/unlink`) acts on whichever one that is.
 
 - `/link` — add another account (paste a second token). The first account
   linked becomes active automatically; adding more does not change the
@@ -76,6 +76,17 @@ repairs the row.
 | `/allow` | `ALLOW_SIGNAL` | `settings.signal_blocked = false` | Re-enable new entries. |
 | `/maxorders` | — (SYSTEM `WORKER_SETTINGS_UPDATE`, not ADMIN) | `settings.max_open_orders` | Cap on concurrently open positions for the **active** account; `0` = no cap, `-` clears it and inherits the broker-wide default. |
 | `/risk` | — (SYSTEM `WORKER_SETTINGS_UPDATE`, not ADMIN) | `settings.risk_level` | Risk of every new entry of the **active** account: level 1–5 (percent), or Default. |
+
+Two commands **ask** the worker and wait for its answer, because nobody else has
+the data ([prop statistics requests](nats.md#prop-statistics-requests)):
+
+| Command | Admin action | Notes |
+| ------- | ------------ | ----- |
+| `/dailyreport` | `PROP_REPORT` | The prop statistics of the **active** account as its worker has them now: the totals and today's row (a UTC day). |
+| `/resetpropstats` | `PROP_STATS_RESET` | Deletes every row of them on the worker, after a confirmation tap. The totals go back to 0. |
+
+`/exporttrades` needs no worker: it is the broker's own `trades` rows of the active
+account, as a CSV file.
 
 > `BLOCK_SIGNAL` / `ALLOW_SIGNAL` are scoped by `account_id` in the `AdminSignal`
 > payload. Enforcement is the **worker's** responsibility — worker code lives

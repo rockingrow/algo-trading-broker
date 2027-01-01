@@ -21,6 +21,12 @@ import pytest
 from pydantic import BaseModel
 
 from broker.schemas.chart_schema import ChartRedraw, PositionChartMessage
+from broker.schemas.prop_schema import (
+  PropErrorReply,
+  PropReportReply,
+  PropRequest,
+  PropResetReply,
+)
 from broker.schemas.publisher_schema import (
   AdminSignal,
   SystemCryptoLeverageInitSignal,
@@ -53,6 +59,8 @@ SENT = {
   "admin.flat": AdminSignal,
   "admin.flat.all": AdminSignal,
   "admin.flat.broadcast": AdminSignal,
+  "admin.prop_report": PropRequest,
+  "admin.prop_stats_reset": PropRequest,
   "chart_redraw": ChartRedraw,
   "system.crypto_leverage_init": SystemCryptoLeverageInitSignal,
   "system.worker_connected_ack": SystemWorkerConnectedAck,
@@ -60,6 +68,13 @@ SENT = {
   "system.worker_connected_error": SystemWorkerConnectedError,
   "system.worker_settings_update": SystemWorkerSettingsUpdateSignal,
   "system.worker_strategies_update": SystemWorkerStrategiesUpdateSignal,
+}
+
+#: The worker's answers to the two prop requests.
+ANSWERS = {
+  "reply.prop_report": PropReportReply,
+  "reply.prop_stats_reset": PropResetReply,
+  "reply.refused": PropErrorReply,
 }
 
 #: Built as a dict by ``NatsPublisher.publish_flat``, so no model describes it.
@@ -104,7 +119,7 @@ def _unread(document, parsed) -> set[str]:
 
 
 def test_every_nats_sample_is_checked_here():
-  checked = {*SENT, FLAT, *TRADE_EVENTS, *ENVELOPES, *CHARTS, HANDSHAKE}
+  checked = {*SENT, *ANSWERS, FLAT, *TRADE_EVENTS, *ENVELOPES, *CHARTS, HANDSHAKE}
   assert {path.stem for path in NATS.glob("*.json")} == checked
   assert TRADE_EVENTS and WEBHOOKS
 
@@ -169,6 +184,14 @@ def test_handshake_sample_is_read_in_full():
   assert signal.strategies == []  # the worker names none: the broker knows them
 
 
+@pytest.mark.parametrize(("name", "model"), ANSWERS.items(), ids=ANSWERS)
+def test_answer_sample_is_read_in_full(name, model):
+  document = _load(name)
+  answer = model.model_validate(document)
+  assert _unread(document, answer) == set()
+  assert json.loads(answer.model_dump_json()) == document
+
+
 @pytest.mark.parametrize("name", WEBHOOKS)
 def test_webhook_sample_is_read_in_full(name):
   document = _load(name, EXAMPLES / "webhook")
@@ -211,7 +234,7 @@ def _different(ours: Path, theirs: Path, names) -> list[str]:
 
 def test_worker_keeps_the_same_samples():
   theirs = _peer("ALGO_TRADING_WORKER_DIR") / "examples" / "nats"
-  shared = {*SENT, FLAT, *TRADE_EVENTS, HANDSHAKE} - {"chart_redraw"}
+  shared = {*SENT, *ANSWERS, FLAT, *TRADE_EVENTS, HANDSHAKE} - {"chart_redraw"}
   names = shared | {path.stem for path in theirs.glob("*.json")}
   assert _different(NATS, theirs, names) == []
 

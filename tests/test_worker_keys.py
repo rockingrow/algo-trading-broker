@@ -34,6 +34,7 @@ from broker.services.worker_key_service import (
   AuthorizationEnum,
   WorkerKeyConflict,
   WorkerKeyError,
+  WorkerKeyService,
   WorkerStatusEnum,
 )
 from tests.test_nats_consumer import FakeTradeRepo, _valid_event_dict
@@ -881,6 +882,40 @@ def test_the_file_is_the_base_plus_the_workers(tmp_path):
   assert directory.write([]) is True
   assert "tung" not in users.read_text()
   assert [path.name for path in users.parent.iterdir()] == ["users.conf"]
+
+
+async def test_logins_written_by_an_older_broker_are_replaced_at_start(tmp_path):
+  """What a worker may do is part of its entry, so a broker that knows one more
+  right has to hand it to the workers that are already out there."""
+  base, users = tmp_path / "base.conf", tmp_path / "users.conf"
+  base.write_text(f"users = [\n  {WORKERS_MARKER}\n]\n")
+  world = World()
+  await world.add("tung", account="1")
+
+  class Directory(NatsUserDirectory):
+    reloads = 0
+
+    async def reload(self):
+      self.reloads += 1
+
+  Directory(base, users).write(world.repo.rows)
+  current = users.read_text()
+  users.write_text(current.replace(", allow_responses: true", ""))
+  assert users.read_text() != current
+
+  directory = Directory(base, users)
+  service = WorkerKeyService(
+    repository=world.repo,
+    trade_repository=world.trades,
+    setting_repository=world.settings,
+    notifier=world.notifier,
+    directory=directory,
+    enabled=True,
+  )
+  await service.start()
+  await service.stop()
+  assert users.read_text() == current
+  assert directory.reloads == 1
 
 
 def test_a_base_file_without_the_marker_locks_nobody_out(tmp_path):

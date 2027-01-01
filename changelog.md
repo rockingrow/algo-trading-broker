@@ -12,6 +12,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Forex accounts can use `CTRADER` alongside `MT5` in account registration,
   worker key binding and Telegram's gateway pickers. Deploy the broker and
   bot before starting the cTrader worker. Crypto still uses `BINANCE`.
+- **`/dailyreport` shows the prop trading statistics of the active account**, as its
+  worker has them at that moment: the totals and the current UTC day. The broker
+  asks the worker over NATS (`PROP_REPORT`) and keeps no copy. The bot says so when
+  the worker is offline, does not answer, or has prop trading switched off. Backed by
+  `GET /v1/telegram/{telegram_user_id}/prop-stats`.
+- **`/resetpropstats` deletes those statistics on the worker** (`PROP_STATS_RESET`)
+  after a confirmation tap, and sets the totals to 0. Backed by `POST
+  /v1/telegram/{telegram_user_id}/prop-stats/reset`.
+- **`/exporttrades` sends the whole trade history of the active account as a CSV
+  file.** Numbers have a decimal point, and the bot warns that a spreadsheet set to
+  decimal commas misreads them. Backed by `GET /v1/telegram/{telegram_user_id}/trades/export`.
+- A worker's NATS login may answer a request the broker sends it, once per request.
+  The broker rewrites the existing logins when it starts; no key has to be issued
+  again. Deploy the broker and bot before the worker that answers. No database
+  change is required.
 
 ### Changed
 

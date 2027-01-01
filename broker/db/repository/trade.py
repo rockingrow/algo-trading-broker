@@ -353,6 +353,31 @@ class SqlAlchemyTradeRepository:
       log.exception("Failed to fetch trades for account_id=%s: %s", account_id, exc)
       return []
 
+  async def list_all_by_account(
+    self,
+    account_id: str,
+    *,
+    market: MarketTypeEnum | None,
+    gateway: str | None,
+    telegram_user_id: int | None,
+  ) -> list[Trade]:
+    """Every trade of an account, oldest first, for the export.
+
+    Same scoping as ``list_by_account``, which its owner sees page by page. One
+    query rather than a loop over pages: a trade reported meanwhile would shift
+    them, and a row would be missing or there twice.
+
+    Raises on a database error. An empty list is an answer here ("no trades"),
+    and must not also be what a failure looks like.
+    """
+    async with _session.get_session() as session:
+      result = await session.execute(
+        select(Trade)
+        .where(*_account_scope(account_id, market, gateway, telegram_user_id))
+        .order_by(Trade.createdAt, Trade.id)
+      )
+      return list(result.scalars().all())
+
   async def get_for_telegram_user(
     self,
     trade_id: uuid.UUID,

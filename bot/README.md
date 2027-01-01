@@ -49,12 +49,13 @@ refreshed.
 
 ### Enduser commands
 
-`/start` (link), `/status`, `/trades`, `/flat`, `/prevent`, `/allow`,
-`/maxorders`, `/risk`, `/signal`, `/myaccounts`, `/link`, `/switch`, `/unlink`,
-`/subscribe`, `/unsubscribe`, `/subscribeall`, `/unsubscribeall`, `/help` — all
-but `/start` require a linked account, and are hidden until there is one.
+`/start` (link), `/status`, `/trades`, `/exporttrades`, `/dailyreport`, `/flat`,
+`/prevent`, `/allow`, `/maxorders`, `/risk`, `/resetpropstats`, `/signal`,
+`/myaccounts`, `/link`, `/switch`, `/unlink`, `/subscribe`, `/unsubscribe`,
+`/subscribeall`, `/unsubscribeall`, `/help` — all but `/start` require a linked
+account, and are hidden until there is one.
 
-`FLAT`/`PREVENT`/`ALLOW` each require a confirmation tap. `/maxorders` is a
+`FLAT`/`PREVENT`/`ALLOW`/`RESETPROPSTATS` each require a confirmation tap. `/maxorders` is a
 short prompt-and-reply flow instead — it needs a number, not a yes/no, and it
 places no orders of its own.
 
@@ -65,9 +66,9 @@ an `/admin_invite_url` link produces — see [Invite links](#invite-links).
 A code is only asked for and accepted in a private chat. In a group, `/link`, and
 `/start` from somebody not linked yet, point there instead.
 
-One linked account is **active** at a time; `/status`, `/trades`, `/flat`,
-`/prevent`, `/allow`, `/maxorders`, `/risk`, `/subscribe`, `/unsubscribe` and `/unlink`
-all act on it. `/myaccounts` lists the linked accounts, `/link` adds one, and
+One linked account is **active** at a time; `/status`, `/trades`, `/exporttrades`,
+`/dailyreport`, `/flat`, `/prevent`, `/allow`, `/maxorders`, `/risk`,
+`/resetpropstats`, `/subscribe`, `/unsubscribe` and `/unlink` all act on it. `/myaccounts` lists the linked accounts, `/link` adds one, and
 `/switch` lists them with a button per account to change the active one.
 
 `/status` also shows an **Open positions** line — the number of trades
@@ -136,6 +137,42 @@ Each button carries the id of the account it was shown for. When another account
 is active by the time it is tapped, nothing is written and the bot says so. Backed
 by `GET` + `POST /v1/telegram/{telegram_user_id}/settings/risk-level`; the level is
 pushed to the running worker and replayed on every reconnect.
+
+#### `/dailyreport` and `/resetpropstats` — the prop trading statistics
+
+They live in the account's worker and nowhere else, so both commands make the
+broker ask it and wait for the answer. `/dailyreport` shows the state at that
+moment in two blocks, `TOTAL` and `DAILY` (the current UTC day). An amount the worker
+has no value for gets no line, and a limit that has been passed reads
+`0.00 (exceeded by 20.00)`. Closed exits the platform reported no PnL for, on any
+day, are mentioned, since the numbers miss them. Without an answer the bot says why:
+the worker is offline, connected but silent (busy, or too old to know the command),
+not set up, or has prop trading switched off.
+
+`/resetpropstats` asks first and says what goes: every daily row on the worker, and
+with them the totals, which go back to 0. It cannot be undone, so:
+
+- **Confirm** carries the id of the account it was shown for. After a `/switch`,
+  nothing is deleted and the bot says so.
+- A question takes one answer. The first tap on either button counts, and the
+  buttons go before the worker is asked.
+- When the request went out and no clear answer came back, the bot says that the rows
+  may or may not be gone and points to `/dailyreport`. It never calls that a failure.
+- The result replaces the question. When Telegram refuses that edit, or the question
+  is too old to be edited, it is sent as a new message instead. A failed edit never
+  stops a reset that was confirmed.
+
+Backed by `GET /v1/telegram/{telegram_user_id}/prop-stats` and `POST
+/v1/telegram/{telegram_user_id}/prop-stats/reset`.
+
+#### `/exporttrades` — the whole trade history as a file
+
+Sends every trade of the active account as a CSV file, oldest first, with times in
+UTC. The broker writes the file (`GET
+/v1/telegram/{telegram_user_id}/trades/export`) and the bot passes it on unchanged.
+An account without trades gets a message instead of an empty file. The caption warns
+that numbers have a decimal point, because a spreadsheet set to decimal commas reads
+them wrongly and says nothing.
 
 ### Live trade cards
 
@@ -362,7 +399,7 @@ app/
 │                      # menu.py — applies the link-aware command menu
 ├── middlewares/       # deps.py (DI), auth.py (require-linked guard),
 │                      # menu.py (re-check link status on every update)
-├── handlers/          # start, link, trades, commands, account, signals, admin
+├── handlers/          # start, link, trades, commands, account, signals, prop, admin
 ├── keyboards/         # inline keyboards (confirm, pagination, pickers, settings)
 ├── presenters/        # render API payloads → Telegram HTML
 └── utils/             # table (monospace tables), timezone (local time),

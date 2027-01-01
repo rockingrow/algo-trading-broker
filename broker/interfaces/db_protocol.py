@@ -446,6 +446,15 @@ class TradeRepository(Protocol):
     telegram_user_id: int | None = None,
   ) -> list[Trade]: ...
 
+  async def list_all_by_account(
+    self,
+    account_id: str,
+    *,
+    market: MarketTypeEnum | None,
+    gateway: str | None,
+    telegram_user_id: int | None,
+  ) -> list[Trade]: ...
+
   async def get_for_telegram_user(
     self,
     trade_id: uuid.UUID,

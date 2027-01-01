@@ -123,6 +123,13 @@ def test_no_role_can_listen_on_the_inbox_of_another(role, inbox):
   assert not _may(role, "subscribe", inbox)
 
 
+@pytest.mark.parametrize("role", ["engine", "worker"])
+def test_whoever_is_asked_may_answer(role):
+  """Needed for CHART_REDRAW and PROP_REPORT. The answer goes to the inbox of the
+  request, which is on nobody's publish list."""
+  assert "allow_responses: true" in _role_block(role)
+
+
 OTHERS = "other"
 
 

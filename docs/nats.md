@@ -9,6 +9,7 @@ Every NATS client authenticates; see [Authentication](#authentication) for the t
 | Publish (broker → one worker) | `ADMIN.<market>.<gateway>.<account_id>` | Account-scoped administrative message on a private per-account subject; only that account's worker is subscribed, so no other worker learns the `account_id` |
 | Publish (broker → one worker, login) | `WORKER.<login>.SIGNAL` | The signals of the strategies this worker is allowed, instead of `{strategy}` |
 | Publish (broker → one worker, login) | `WORKER.<login>.ADMIN` | Account-scoped administrative message, instead of `ADMIN.<market>.<gateway>.<account_id>` |
+| Request (broker → one worker, login) | `WORKER.<login>.ADMIN` | `PROP_REPORT` and `PROP_STATS_RESET`, the two messages a worker [answers](#prop-statistics-requests) |
 | Publish (broker → one worker, login) | `WORKER.<login>.SYSTEM` | `CRYPTO_LEVERAGE_INIT`, `WORKER_SETTINGS_UPDATE` and `WORKER_STRATEGIES_UPDATE`, instead of `SYSTEM` |
 | Publish (broker → workers) | `SYSTEM` | The `WORKER_CONNECTED_ACK` answering a worker's announcement (magic map, signal replay, crypto leverage), plus the `CRYPTO_LEVERAGE_INIT` pushed to already-connected workers on an admin change |
 | Publish (broker → broker) | `SIGNALS.<strategy>` (JetStream stream `SIGNALS`) | Durable webhook envelope buffer — the webhook endpoint enqueues here, the broker's own `SignalWorker` consumes and fans out to `{strategy}` |
@@ -45,9 +46,11 @@ On the HTTP path the same digest is sent as `Nats-Msg-Id`, so a re-POST inside t
 | --- | --- | --- | --- |
 | `broker`, `sys` | `NATS_TOKEN` | everything | everything |
 | `engine` (QTE) | `NATS_ENGINE_TOKEN` | `SIGNALS.>`, `SIGNALS_DEMO.>`, `CHARTS.>`, read-only state of the `SIGNALS` stream, the reply to a `CHART_REDRAW` | `CHART_REDRAW`, `_INBOX_engine.>` |
-| `<worker>` | its key | `TRADE.<worker>`, `WORKER_CONNECTED.<worker>` | `WORKER.<worker>.>`, `ADMIN`, `_INBOX_<worker>.>` |
+| `<worker>` | its key | `TRADE.<worker>`, `WORKER_CONNECTED.<worker>`, one reply to each request the broker sends it | `WORKER.<worker>.>`, `ADMIN`, `_INBOX_<worker>.>` |
 
 The first two are in [`config/nats/users.base.conf`](../config/nats/users.base.conf), which is tracked and holds no secret. A new subject for QTE goes there, and one for workers in `render_worker_entry` (`broker/services/nats_user_directory.py`); forgotten, NATS refuses it with a `Permissions Violation` in the client's log.
+
+The reply rights are `allow_responses`: the server lets a login publish once to the inbox of a request it received, and to no other. Only the broker may publish to a worker, so only the broker can be answered. A broker that writes worker entries differently from the one before it replaces them at start and has the server read them again; connected workers keep their connection and get the new rights at once.
 
 Replies come back on an inbox named after the login. JetStream hands the broker every signal, webhook token included, and every trade report on a subject under `_INBOX`, so nobody else may listen there. A client of your own must set the same prefix (`inbox_prefix` in nats-py), or its first request is refused.
 
@@ -407,3 +410,29 @@ An account that cannot be read is skipped rather than sent defaults.
 ```
 
 `strategies` is `null` for all and `[]` for none; the `WORKER_CONNECTED_ACK` carries the same field. `strategy_magic_map` also covers strategies the account still holds a position on. The worker subscribes to nothing new: it needs the magic numbers to place orders, and the list only to show it. One that is offline gets both in its next handshake.
+
+## Prop statistics requests
+
+A worker that trades a prop account keeps one row of statistics per UTC day, in its own database only. The broker asks for them, or has them deleted, when the owner runs `/dailyreport` or `/resetpropstats` in the bot. Both are core NATS requests to `WORKER.<login>.ADMIN`, answered on the request's inbox within 8 seconds (`broker/services/prop_stats_service.py`):
+
+```json
+{"action": "PROP_REPORT", "timestamp": "2027-01-01T10:00:00Z", "market": "FOREX", "gateway": "MT5", "account_id": "12345678"}
+{"action": "PROP_STATS_RESET", "timestamp": "2027-01-01T10:00:00Z", "market": "FOREX", "gateway": "MT5", "account_id": "12345678"}
+```
+
+`account_id` is the bare id, as in the other account-scoped `ADMIN` messages. The answers:
+
+```json
+{"ok": true, "action": "PROP_REPORT", "account_id": "12345678", "generated_at": "2027-01-01T10:00:00Z", "currency": "USD",
+ "total": {"capital": 10000.0, "balance": 1000.0, "real_balance": 9880.0, "trades": 12, "profit": 300.0, "loss": 420.0, "max_loss": 1000.0, "remaining_max_loss": 880.0},
+ "daily": {"day": "2027-01-01", "balance": -120.0, "trades": 3, "profit": 40.0, "loss": 160.0, "max_daily_loss": 300.0, "remaining_daily_loss": 180.0, "remaining_daily_equity": 150.0},
+ "unpriced_exits": 0}
+{"ok": true, "action": "PROP_STATS_RESET", "account_id": "12345678", "deleted_rows": 7}
+{"ok": false, "error": "PROP_DISABLED", "message": "…"}
+```
+
+- `error` is `PROP_DISABLED`, `WRONG_ACCOUNT`, `INVALID_REQUEST` or `UNAVAILABLE`. What the fields mean, and what the broker makes of each failure, is in [API](api.md#get-v1telegramtelegram_user_idprop-stats).
+- The broker ignores fields it does not know, and drops an answer that names another action or account.
+- **No answer to a reset does not mean that nothing was deleted**, and neither does `UNAVAILABLE` or a code the broker does not know. The bot says so instead of reporting a failure. While the broker is not connected to NATS it sends no request at all: nats-py would keep it and deliver it later.
+- A worker that is too old logs the unknown action and does not answer, which ends as a timeout. Update the broker first: until it has given the worker's login the right to reply, NATS refuses the answer.
+- Workers on the shared token have no login and cannot be asked.
