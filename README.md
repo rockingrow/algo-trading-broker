@@ -3,10 +3,10 @@
 # Algo Trading Broker
 
 A **trading signal broker** built with FastAPI and NATS. It sits between
-**signal producers** and the execution workers (MT5 / Binance VPS nodes):
-every signal is buffered on JetStream, persisted to PostgreSQL and fanned out
-on a per-strategy NATS subject; workers report their trades back on `TRADE`,
-and Telegram broadcasts and trade cards ride on the same events.
+**signal producers** and the execution workers (MT5 or cTrader for Forex,
+Binance for crypto). The broker buffers signals on JetStream, stores them in
+PostgreSQL and sends them on a per-strategy NATS subject. Workers report
+trades back on `TRADE`. Telegram broadcasts and trade cards use the same events.
 
 Two producers feed it today, through **one payload schema and one pipeline**:
 

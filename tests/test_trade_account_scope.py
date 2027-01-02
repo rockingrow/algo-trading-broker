@@ -10,8 +10,10 @@ could not tell a scoped query from an unscoped one.
 from __future__ import annotations
 
 import contextlib
+import csv
+import io
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 import pytest
@@ -141,6 +143,8 @@ async def _refs_shown_to(
   running = await trades_repo.list_open_by_account("555", **scope)
   assert [trade.id for trade in running] == [trade.id for trade in listed]
   assert await trades_repo.count_by_account("555", **scope) == len(listed)
+  exported = await trades_repo.list_all_by_account("555", **scope)
+  assert {trade.id for trade in exported} == {trade.id for trade in listed}
   return [trade.ref_id for trade in listed]
 
 
@@ -259,6 +263,42 @@ def test_telegram_endpoints_show_only_the_linked_account(
   assert trades.json()["page"]["total"] == len(all_refs)
   assert {trade["ref_id"] for trade in positions.json()["data"]} == open_refs
   assert positions.json()["count"] == len(open_refs)
+
+  export = client.get(f"/v1/telegram/{TELEGRAM_USER_ID}/trades/export")
+  assert export.headers["x-trade-count"] == str(len(all_refs))
+  rows = csv.DictReader(io.StringIO(export.content.decode("utf-8-sig"), newline=""))
+  assert {row["ref_id"] for row in rows} == all_refs
+
+
+async def test_the_export_is_complete_and_oldest_first(engine, trades_repo):
+  start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+  _add_account(engine, FOREX, "MT5", account_id="777")
+  with Session(engine) as session:
+    for day in reversed(range(150)):
+      trade = _trade(f"{day}", FOREX, "MT5", account_id="777")
+      trade.createdAt = start + timedelta(days=day)
+      session.add(trade)
+    session.commit()
+
+  exported = await trades_repo.list_all_by_account(
+    "777", market=FOREX, gateway="MT5", telegram_user_id=None
+  )
+  assert [trade.ref_id for trade in exported] == [str(day) for day in range(150)]
+
+
+async def test_an_export_that_cannot_be_read_raises(monkeypatch):
+  """``list_by_account`` answers ``[]`` here, which would read as "no trades"."""
+
+  @contextlib.asynccontextmanager
+  async def get_session():
+    raise ConnectionError("database unavailable")
+    yield
+
+  monkeypatch.setattr(repo_mod._session, "get_session", get_session)
+  with pytest.raises(ConnectionError):
+    await SqlAlchemyTradeRepository().list_all_by_account(
+      SHARED_ID, market=FOREX, gateway="MT5", telegram_user_id=None
+    )
 
 
 @pytest.mark.parametrize(

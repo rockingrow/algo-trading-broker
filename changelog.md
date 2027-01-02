@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Forex accounts can use `CTRADER` alongside `MT5` in account registration,
+  worker key binding and Telegram's gateway pickers. Deploy the broker and
+  bot before starting the cTrader worker. Crypto still uses `BINANCE`.
+- **`/dailyreport` shows the prop trading statistics of the active account**, as its
+  worker has them at that moment: the totals and the current UTC day. The broker
+  asks the worker over NATS (`PROP_REPORT`) and keeps no copy. The bot says so when
+  the worker is offline, does not answer, or has prop trading switched off. Backed by
+  `GET /v1/telegram/{telegram_user_id}/prop-stats`.
+- **`/resetpropstats` deletes those statistics on the worker** (`PROP_STATS_RESET`)
+  after a confirmation tap, and sets the totals to 0. Backed by `POST
+  /v1/telegram/{telegram_user_id}/prop-stats/reset`.
+- **`/exporttrades` sends the whole trade history of the active account as a CSV
+  file.** Numbers have a decimal point, and the bot warns that a spreadsheet set to
+  decimal commas misreads them. Backed by `GET /v1/telegram/{telegram_user_id}/trades/export`.
+- A worker's NATS login may answer a request the broker sends it, once per request.
+  The broker rewrites the existing logins when it starts; no key has to be issued
+  again. Deploy the broker and bot before the worker that answers. No database
+  change is required.
 - **Reply notices leave the public broadcast chats after a day.** An hourly job
   deletes each one 24 hours after it was posted, and a clean run deletes those of
   the trades it cleaned. Private chats keep theirs. Change the lifetime, or switch
@@ -16,10 +34,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   /admin/settings/public-reply-ttl`. Replies posted before the upgrade stay. Apply
   Alembic revision `b5d2f8a1c360` before starting the broker.
 
+### Changed
+
+- Forex workers now require an exact gateway match to update an existing
+  account or trade. [Check legacy rows](docs/database.md#before-enabling-ctrader)
+  before upgrading, and first update any worker older than 2026-07-19: it sends no
+  gateway and could not close its open trades. Migration `1a5a13884d8b` backfills verified MT5 rows and
+  stops the upgrade if any Forex account or open trade remains ambiguous
+  or an open broadcast has conflicting legacy and MT5 holders.
+
 ### Fixed
 
+- A market or gateway filter on an admin FLAT also limits which Telegram
+  cycles close. A worker outside the filter can still hold the position.
+  Signals no worker took stay open under such a filter; the bot, the admin
+  notice and `signals_left_open` in the API response now say how many.
+- `POST /admin/flat` reads a blank `gateway` as no filter. It sent the FLAT to
+  every worker but closed no Telegram cycle.
+- Text in the `/exporttrades` file can no longer start a formula after a `;` or
+  a line break, where a spreadsheet set to decimal commas begins a new cell.
+- The cTrader documentation and examples identify accounts by the
+  Open API `ctidTraderAccountId`. The displayed login is a separate field.
 - Closed Telegram cards now accept late PnL and exit reason corrections without repeating unchanged edits.
 - Telegram trade cards and lists now use worker-reported net position PnL. Closed cards show the strategy exit reason when supplied. Apply Alembic revision `8df12aeb6051` before starting the broker.
+- Migration `1a5a13884d8b` also runs on an empty database. It used the `TP1`
+  broadcast status in the transaction that adds it, so a new broker restarted
+  in a loop.
+- Migration `d9a3c6e1f472` joins `c41d7e09b2a5` and `b5d2f8a1c360`.
+- Migration `c41d7e09b2a5` joins `1a5a13884d8b` and `8df12aeb6051`. A database
+  that has only one of them gets the other on the next start. To roll back, name
+  the target: `make db-downgrade rev=f3b7c1d8e492`. Back up the database first: this
+  deletes the PnL and the exit reason of every trade, and a later upgrade does not
+  bring them back.
 
 ## [1.4.1] - 2026-12-28
 

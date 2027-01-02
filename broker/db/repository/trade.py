@@ -22,6 +22,7 @@ from broker.domain.trade_status import TradeStatusPolicy
 from broker.db.repository import _session
 from broker.db.repository._ownership import (
   account_owns_trade,
+  is_only_gateway,
   select_worker_account,
   stored_gateway,
 )
@@ -198,9 +199,12 @@ class SqlAlchemyTradeRepository:
     follow_exits: bool,
   ) -> Trade | None:
     """One transaction's worth of :meth:`upsert_by_position_event`."""
-    on_gateway = or_(Trade.gateway == event.gateway, Trade.gateway.is_(None))
+    # Different gateways can reuse both the account ID and position reference.
+    on_gateway = Trade.gateway == event.gateway
     if event.gateway is None:
       on_gateway = stored_gateway(Trade.gateway).is_(None)
+    elif is_only_gateway(market, event.gateway):
+      on_gateway = or_(on_gateway, Trade.gateway.is_(None))
 
     async with _session.get_session() as session:
       await self._upsert_account(session, event)
@@ -348,6 +352,31 @@ class SqlAlchemyTradeRepository:
     except Exception as exc:
       log.exception("Failed to fetch trades for account_id=%s: %s", account_id, exc)
       return []
+
+  async def list_all_by_account(
+    self,
+    account_id: str,
+    *,
+    market: MarketTypeEnum | None,
+    gateway: str | None,
+    telegram_user_id: int | None,
+  ) -> list[Trade]:
+    """Every trade of an account, oldest first, for the export.
+
+    Same scoping as ``list_by_account``, which its owner sees page by page. One
+    query rather than a loop over pages: a trade reported meanwhile would shift
+    them, and a row would be missing or there twice.
+
+    Raises on a database error. An empty list is an answer here ("no trades"),
+    and must not also be what a failure looks like.
+    """
+    async with _session.get_session() as session:
+      result = await session.execute(
+        select(Trade)
+        .where(*_account_scope(account_id, market, gateway, telegram_user_id))
+        .order_by(Trade.createdAt, Trade.id)
+      )
+      return list(result.scalars().all())
 
   async def get_for_telegram_user(
     self,

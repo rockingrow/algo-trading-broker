@@ -1,0 +1,7 @@
+{
+  "action": "PROP_STATS_RESET",
+  "timestamp": "2027-01-04T08:00:00Z",
+  "market": "FOREX",
+  "gateway": "MT5",
+  "account_id": "123456"
+}

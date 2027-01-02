@@ -6,7 +6,7 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
 from broker.api.telegram.dependencies import (
   NO_SUCH_TRADE_RESPONSE,
@@ -17,6 +17,7 @@ from broker.api.telegram.dependencies import (
 )
 from broker.db.models import Account, Trade
 from broker.helpers.trade_card import is_terminal
+from broker.helpers.trade_csv import export_filename, render_trades_csv
 from broker.interfaces import SignalBroadcaster, SignalPublisher, TradeRepository
 from broker.logger import get_logger
 from broker.openapi import AUTH_RESPONSES
@@ -68,6 +69,59 @@ async def list_trades(
     page=PageMeta(
       total=total, limit=limit, offset=offset, order=order, order_by=order_by
     ),
+  )
+
+
+# Declared before ``/trades/{trade_id}``: routes are tried in order, and that one
+# would take "export" for a malformed trade id.
+@router.get(
+  "/{telegram_user_id}/trades/export",
+  summary="Download every trade of the caller's linked account as CSV",
+  response_class=Response,
+  responses={
+    200: {
+      "content": {"text/csv": {}},
+      "description": "The file. `X-Trade-Count` says how many trades it holds.",
+    },
+    **AUTH_RESPONSES,
+    **NOT_LINKED_RESPONSE,
+    503: {"description": "The trades could not be read."},
+  },
+)
+async def export_trades(
+  telegram_user_id: int,
+  account: Account = Depends(get_linked_account),
+  trades_repo: TradeRepository = Depends(get_trade_repository),
+) -> Response:
+  """The whole history behind ``GET …/trades``, in one UTF-8 file.
+
+  An account without trades gets a file with the header row only and a count of
+  0. A database error is a 503, never an empty file.
+  """
+  try:
+    trades = await trades_repo.list_all_by_account(
+      account.account_id,
+      market=account.market,
+      gateway=account.gateway,
+      telegram_user_id=telegram_user_id,
+    )
+  except Exception as exc:
+    log.exception("Trade export failed account_id=%s: %s", account.account_id, exc)
+    raise HTTPException(
+      status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+      detail="The trades could not be read",
+    ) from exc
+
+  # Years of trades take a moment to write out, and signals share this event loop.
+  content = await asyncio.to_thread(render_trades_csv, trades)
+  log.info("Trades exported account_id=%s count=%d", account.account_id, len(trades))
+  return Response(
+    content=content,
+    media_type="text/csv; charset=utf-8",
+    headers={
+      "Content-Disposition": f'attachment; filename="{export_filename(account)}"',
+      "X-Trade-Count": str(len(trades)),
+    },
   )
 
 

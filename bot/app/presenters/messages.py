@@ -188,11 +188,76 @@ def format_command_result(result: dict[str, Any]) -> str:
   # Unknown actions fall through escaped, so a new broker enum still displays.
   action = _ACTION_LABEL.get(str(result.get("action")), _esc(result.get("action")))
   scope = _esc(result.get("scope"))
-  return (
+  text = (
     f"{emojis.CHECK} Command <b>{action}</b> done\n"
     f"Scope: <code>{scope}</code>\n\n"
     "<i>The command has been dispatched to the worker via the broker.</i>"
   )
+  if left_open := result.get("signals_left_open"):
+    text += (
+      f"\n\n{emojis.WARNING} Signals still open on Telegram that no worker took: "
+      f"<b>{_esc(left_open)}</b>. A market or gateway filter does not close them."
+    )
+  return text
+
+
+def _account_label(account: dict[str, Any]) -> str:
+  """``12345678 (FOREX/MT5)``: an id alone may exist on two gateways."""
+  kind = "/".join(
+    str(part) for part in (account.get("market"), account.get("gateway")) if part
+  )
+  return f"<code>{_esc(account.get('account_id'))}</code>" + (
+    f" ({_esc(kind)})" if kind else ""
+  )
+
+
+def _prop_line(label: str, value: Any) -> str:
+  """One amount or count. Counts come as ``int`` from the broker and amounts of
+  money as ``float``, and are shown accordingly.
+
+  Nothing can remain below 0: there the limit has been exceeded, and the line says
+  by how much, in the words of the worker's own messages."""
+  over = ""
+  if label.startswith("Remaining") and value < 0:
+    over, value = f" (exceeded by {_fmt_num(-value)})", 0.0
+  shown = f"{value:,}" if isinstance(value, int) else _fmt_num(value)
+  return f"• {label}: <b>{shown}</b>{over}"
+
+
+def _prop_block(title: str, *lines: tuple[str, Any]) -> str:
+  """A titled list of the lines that have a value."""
+  return "\n".join(
+    [f"<b>{title}</b>"]
+    + [_prop_line(label, value) for label, value in lines if value is not None]
+  )
+
+
+# What to tell the owner for each code the broker answers (``PropErrorEnum``).
+_PROP_ERRORS = {
+  "PROP_DISABLED": "Prop trading is off on this account's worker, so it keeps no "
+  "prop statistics.",
+  "NO_WORKER": "No worker has been set up for this account yet.",
+  "WORKER_OFFLINE": "The worker is offline. Start it and try again.",
+  "WORKER_TIMEOUT": "The worker is connected but did not answer. It may be busy, or "
+  "too old to know this command: update it if this keeps happening.",
+  "INVALID_REPLY": "The worker's answer could not be read. The broker and the worker "
+  "may be on versions that do not match.",
+  "INVALID_REQUEST": "The worker did not understand the request. The broker and the "
+  "worker may be on versions that do not match.",
+  "WRONG_ACCOUNT": "The worker is trading another account than this one.",
+  "UNAVAILABLE": "The worker cannot read its statistics right now. Try again later.",
+  "BROKER_UNREACHABLE": "The broker could not be reached. Try again later.",
+  "BROKER_DISCONNECTED": "The broker has lost its connection to the workers. Try again "
+  "in a minute.",
+  "ACCOUNT_SWITCHED": "Another account is active now. Run /resetpropstats again.",
+}
+
+# Codes after which a reset may have been carried out: the answer is missing, or the
+# worker failed on the way. ``UNAVAILABLE`` also stands for every code of a newer
+# worker that the broker does not know.
+_PROP_RESET_UNSURE = frozenset(
+  {"WORKER_TIMEOUT", "INVALID_REPLY", "NO_ANSWER", "UNAVAILABLE"}
+)
 
 
 class UserMessages:
@@ -201,11 +266,14 @@ class UserMessages:
   COMMANDS_HINT = (
     "<b>Available commands</b>\n"
     "/trades — Recent trades\n"
+    "/exporttrades — All trades as a CSV file\n"
+    "/dailyreport — Prop report: total and today\n"
     "/flat — Close all positions\n"
     "/prevent — Block new orders\n"
     "/allow — Allow new orders\n"
     "/maxorders — Max open positions\n"
     "/risk — Risk level of new entries\n"
+    "/resetpropstats — Delete the prop statistics\n"
     "/signal — Show a signal by its id\n"
     "/status — Account info + open positions\n"
     "/myaccounts — List linked accounts\n"
@@ -300,18 +368,106 @@ class UserMessages:
     )
 
   @staticmethod
+  def format_export_caption(count: int) -> str:
+    return (
+      f"{emojis.CHART} <b>{count:,} trade{'' if count == 1 else 's'}</b>, oldest "
+      "first. Times are in UTC.\n\n"
+      f"{emojis.WARNING} Numbers have a decimal point. A spreadsheet set to decimal "
+      "commas reads <code>156.123</code> as 156123: set it to a decimal point before "
+      "you open the file."
+    )
+
+  @staticmethod
+  def format_prop_report(report: dict[str, Any], tz_offset_hours: float) -> str:
+    """``/dailyreport``: the worker's totals, then today's row.
+
+    A limit the worker reports as ``null`` is one it does not have or could not
+    read. Its line is left out rather than shown empty."""
+    total, daily = report.get("total") or {}, report.get("daily") or {}
+    currency = f" · {_esc(report['currency'])}" if report.get("currency") else ""
+    blocks = [
+      f"{emojis.CHART} <b>Prop report</b>\n"
+      f"Account: {_account_label(report)}{currency}\n"
+      f"As of {_esc(format_local_time(report.get('generated_at'), tz_offset_hours))}",
+      _prop_block(
+        "TOTAL",
+        ("Capital", total.get("capital")),
+        ("Balance (sizes entries)", total.get("balance")),
+        ("Real balance", total.get("real_balance")),
+        ("Trades", total.get("trades")),
+        ("Profit", total.get("profit")),
+        ("Loss", total.get("loss")),
+        ("Max loss", total.get("max_loss")),
+        ("Remaining max loss", total.get("remaining_max_loss")),
+      ),
+      _prop_block(
+        f"DAILY · {_esc(daily.get('day'))} (UTC day)",
+        ("Balance", daily.get("balance")),
+        ("Trades", daily.get("trades")),
+        ("Profit", daily.get("profit")),
+        ("Loss", daily.get("loss")),
+        ("Max daily loss", daily.get("max_daily_loss")),
+        ("Remaining daily loss", daily.get("remaining_daily_loss")),
+        ("Remaining daily equity", daily.get("remaining_daily_equity")),
+      ),
+    ]
+    unpriced = int(report.get("unpriced_exits") or 0)
+    if unpriced > 0:
+      exits = "1 closed exit has" if unpriced == 1 else f"{unpriced} closed exits have"
+      blocks.append(
+        f"{emojis.WARNING} {exits} no PnL from the platform, so the numbers above "
+        "may be incomplete. Counted over all days on record, not only today."
+      )
+    return "\n\n".join(blocks)
+
+  @staticmethod
+  def format_prop_reset_confirm(account: dict[str, Any]) -> str:
+    return (
+      f"{emojis.WARNING} <b>Delete the prop statistics</b> of account "
+      f"{_account_label(account)}?\n\n"
+      "This deletes every daily row on the worker and sets the totals to 0: "
+      "trades, profit and loss start again from nothing. "
+      "<b>It cannot be undone.</b>\n\n"
+      "Open positions and the trades in /trades are not touched."
+    )
+
+  @staticmethod
+  def format_prop_reset_done(result: dict[str, Any]) -> str:
+    rows = int(result.get("deleted_rows") or 0)
+    return (
+      f"{emojis.CHECK} <b>Prop statistics deleted</b>\n"
+      f"Account: {_account_label(result)}\n"
+      f"Rows deleted: <b>{rows:,}</b>\n\n"
+      "The totals are back to 0. See /dailyreport."
+    )
+
+  @staticmethod
+  def format_prop_error(code: Optional[str]) -> str:
+    """Why there is no report. The user can act on most of these."""
+    return f"{emojis.WARNING} " + _PROP_ERRORS.get(
+      str(code), "The report could not be read. Try again later."
+    )
+
+  @staticmethod
+  def format_prop_reset_error(code: Optional[str]) -> str:
+    """Why a reset failed, and whether it may have happened all the same."""
+    if code in _PROP_RESET_UNSURE:
+      return (
+        f"{emojis.WARNING} <b>The reset was not confirmed.</b> The statistics may or "
+        "may not have been deleted. Check with /dailyreport before you try again. "
+        "An older worker version does not know this command."
+      )
+    reason = _PROP_ERRORS.get(str(code), "Try again later.")
+    return f"{emojis.WARNING} Nothing was deleted. {reason}"
+
+  @staticmethod
   def format_broadcast_subscription(subscribed: bool, account: dict[str, Any]) -> str:
     """Confirm a /subscribe or /unsubscribe, naming the account it applied to.
 
     The opt-in is per account, so a bare "Subscribed." would leave a user with
     several accounts guessing which one they just changed. *account* is what the
     broker echoed back (``account_id``, ``market``, ``gateway``)."""
-    kind = "/".join(
-      str(part) for part in (account.get("market"), account.get("gateway")) if part
-    )
-    label = f"<code>{_esc(account.get('account_id'))}</code>" + (
-      f" ({_esc(kind)})" if kind else ""
-    )
+    label = _account_label(account)
     if subscribed:
       return (
         f"{emojis.CHECK} <b>Subscribed</b> — {label}\n\n"

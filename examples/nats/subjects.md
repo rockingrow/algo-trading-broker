@@ -20,6 +20,17 @@ in the `accounts` table (e.g. `123456`, used on `ADMIN`/`TRADE`) and the
 **worker id** `<market>-<gateway>-<account_id>` (e.g. `CRYPTO-BINANCE-7654321`,
 used on `SYSTEM`).
 
+For a cTrader worker configured with `account_id = 123456` and `login = 7890`,
+only `ctidTraderAccountId` (`123456`) identifies the account on the broker.
+The displayed `traderLogin` (`7890`) stays on the Worker. Use these fields
+in the [handshake](system.worker_connected.json) and [trade report](trade.created.opened.json).
+
+| Message | `market` | `gateway` | `account_id` |
+| --- | --- | --- | --- |
+| `WORKER_CONNECTED` | `FOREX` | `CTRADER` | `FOREX-CTRADER-123456` |
+| `TRADE` | `FOREX` | `CTRADER` | `123456` |
+| Account-scoped `ADMIN` | `FOREX` | `CTRADER` | `123456` |
+
 **Two sets of subjects.** The ones below are for workers on the shared token. A
 worker with a login of its own (the broker runs with `NATS_USER=broker`)
 exchanges the same payloads on subjects that carry its login, and may use no
@@ -38,7 +49,7 @@ Its strategies are chosen on the broker, not by what it subscribes to or
 announces. See [docs/nats.md](../../docs/nats.md#worker-keys).
 
 **These files are shared, byte for byte.** `algo-trading-worker/examples/nats/`
-holds the same `entry`, `close`, `admin`, `system` and `trade` files, and
+holds the same `entry`, `close`, `admin`, `reply`, `system` and `trade` files, and
 `quant-trading-engine/examples/algo-trading-broker/` the same `chart_*` and drill
 files. Each one is written exactly as its sender's model sends it, `null` fields
 included. Change one here and copy it there; `tests/test_message_contracts.py`
@@ -136,6 +147,25 @@ private subject.
 | `FLAT` | everything | `ADMIN` (broadcast) | [`admin.flat.all.json`](admin.flat.all.json) |
 | `BLOCK_SIGNAL` | one account | `ADMIN.FOREX.MT5.123456` (private) | [`admin.block_signal.json`](admin.block_signal.json) |
 | `ALLOW_SIGNAL` | one account | `ADMIN.FOREX.MT5.123456` (private) | [`admin.allow_signal.json`](admin.allow_signal.json) |
+
+### `WORKER.<login>.ADMIN` — prop statistics requests
+
+`PROP_REPORT` and `PROP_STATS_RESET` are the only `ADMIN` messages with an answer.
+They are core NATS requests, sent to one worker with a login of its own and never
+on the `ADMIN` subjects above, and their payload is a `PropRequest`: `action`,
+`timestamp`, `market`, `gateway` and the bare `account_id`, all required. The
+worker answers once, on the request's reply inbox, within 8 seconds.
+
+| Action | Request | Answer |
+| ------ | ------- | ------ |
+| `PROP_REPORT` — read the statistics | [`admin.prop_report.json`](admin.prop_report.json) | [`reply.prop_report.json`](reply.prop_report.json) |
+| `PROP_STATS_RESET` — delete every row, cannot be undone | [`admin.prop_stats_reset.json`](admin.prop_stats_reset.json) | [`reply.prop_stats_reset.json`](reply.prop_stats_reset.json) |
+| either, refused | | [`reply.refused.json`](reply.refused.json) |
+
+`error` is `PROP_DISABLED`, `WRONG_ACCOUNT`, `INVALID_REQUEST` or `UNAVAILABLE`.
+`total.balance`, `real_balance`, `remaining_max_loss`, `remaining_daily_loss` and
+`remaining_daily_equity` may be `null`. See
+[docs/nats.md](../../docs/nats.md#prop-statistics-requests).
 
 ## `SYSTEM` — configuration & handshake replies (broker side)
 

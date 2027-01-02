@@ -11,7 +11,7 @@ from broker.constants import (
   MIN_PUBLIC_REPLY_TTL_SECONDS,
 )
 from broker.domain.broadcast_expiry import is_valid_notice_ttl
-from broker.schemas.account_schema import MarketTypeEnum
+from broker.schemas.account_schema import MarketTypeEnum, clean_gateway
 from broker.schemas.core import (
   BroadcastAudienceEnum,
   BroadcastCleanRunStateEnum,
@@ -242,6 +242,17 @@ class AdminResponse(BaseModel):
   scope: str
 
 
+class FlatResponse(AdminResponse):
+  """Answer of POST /flat.
+
+  ``signals_left_open`` counts the open Telegram signals in the strategy/symbol
+  scope that no worker took. Only a market or gateway filter leaves them open, so
+  it is ``None`` for any other scope, and when the count could not be read.
+  """
+
+  signals_left_open: Optional[int] = None
+
+
 class CreateAccountRequest(BaseModel):
   """Request body for POST /admin/accounts — manually register an account
   ahead of any trade/handshake, e.g. so an admin can hand a link token to the
@@ -281,6 +292,12 @@ class FlatRequest(BaseModel):
   account_id: Optional[str] = None
   market: Optional[MarketTypeEnum] = None
   gateway: Optional[str] = None
+
+  @field_validator("gateway")
+  @classmethod
+  def _blank_gateway_is_no_filter(cls, gateway: str | None) -> str | None:
+    """A blank one would name a gateway no worker has, and close nothing."""
+    return clean_gateway(gateway)
 
   @model_validator(mode="after")
   def _require_market_gateway_with_account_id(self) -> "FlatRequest":

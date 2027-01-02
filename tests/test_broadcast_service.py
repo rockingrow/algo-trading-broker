@@ -20,6 +20,7 @@ import asyncio
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -222,11 +223,11 @@ class FakeBroadcastRepository:
     if self.fail_close:
       raise RuntimeError("db down")
 
-    def same_account(worker):
+    def in_scope(worker):
       return (
-        worker.account_id == account_id
+        (account_id is None or worker.account_id == account_id)
         and (market is None or worker.market == market)
-        and (not gateway or worker.gateway == gateway)
+        and (gateway is None or worker.gateway == gateway)
       )
 
     matched = []
@@ -237,14 +238,13 @@ class FakeBroadcastRepository:
         continue
       if symbol and cycle.symbol != symbol:
         continue
-      if account_id:
+      if account_id is not None or market is not None or gateway is not None:
         workers = list(self.workers.get(cycle.id, {}).values())
         took_it = any(
-          same_account(w) and w.latest_status != TradeStatusEnum.REJECTED
-          for w in workers
+          in_scope(w) and w.latest_status != TradeStatusEnum.REJECTED for w in workers
         )
         held_by_other = any(
-          not same_account(w)
+          not in_scope(w)
           and w.latest_status
           in (TradeStatusEnum.OPENED, TradeStatusEnum.PARTIALLY_CLOSED)
           for w in workers
@@ -1303,18 +1303,30 @@ async def test_private_body_carries_the_worker_table():
   writer, repo = _writer()
   await writer.broadcast(_payload())
   await writer.record_execution(_trade_event())
+  await writer.record_execution(
+    _trade_event(
+      gateway="CTRADER", account_name="Private account", account_balance=98765
+    )
+  )
 
   dispatcher, channel = _dispatcher(repo, private=("-100",), public="-300")
   await dispatcher.dispatch(_cycle_of(repo).id)
 
   bodies = {chat_id: text for chat_id, text in channel.sent}
-  assert "Workers (1)" in bodies["-100"]
+  assert "Workers (2)" in bodies["-100"]
   assert "MT5 ****5678" in bodies["-100"]
+  assert "CTRADER ****5678" in bodies["-100"]
   assert "OPENED" in bodies["-100"]
   assert "Strategy:" in bodies["-100"]
   # The public copy stays the bare cycle body.
   assert "Workers" not in bodies["-300"]
   assert "Strategy:" not in bodies["-300"]
+  assert "CTRADER" not in bodies["-300"]
+  assert "****5678" not in bodies["-300"]
+  for body in bodies.values():
+    assert "12345678" not in body
+    assert "Private account" not in body
+    assert "98765" not in body
 
 
 async def test_worker_status_change_edits_the_private_message():
@@ -1896,6 +1908,32 @@ async def test_admin_flat_swallows_a_repository_failure():
   repo.fail_close = True
 
   assert await writer.record_admin_flat(timestamp=_FLATTED_AT) == 0
+
+
+async def test_signals_without_workers_are_counted_in_scope():
+  writer, repo = _writer()
+  repo.count_open_cycles_without_workers = AsyncMock(return_value=2)
+
+  assert await writer.count_signals_without_workers(strategy="s", symbol="X") == 2
+  repo.count_open_cycles_without_workers.assert_awaited_once_with(
+    strategy="s", symbol="X"
+  )
+
+
+async def test_a_failed_count_of_signals_is_unknown_not_an_error():
+  writer, repo = _writer()
+  repo.count_open_cycles_without_workers = AsyncMock(side_effect=RuntimeError("down"))
+
+  assert await writer.count_signals_without_workers() is None
+
+
+async def test_signals_are_not_counted_while_telegram_is_off(monkeypatch):
+  writer, repo = _writer()
+  repo.count_open_cycles_without_workers = AsyncMock(return_value=2)
+  monkeypatch.setattr(bs.settings.telegram, "ENABLED", False)
+
+  assert await writer.count_signals_without_workers() is None
+  repo.count_open_cycles_without_workers.assert_not_awaited()
 
 
 async def test_admin_flat_edits_the_header_and_announces_the_close():

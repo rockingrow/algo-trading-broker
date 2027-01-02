@@ -59,6 +59,7 @@ Every probe is read-only.
 | ----------------------------- | ------------------------------------------- |
 | `make db-upgrade` | Apply all pending migrations (`upgrade head`) |
 | `make db-downgrade` | Roll back one migration step |
+| `make db-downgrade rev=<id>` | Roll back to that revision. Needed where a revision joins two others: one step down is then ambiguous, and Alembic stops with `Ambiguous walk`. From `d9a3c6e1f472`, `rev=f3b7c1d8e492` takes back all five revisions of that release. This deletes the PnL and the exit reason of every trade, and a later upgrade adds the columns back empty: back up the database first |
 | `make db-history` | Show full migration history |
 | `make db-current` | Show current revision in the database |
 | `make db-revision m='msg'` | Generate a new auto-migration file |

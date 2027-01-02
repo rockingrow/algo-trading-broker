@@ -131,7 +131,7 @@ docs:
     | --- | --- | --- | --- |
     | 1 | [List Accounts](bruno/admin/Accounts/List%20Accounts.yml) | `GET {{url}}/v1/accounts` | Every registered account, each with its current link token and linked bot users |
     | 2 | [Trades](bruno/admin/Accounts/Trades.yml) | `GET {{url}}/v1/{account_id}/trades` | Paginated trade list for any account_id; query params: `offset` (default `0`), `limit` (optional, default `20`) |
-    | 3 | [Create Account](bruno/admin/Accounts/Create%20Account.yml) | `POST {{url}}/admin/accounts` | Pre-register an account before it has traded. Body: `market`, `gateway`, `account_id`, `account_name` |
+    | 3 | [Create Account](bruno/admin/Accounts/Create%20Account.yml) | `POST {{url}}/admin/accounts` | Use `FOREX/CTRADER` with the Open API `ctidTraderAccountId` as the bare `account_id`. The displayed cTrader login may differ. Other pairs are `FOREX/MT5` and `CRYPTO/BINANCE`. |
     | 4 | [Rotate Link Token](bruno/admin/Accounts/Rotate%20Link%20Token.yml) | `POST {{url}}/admin/accounts/{account_uuid}/link-token/rotate` | Issues a fresh link token, revoking every still-valid one and unlinking every bot user of that account. No body |
     | 5 | [Link Telegram](bruno/admin/Accounts/Link%20Telegram.yml) | `POST {{url}}/admin/accounts/{account_uuid}/link-telegram` | Admin-bind a Telegram user to an account directly, skipping the token flow. Body: `telegram_user_id` |
 

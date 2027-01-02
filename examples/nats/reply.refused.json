@@ -1,0 +1,5 @@
+{
+  "ok": false,
+  "error": "PROP_DISABLED",
+  "message": "Prop trading is off on this worker."
+}

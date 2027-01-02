@@ -72,9 +72,12 @@ Missing or invalid keys return `401 Unauthorized`. If `BROKER_API_KEY` is unset,
 | `GET /v1/telegram/{telegram_user_id}/accounts` | `X-API-KEY` |
 | `POST /v1/telegram/{telegram_user_id}/active-account` | `X-API-KEY` |
 | `GET /v1/telegram/{telegram_user_id}/trades` | `X-API-KEY` |
+| `GET /v1/telegram/{telegram_user_id}/trades/export` | `X-API-KEY` |
 | `GET /v1/telegram/{telegram_user_id}/trades/{trade_id}` | `X-API-KEY` |
 | `POST /v1/telegram/{telegram_user_id}/trades/{trade_id}/exit` | `X-API-KEY` |
 | `GET /v1/telegram/{telegram_user_id}/positions` | `X-API-KEY` |
+| `GET /v1/telegram/{telegram_user_id}/prop-stats` | `X-API-KEY` |
+| `POST /v1/telegram/{telegram_user_id}/prop-stats/reset` | `X-API-KEY` |
 | `POST /v1/telegram/{telegram_user_id}/commands/flat` | `X-API-KEY` |
 | `POST /v1/telegram/{telegram_user_id}/commands/prevent` | `X-API-KEY` |
 | `POST /v1/telegram/{telegram_user_id}/unlink` | `X-API-KEY` |
@@ -288,7 +291,7 @@ Returns all trading accounts ordered by most recent activity. Requires the `X-AP
 `account_bot_links`); it is empty for an unclaimed account, and can hold more
 than one id since an account may be managed by several people.
 
-Accounts are automatically created or updated each time a `TRADE` event arrives from a worker (or manually via `POST /admin/accounts`, below). `gateway` records the exchange the account trades through (e.g. `MT5` for forex, `BINANCE` for crypto), taken from the `TRADE` event; combined with `market` and `account_id` it forms the `<market>-<gateway>-<account_id>` worker id the broker uses to address `SYSTEM` messages.
+The broker creates or updates accounts on worker connection and on each `TRADE` event. An admin can also register one via `POST /admin/accounts` before the worker connects. The broker uses `<market>-<gateway>-<account_id>` to address `SYSTEM` messages.
 
 `account_id` alone is **not** unique — the same bare id can exist under a different `market`/`gateway` pair (two unrelated real accounts, e.g. an MT5 login and a Binance account, can coincidentally share a number). The unique key is the full `(market, gateway, account_id)` triple.
 
@@ -309,7 +312,15 @@ Manually registers an account — `market`, `gateway`, and an `account_id` chose
 }
 ```
 
-`gateway` must be valid for `market` (currently `FOREX` → `MT5`, `CRYPTO` → `BINANCE`) or the request is rejected with `422`. `account_id` may not contain `:` or whitespace (it's embedded verbatim in the Telegram bot's callback data) and must be at most 50 characters. Returns `409` if the `(market, gateway, account_id)` triple already exists — reusing the same `account_id` under a *different* gateway is allowed and creates a distinct account.
+`FOREX` accepts `MT5` and `CTRADER`. `CRYPTO` accepts only `BINANCE`. Other combinations return `422`.
+
+For cTrader register the Open API `ctidTraderAccountId` as a decimal string.
+It is the Worker's `[ctrader].account_id`. The displayed `traderLogin` is
+separate. Using it here can create a second account with different links and
+settings. [Trade reports](nats.md#trade-events) use the same bare account ID.
+The [handshake](nats.md#system-handshake) uses the full worker ID.
+
+`account_id` may not contain `:` or whitespace (it's embedded verbatim in the Telegram bot's callback data) and must be at most 50 characters. The endpoint returns `409` if the `(market, gateway, account_id)` triple already exists. The same ID on MT5 and cTrader identifies two distinct accounts.
 
 **Response** (`201`): the created account, shaped like a row in [`GET /v1/accounts`](#get-v1accounts) — including a freshly generated `link_token`.
 
@@ -521,6 +532,93 @@ The risk level the owner picked for the caller's **active** account. Requires th
 ## POST `/v1/telegram/{telegram_user_id}/settings/risk-level`
 
 Sets that level. Same body and same response as the `GET`. The body may also name the account it is meant for, `"account_id": "<UUID>"`: when another one is active, nothing is changed and the answer is `409`. The bot always sends it, so a tap cannot reach an account the owner switched to meanwhile. Anything but a whole number from `0` to `5` is `422`. Persisted first and then pushed as a `SYSTEM.WORKER_SETTINGS_UPDATE`, like the cap above, with the same `500` when it cannot be stored. Open positions are not changed.
+
+---
+
+## GET `/v1/telegram/{telegram_user_id}/trades/export`
+
+Every trade of the caller's **active** account as one CSV file, oldest first: the rows behind `GET …/trades`, scoped the same way, without the page limit. Requires the `X-API-KEY` header.
+
+- `Content-Type: text/csv; charset=utf-8`, with a byte order mark so that Excel reads it as UTF-8. `Content-Disposition` names the file after the account, e.g. `trades_FOREX_MT5_12345678.csv`.
+- `X-Trade-Count` is the number of trades. `0` comes with a file holding the header row only.
+- The columns are the fields of `GET …/trades`. `createdAt` and `updatedAt` become `created_at_utc` and `updated_at_utc`, written `YYYY-MM-DD HH:MM:SS` in UTC.
+- Text that a spreadsheet would run as a formula (it starts with `=`, `+`, `-`, `@`, a tab or a line break, leading blanks ignored) gets a `'` in front. Numbers are left alone.
+- Numbers have a decimal point and no thousands separator. A spreadsheet set to decimal commas misreads them: Excel takes `156.123` for 156123.
+
+`404` when the Telegram user has no linked account, `503` when the trades cannot be read: a failure never looks like an empty history.
+
+---
+
+## GET `/v1/telegram/{telegram_user_id}/prop-stats`
+
+The prop trading statistics of the caller's **active** account, read from its worker while the caller waits. The broker keeps no copy. Requires the `X-API-KEY` header.
+
+```json
+{
+  "account_id": "12345678",
+  "market": "FOREX",
+  "gateway": "MT5",
+  "generated_at": "2027-01-01T10:00:00Z",
+  "currency": "USD",
+  "total": {
+    "capital": 10000.0,
+    "balance": 1000.0,
+    "real_balance": 9880.0,
+    "trades": 12,
+    "profit": 300.0,
+    "loss": 420.0,
+    "max_loss": 1000.0,
+    "remaining_max_loss": 880.0
+  },
+  "daily": {
+    "day": "2027-01-01",
+    "balance": -120.0,
+    "trades": 3,
+    "profit": 40.0,
+    "loss": 160.0,
+    "max_daily_loss": 300.0,
+    "remaining_daily_loss": 180.0,
+    "remaining_daily_equity": 150.0
+  },
+  "unpriced_exits": 0
+}
+```
+
+`total.balance` is the amount the worker sizes entries from, `total.real_balance` the live balance on the platform. `loss` is a positive amount. `daily.day` is a UTC day. An amount the worker has no value for is `null`: `total.balance` when live equity sizes the entries, `real_balance` until the platform has been read, and `remaining_max_loss`, `remaining_daily_loss` and `remaining_daily_equity` while their limit does not come into play. A negative `remaining_*` is how far a limit has been exceeded. `unpriced_exits` counts the closed exits the platform reported no PnL for, over all recorded days like the totals. The other numbers miss them.
+
+A failure carries a code: `{"detail": {"code": "WORKER_OFFLINE", "message": "…"}}`.
+
+| Status | `code` | Meaning |
+| ------ | ------ | ------- |
+| `409` | `PROP_DISABLED` | Prop trading is off on that worker |
+| `409` | `WRONG_ACCOUNT` | The worker trades another account |
+| `502` | `INVALID_REQUEST` | The worker did not understand the request |
+| `502` | `INVALID_REPLY` | The worker's answer is unreadable or about another account |
+| `503` | `NO_WORKER` | No worker key is tied to the account. Always so on the shared NATS token, where workers have no login |
+| `503` | `WORKER_OFFLINE` | Nobody listens on the worker's subject |
+| `503` | `BROKER_DISCONNECTED` | The broker itself has lost NATS; nothing was sent |
+| `503` | `UNAVAILABLE` | The worker could not do it right now, or gave a code this broker does not know |
+| `504` | `WORKER_TIMEOUT` | The worker is connected but did not answer within 8 s. One that is too old never does |
+
+`404` when the Telegram user has no linked account.
+
+---
+
+## POST `/v1/telegram/{telegram_user_id}/prop-stats/reset`
+
+Has the worker delete every daily row of that account. The totals start again at 0. **It cannot be undone.** Requires the `X-API-KEY` header.
+
+```json
+{ "account_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6" }
+```
+
+`account_id` is the UUID of the account the user confirmed, and is required: when another one is active, nothing is deleted and the answer is `409` with the code `ACCOUNT_SWITCHED`.
+
+```json
+{ "account_id": "12345678", "market": "FOREX", "gateway": "MT5", "deleted_rows": 7 }
+```
+
+Failures are those of the `GET`. After `WORKER_TIMEOUT` and `INVALID_REPLY` the rows **may have been deleted**, since only the answer is missing. The same goes for `UNAVAILABLE`, which also stands for a code this broker does not know. After every other code they were not.
 
 ---
 
@@ -873,4 +971,6 @@ Publishes a `FLAT` directive to workers over NATS. Scope can be narrowed by pass
 
 Omit all fields (or send an empty body `{}`) to flat every open position across all workers.
 
-When `account_id` is set, `market` and `gateway` are **required** with it (422 otherwise) — since `account_id` is no longer globally unique (see [`accounts` table](database.md#accounts-table)), all three together identify one account. The FLAT is then published to the private subject `ADMIN.<market>.<gateway>.<account_id>` that **only that account's worker** is subscribed to, so no other worker ever sees the `account_id` and each worker stays isolated to its own account. Omitting `account_id` (a strategy/symbol-scoped or flat-everything directive) broadcasts on the shared `ADMIN` subject to **every** connected worker, which filters for itself client-side (worker-side code, outside this repo).
+When `account_id` is set, `market` and `gateway` are **required** with it (422 otherwise) — since `account_id` is no longer globally unique (see [`accounts` table](database.md#accounts-table)), all three together identify one account. The FLAT is then published to the private subject `ADMIN.<market>.<gateway>.<account_id>` that **only that account's worker** is subscribed to, so no other worker ever sees the `account_id` and each worker stays isolated to its own account. Omitting `account_id` (a strategy/symbol-scoped or flat-everything directive) broadcasts on the shared `ADMIN` subject to **every** connected worker, which filters for itself client-side (worker-side code, outside this repo). A blank `gateway` counts as omitted.
+
+The response carries `signals_left_open` besides `action` and `scope`. With a `market` or `gateway` filter and no `account_id`, it is the number of open Telegram signals in the `strategy` / `symbol` scope that no worker took: such a filter never closes them. It is `null` for any other scope, with Telegram off, or when the count could not be read.

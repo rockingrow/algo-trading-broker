@@ -1,0 +1,6 @@
+{
+  "ok": true,
+  "action": "PROP_STATS_RESET",
+  "account_id": "123456",
+  "deleted_rows": 1
+}

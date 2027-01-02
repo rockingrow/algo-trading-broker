@@ -10,61 +10,73 @@ from broker.nats import BROKER_CLIENT_NAME, NatsClient
 
 class FakeConnection:
   def __init__(self):
-    self.closed = False
     self.is_closed = False
     self.is_connected = False
+    self.calls: list[dict] = []
+    self.streams: list[tuple[str, list[str]]] = []
+
+  async def connect(self, **options):
+    self.calls.append(options)
+    self.is_connected = True
+
+  def jetstream(self):
+    return self
+
+  async def add_stream(self, *, config):
+    self.streams.append((config.name, config.subjects))
+
+  async def drain(self):
+    pass
 
   async def close(self):
-    self.closed = True
+    self.is_connected = False
+    self.is_closed = True
 
 
 @pytest.fixture
 def fake_connect(monkeypatch):
-  calls: list[dict] = []
   connection = FakeConnection()
-
-  async def connect(**options):
-    calls.append(options)
-
-  connection.connect = connect
   monkeypatch.setattr(nats_module, "NATSClient", lambda: connection)
-  return calls, connection
+  return connection
 
 
-async def test_connect_names_the_connection_and_ensures_both_streams(
-  fake_connect, monkeypatch
+@pytest.mark.parametrize(
+  ("user", "token", "extra_streams"),
+  [
+    ("", "", []),
+    ("", "shared", []),
+    ("broker", "own-password", [("WORKER_TRADES", ["TRADE.*"])]),
+  ],
+)
+async def test_connect_names_the_connection_and_ensures_the_configured_streams(
+  fake_connect, monkeypatch, user, token, extra_streams
 ):
-  calls, _ = fake_connect
-  ensured: list[str] = []
+  monkeypatch.setattr(nats_module.settings.nats, "USER", user)
+  monkeypatch.setattr(nats_module.settings.nats, "TOKEN", token)
   client = NatsClient()
-
-  async def ensure_signal_stream():
-    ensured.append("SIGNALS")
-
-  async def ensure_trade_stream():
-    ensured.append("TRADES")
-
-  monkeypatch.setattr(client, "ensure_signal_stream", ensure_signal_stream)
-  monkeypatch.setattr(client, "ensure_trade_stream", ensure_trade_stream)
   await client.connect()
+  await client.close()
 
-  assert calls[0]["name"] == BROKER_CLIENT_NAME
-  assert ensured == ["SIGNALS", "TRADES"]
+  assert fake_connect.calls[0]["name"] == BROKER_CLIENT_NAME
+  assert fake_connect.streams == [
+    ("SIGNALS", ["SIGNALS.>"]),
+    ("TRADES", ["TRADE"]),
+    *extra_streams,
+  ]
 
 
 async def test_a_failed_stream_setup_closes_the_connection(fake_connect, monkeypatch):
-  _, connection = fake_connect
   client = NatsClient()
 
-  async def jetstream_disabled():
+  async def jetstream_disabled(*, config):
     raise RuntimeError("JetStream not enabled")
 
-  monkeypatch.setattr(client, "ensure_signal_stream", jetstream_disabled)
-  with pytest.raises(RuntimeError):
+  monkeypatch.setattr(fake_connect, "add_stream", jetstream_disabled)
+  with pytest.raises(RuntimeError, match="JetStream not enabled"):
     await client.connect()
 
   # Not left behind reconnecting forever after a failed startup.
-  assert connection.closed is True
+  assert fake_connect.is_closed is True
   assert client.is_connected is False
 
 
@@ -79,29 +91,14 @@ async def test_a_failed_stream_setup_closes_the_connection(fake_connect, monkeyp
 async def test_the_login_reaches_the_client_as_options(
   fake_connect, monkeypatch, user, token, expected
 ):
-  calls, _ = fake_connect
   client = NatsClient()
-
-  async def ensured():
-    return None
-
-  monkeypatch.setattr(client, "ensure_signal_stream", ensured)
-  monkeypatch.setattr(client, "ensure_trade_stream", ensured)
-  streams = []
-
-  async def ensured_for_workers():
-    streams.append("WORKER_TRADES")
-
-  monkeypatch.setattr(client, "ensure_worker_trade_stream", ensured_for_workers)
   monkeypatch.setattr(nats_module.settings.nats, "USER", user)
   monkeypatch.setattr(nats_module.settings.nats, "TOKEN", token)
   await client.connect()
+  await client.close()
 
-  sent = {
-    key: calls[0][key] for key in ("user", "password", "token") if key in calls[0]
-  }
+  (options,) = fake_connect.calls
+  sent = {key: options[key] for key in ("user", "password", "token") if key in options}
   assert sent == expected
-  # Only workers with a login report on TRADE.<login>.
-  assert streams == (["WORKER_TRADES"] if user else [])
   # The URL is logged, so it never carries the credentials.
-  assert "@" not in calls[0]["servers"][0]
+  assert "@" not in options["servers"][0]

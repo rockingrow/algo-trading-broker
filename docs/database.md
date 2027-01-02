@@ -71,7 +71,7 @@
 | `account_name` | String(255) | Display name of the account (nullable). One reported by a worker is cut like `trades.comment` |
 | `account_balance` | Numeric(20,8) | Most recent account balance (nullable) |
 | `market` | Enum | `FOREX` or `CRYPTO` |
-| `gateway` | String(50) | Exchange the account trades through, e.g. `MT5`, `BINANCE` (nullable). Where it is missing, it is filled in when a worker on the only gateway the broker supports for that market connects or reports a trade; a worker on any other gateway gets a row of its own |
+| `gateway` | String(50) | `MT5` or `CTRADER` for Forex, `BINANCE` for crypto. Only a market with one supported gateway allows its worker to fill in a missing gateway on connection or trade report. |
 | `last_activity_at` | DateTime | Timestamp of the last TRADE event received |
 | `settings` | JSONB | What the owner set from the bot — `{"signal_blocked": true}` from `/prevent`, `{"max_open_orders": 3}` from `/maxorders`, `{"risk_level": 2}` from `/risk` (absent = `0`, the default). `NOT NULL`, defaults to `{}`; sent to the worker in the `settings` block of every `WORKER_CONNECTED_ACK` — see [Account settings](nats.md#account-settings). A key absent (or `null`) means the account inherits the broker-wide default for that setting |
 | `createdAt` | DateTime | Record insertion time |
@@ -79,7 +79,10 @@
 
 **Why JSONB and not a column per toggle:** the set of bot commands grows, and each new toggle would otherwise cost a migration — while the whole thing travels to the worker as one object anyway. It also beats JSON-in-`TEXT` (what `broker_settings.value` uses) on two counts: Postgres can merge a single key server-side (`settings || '{"signal_blocked": true}'`), so two commands landing together can't drop each other's key the way a read-modify-write would, and the column stays queryable (`WHERE settings @> '{"signal_blocked": true}'`, GIN-indexable) if an admin view ever needs it.
 
-**Unique constraint:** `(market, gateway, account_id)` — a bare `account_id` can exist under more than one market/gateway (two unrelated real accounts, e.g. an MT5 login and a Binance account, can coincidentally share a number). Endpoints and repository methods that take only `account_id` (`GET /v1/{account_id}/trades`, the `account_id` scope on `POST /admin/flat`) resolve/match on that bare id and can be ambiguous if it's reused across gateways — avoid deliberately reusing an `account_id` across gateways until those callers are updated to also pass `market`/`gateway`. Whatever changes who may drive an account (`POST /admin/accounts/{account_uuid}/link-token/rotate`, `POST /admin/accounts/{account_uuid}/link-telegram`) takes the row's `id` instead.
+The unique key is `(market, gateway, account_id)`. The same ID can belong to
+two different people on MT5 and cTrader. `GET /v1/{account_id}/trades` matches
+both by bare ID. Account-scoped `POST /admin/flat` requires all three fields.
+Linking a Telegram user and rotating a link token use the account row UUID.
 
 > The `accounts` table deliberately carries **no** bot/chat-platform columns: an
 > account is a trading domain object. Who may drive it from a bot lives in
@@ -87,6 +90,77 @@
 > per-user active selection in `bot_sessions`. All three are keyed by
 > `platform` (`BotPlatformTypeEnum`, currently only `TELEGRAM`) so adding
 > Discord/Slack is a new enum member, not a migration.
+
+### Before enabling cTrader
+
+Check for legacy rows **before upgrading the broker**. These read-only counts
+do not print account details.
+
+```sql
+SELECT count(*) AS forex_accounts_missing_gateway
+FROM accounts
+WHERE market = 'FOREX' AND NULLIF(btrim(gateway), '') IS NULL;
+
+SELECT count(*) AS open_forex_trades_missing_gateway
+FROM trades
+WHERE market = 'FOREX' AND is_running AND NULLIF(btrim(gateway), '') IS NULL;
+
+SELECT count(*) AS conflicting_mt5_broadcast_holders
+FROM broadcast_message_workers AS legacy
+JOIN broadcast_messages AS cycle ON cycle.id = legacy.broadcast_message_id
+JOIN broadcast_message_workers AS mt5
+  ON mt5.broadcast_message_id = cycle.id
+ AND mt5.worker_id = 'FOREX-MT5-' || legacy.account_id
+WHERE cycle.status IN ('RUNNING', 'TP1')
+  AND legacy.market = 'FOREX' AND NULLIF(btrim(legacy.gateway), '') IS NULL
+  AND legacy.worker_id = 'FOREX--' || legacy.account_id
+  AND legacy.latest_status IN ('OPENED', 'PARTIALLY_CLOSED');
+```
+
+The migration cannot see whether a running worker still leaves `gateway` out of
+its `TRADE` reports. Workers send it since 2026-07-19 (worker commit `064b6fb`).
+An older one could no longer close a trade this migration moved to `MT5`: its
+report would open a second trade row, and the first would stay running. **Update
+every Forex worker first**, then wait for each to report a trade and list what
+arrived without a gateway since the update:
+
+```sql
+SELECT account_id, count(*) AS trades_without_gateway, max("createdAt") AS latest
+FROM trades
+WHERE market = 'FOREX' AND NULLIF(btrim(gateway), '') IS NULL
+  AND "createdAt" > '<time of the last worker update, with its zone>'
+GROUP BY account_id;
+```
+
+An account listed here has a worker that is still too old. No rows prove nothing
+for a worker that has not opened a trade since; check its version instead.
+
+If any count is nonzero, check the affected records before replacing the
+running broker. Migration `1a5a13884d8b` fills a missing or blank gateway
+in place only when a single Forex account exists for the ID, at least one
+account, trade or active worker key identifies it as `MT5`, and none of those
+records or the broadcast worker rows names another gateway.
+A trade also needs a nonblank reference
+unique for that Forex account ID. The account UUID, links, settings, trade
+UUID and status stay intact. On open cycles the migration also updates the
+verified MT5 holder's old `FOREX--<id>` identity when no MT5 row already
+exists on that cycle. This lets the next close update the original holder.
+Crypto records are outside this migration.
+
+If an open cycle already has both worker IDs and the legacy row still holds
+the position, a close on the MT5 row would leave the cycle open. Even an
+already closed MT5 row conflicts in this case. Check the execution history
+and reconcile the two records on the previous release before retrying.
+The migration never merges or deletes worker rows. Closed cycles and legacy
+rows that no longer hold a position do not block the upgrade.
+
+The upgrade rolls back and reports all three counts if any such conflict
+exists or any Forex account or open Forex trade still lacks a gateway.
+The container runs migrations before starting the broker.
+Confirm the gateway with the owner. A verified MT5 worker can fill its
+account gateway on reconnect on that release if there is no matching MT5
+row. Reconcile duplicate accounts and position references individually.
+Do not assign MT5 by ID alone. Unresolved closed trades stay untouched.
 
 ## `worker_keys` table
 

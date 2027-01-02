@@ -136,6 +136,12 @@ class FakeBroadcaster:
 
   def __init__(self):
     self.admin_flats = []
+    self.signals_without_workers = 0
+    self.counted_scopes = []
+
+  async def count_signals_without_workers(self, **scope):
+    self.counted_scopes.append(scope)
+    return self.signals_without_workers
 
   async def broadcast(self, payload, **kwargs):
     raise AssertionError("an endpoint never broadcasts a signal")
@@ -442,10 +448,14 @@ def test_create_account_success(ctx):
   assert body["gateway"] == "BINANCE"
 
 
-def test_create_account_rejects_invalid_gateway_for_market(ctx):
+@pytest.mark.parametrize(
+  ("market", "gateway"),
+  [("FOREX", "BINANCE"), ("CRYPTO", "CTRADER"), ("FOREX", "CTRADE")],
+)
+def test_create_account_rejects_invalid_gateway_for_market(ctx, market, gateway):
   resp = ctx["client"].post(
     "/admin/accounts",
-    json={"market": "FOREX", "gateway": "BINANCE", "account_id": "7654321"},
+    json={"market": market, "gateway": gateway, "account_id": "7654321"},
     headers={"X-API-KEY": API_KEY},
   )
   assert resp.status_code == 422
@@ -463,17 +473,22 @@ def test_create_account_conflict_on_duplicate_id(ctx):
   assert resp.status_code == 409
 
 
-def test_create_account_allows_same_account_id_on_different_gateway(ctx):
+@pytest.mark.parametrize(
+  ("market", "gateway"), [("CRYPTO", "BINANCE"), ("FOREX", "CTRADER")]
+)
+def test_create_account_allows_same_account_id_on_different_gateway(
+  ctx, market, gateway
+):
   # "acc-1" already exists as a FOREX/MT5 account; the same bare account_id
   # under a different market/gateway is a distinct account and must succeed.
   ctx["account_repo"].accounts[0].gateway = "MT5"
   resp = ctx["client"].post(
     "/admin/accounts",
-    json={"market": "CRYPTO", "gateway": "BINANCE", "account_id": "acc-1"},
+    json={"market": market, "gateway": gateway, "account_id": "acc-1"},
     headers={"X-API-KEY": API_KEY},
   )
   assert resp.status_code == 201
-  assert resp.json()["gateway"] == "BINANCE"
+  assert resp.json()["gateway"] == gateway
 
 
 def test_create_account_rejects_colon_in_account_id(ctx):
@@ -1804,6 +1819,46 @@ def test_flat_rejects_account_id_without_market_and_gateway(ctx):
   )
   assert resp.status_code == 422
   assert ctx["publisher"].admin_signals == []
+
+
+@pytest.mark.parametrize("gateway", ["", "  "])
+def test_flat_reads_a_blank_gateway_as_no_filter(ctx, gateway):
+  resp = ctx["client"].post(
+    "/admin/flat", json={"gateway": gateway}, headers={"X-API-KEY": API_KEY}
+  )
+  assert resp.json() == {"action": "FLAT", "scope": "ALL", "signals_left_open": None}
+  assert ctx["publisher"].admin_signals[0]["gateway"] is None
+  assert ctx["broadcaster"].admin_flats[-1]["gateway"] is None
+
+
+def test_flat_rejects_account_id_with_a_blank_gateway(ctx):
+  resp = ctx["client"].post(
+    "/admin/flat",
+    json={"account_id": "acc-1", "market": "FOREX", "gateway": ""},
+    headers={"X-API-KEY": API_KEY},
+  )
+  assert resp.status_code == 422
+  assert ctx["publisher"].admin_signals == []
+
+
+@pytest.mark.parametrize("scope", [{"market": "FOREX"}, {"gateway": "MT5"}])
+def test_flat_by_market_or_gateway_counts_the_signals_left_open(ctx, scope):
+  ctx["broadcaster"].signals_without_workers = 2
+  resp = ctx["client"].post(
+    "/admin/flat", json={**scope, "strategy": "s"}, headers={"X-API-KEY": API_KEY}
+  )
+  assert resp.json()["signals_left_open"] == 2
+  assert ctx["broadcaster"].counted_scopes == [{"strategy": "s", "symbol": None}]
+
+
+@pytest.mark.parametrize(
+  "scope",
+  [{}, {"strategy": "s"}, {"account_id": "1", "market": "FOREX", "gateway": "MT5"}],
+)
+def test_flat_in_any_other_scope_counts_nothing(ctx, scope):
+  resp = ctx["client"].post("/admin/flat", json=scope, headers={"X-API-KEY": API_KEY})
+  assert resp.json()["signals_left_open"] is None
+  assert ctx["broadcaster"].counted_scopes == []
 
 
 def test_flat_rejects_account_id_with_only_gateway(ctx):

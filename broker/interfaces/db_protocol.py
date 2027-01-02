@@ -293,6 +293,10 @@ class BroadcastMessageRepository(Protocol):
     event: dict,
   ) -> BroadcastMessage | None: ...
 
+  async def count_open_cycles_without_workers(
+    self, *, strategy: str | None = None, symbol: str | None = None
+  ) -> int: ...
+
   async def close_open_cycles(
     self,
     *,
@@ -458,6 +462,15 @@ class TradeRepository(Protocol):
     market: MarketTypeEnum | None = None,
     gateway: str | None = None,
     telegram_user_id: int | None = None,
+  ) -> list[Trade]: ...
+
+  async def list_all_by_account(
+    self,
+    account_id: str,
+    *,
+    market: MarketTypeEnum | None,
+    gateway: str | None,
+    telegram_user_id: int | None,
   ) -> list[Trade]: ...
 
   async def get_for_telegram_user(

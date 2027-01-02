@@ -255,6 +255,28 @@ class SignalBroadcastService:
     )
     return len(closed)
 
+  async def count_signals_without_workers(
+    self, *, strategy: str | None = None, symbol: str | None = None
+  ) -> int | None:
+    """Open signals no worker took, which a market or gateway FLAT leaves open.
+
+    ``None`` when unknown: the FLAT is already out, so a failed count must not
+    turn it into an error.
+    """
+    if not settings.telegram.ENABLED:
+      return None
+    try:
+      return await self._repository.count_open_cycles_without_workers(
+        strategy=strategy, symbol=symbol
+      )
+    except Exception:
+      log.exception(
+        "Broadcast: signals without workers not counted strategy=%s symbol=%s",
+        strategy,
+        symbol,
+      )
+      return None
+
   # ── Worker path ────────────────────────────────────────────────────
 
   async def record_execution(

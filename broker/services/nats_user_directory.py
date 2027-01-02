@@ -72,6 +72,10 @@ def render_worker_entry(login: WorkerLogin) -> str:
   what is addressed to it plus the ``ADMIN`` broadcast. Strategies are absent on
   purpose: the broker sends each worker its signals on its own subject, so
   changing what a worker receives never touches its login or its connection.
+
+  ``allow_responses`` lets it answer a request the broker sent it, once, on that
+  request's own inbox (``prop_stats_service.py``). It opens no subject: nobody
+  but the broker may publish to a worker, so only the broker can be answered.
   """
   name = login.name
   publish = [
@@ -86,7 +90,8 @@ def render_worker_entry(login: WorkerLogin) -> str:
   return (
     f'{{ user: "{name}", password: "{login.key_hash}", permissions: {{ '
     f"publish: {{ allow: {json.dumps(publish)} }}, "
-    f"subscribe: {{ allow: {json.dumps(subscribe)} }} }} }}"
+    f"subscribe: {{ allow: {json.dumps(subscribe)} }}, "
+    f"allow_responses: true }} }}"
   )
 
 

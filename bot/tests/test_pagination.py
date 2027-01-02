@@ -267,6 +267,20 @@ async def test_status_pages_through_the_open_positions():
   assert _callbacks(call.message.keyboards[-1]) == ["stpos:0"]
 
 
+@pytest.mark.parametrize(
+  ("market", "gateways"),
+  [("FOREX", ["MT5", "CTRADER"]), ("CRYPTO", ["BINANCE"])],
+)
+def test_account_and_flat_pickers_offer_only_the_markets_gateways(market, gateways):
+  assert _callbacks(inline.gateway_picker(market)) == [
+    f"nacc:g:{market}:{gateway}" for gateway in gateways
+  ]
+  assert set(_callbacks(inline.aflat_gateway_picker(market))) == {
+    "aflg:a",
+    *(f"aflg:{gateway}" for gateway in gateways),
+  }
+
+
 async def test_new_account_prompt_pages_through_the_existing_ids():
   size = paged_lists.EXISTING_ACCOUNT_IDS.page_size
   state = FakeState(

@@ -16,7 +16,15 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends
 
-from broker.api.telegram import accounts, broadcast, commands, settings, signals, trades
+from broker.api.telegram import (
+  accounts,
+  broadcast,
+  commands,
+  prop,
+  settings,
+  signals,
+  trades,
+)
 from broker.security.ensure_api_key import ensure_api_key
 
 
@@ -30,6 +38,7 @@ def get_telegram_router() -> APIRouter:
   router.include_router(accounts.router)
   router.include_router(signals.router)
   router.include_router(trades.router)
+  router.include_router(prop.router)
   router.include_router(commands.router)
   router.include_router(settings.router)
   router.include_router(broadcast.router)

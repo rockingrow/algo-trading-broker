@@ -425,6 +425,18 @@ ACCOUNT_CREATED = {
 }
 
 
+def test_new_account_prompt_requests_a_bare_id_for_every_gateway():
+  page = Page([], **_page(0))
+  for market, gateway in (
+    ("FOREX", "MT5"),
+    ("FOREX", "CTRADER"),
+    ("CRYPTO", "BINANCE"),
+  ):
+    prompt = messages.AdminMessages.format_new_account_prompt(market, gateway, page)
+    assert "Send the account_id to register" in prompt
+    assert "no market/gateway prefix" in prompt
+
+
 def test_format_account_created():
   out = messages.AdminMessages.format_account_created(ACCOUNT_CREATED)
   assert "7654321" in out

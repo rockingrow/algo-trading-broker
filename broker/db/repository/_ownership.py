@@ -34,6 +34,11 @@ def stored_gateway(column: ColumnElement[str | None]) -> ColumnElement[str | Non
   return case((func.trim(column) == "", None), else_=column)
 
 
+def is_only_gateway(market: MarketTypeEnum, gateway: str) -> bool:
+  """Only this gateway can safely claim an account or trade missing its gateway."""
+  return GATEWAYS_BY_MARKET.get(market) == [gateway.strip().upper()]
+
+
 def select_worker_account(
   account_id: str, market: MarketTypeEnum, gateway: str | None
 ) -> Select[tuple[Account]]:
@@ -54,7 +59,7 @@ def select_worker_account(
   gateway = clean_gateway(gateway)
   account_gateway = stored_gateway(Account.gateway)
   on_gateway = account_gateway == gateway
-  if gateway and GATEWAYS_BY_MARKET.get(market) == [gateway.strip().upper()]:
+  if gateway and is_only_gateway(market, gateway):
     on_gateway = or_(on_gateway, account_gateway.is_(None))
   return (
     select(Account)

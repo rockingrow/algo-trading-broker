@@ -21,7 +21,7 @@ def _names(commands):
 
 
 def test_command_list_sizes():
-  assert len(USER_COMMANDS) == 18
+  assert len(USER_COMMANDS) == 21
   # 24 admin commands + 1 divider/header row.
   assert len(ADMIN_EXTRA_COMMANDS) == 25
   # Admin sees user commands plus the extras.
@@ -30,6 +30,8 @@ def test_command_list_sizes():
   assert user_names.issubset(set(_names(ADMIN_COMMANDS)))
   # User commands include the live trade-card opt-in, for one account and for all.
   assert {"subscribe", "unsubscribe", "subscribeall", "unsubscribeall"} <= user_names
+  # The prop statistics of the account's worker, and the whole trade history.
+  assert {"dailyreport", "resetpropstats", "exporttrades"} <= user_names
   # Anybody can ask for a trade back by the id its message carries; the admin
   # form of the same lookup answers with the chats and the links as well.
   assert "signal" in user_names
@@ -96,4 +98,4 @@ def test_menu_for_linked_admin_is_the_full_admin_menu():
 def test_menu_for_returns_a_copy_callers_cannot_corrupt():
   menu = menu_for(linked=True, is_admin=False)
   menu.clear()
-  assert len(USER_COMMANDS) == 18
+  assert len(USER_COMMANDS) == 21

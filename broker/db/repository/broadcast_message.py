@@ -206,6 +206,34 @@ class SqlAlchemyBroadcastMessageRepository:
         return None
     return None
 
+  async def count_open_cycles_without_workers(
+    self, *, strategy: str | None = None, symbol: str | None = None
+  ) -> int:
+    """Open cycles that no worker took, or that every worker rejected.
+
+    A market or gateway filter on a FLAT can never select these: the cycle does
+    not record a market, only its workers do.
+    """
+    query = (
+      select(func.count())
+      .select_from(BroadcastMessage)
+      .where(
+        BroadcastMessage.status.in_(_OPEN_STATUSES),
+        ~select(BroadcastMessageWorker.id)
+        .where(
+          BroadcastMessageWorker.broadcast_message_id == BroadcastMessage.id,
+          BroadcastMessageWorker.latest_status != TradeStatusEnum.REJECTED,
+        )
+        .exists(),
+      )
+    )
+    if strategy:
+      query = query.where(BroadcastMessage.strategy == strategy)
+    if symbol:
+      query = query.where(BroadcastMessage.symbol == symbol)
+    async with _session.get_session() as session:
+      return (await session.execute(query)).scalar_one()
+
   async def close_open_cycles(
     self,
     *,
@@ -228,16 +256,10 @@ class SqlAlchemyBroadcastMessageRepository:
     dispatcher announce the close like any other.
 
     Only ``RUNNING`` / ``TP1`` cycles are touched, so a repeated FLAT adds no
-    second line. The worker rows are the only link between an account and a
-    cycle, so an account-scoped FLAT (*account_id*, with *market* / *gateway*
-    when known — an account id alone is not unique across gateways) uses them
-    to pick its cycles, under two guards that keep one account's close from
-    rewriting a header everyone reads:
-
-    * the account must have *taken* the cycle — a worker row that only
-      ``REJECTED`` the entry never held the position;
-    * no *other* account may still hold it open (``OPENED`` /
-      ``PARTIALLY_CLOSED``) — the trade is not over for them.
+    second line. For a market, gateway or account filter, at least one
+    matching worker must have taken the cycle and no worker outside the
+    filter may still hold it. A strategy or symbol alone can also close
+    cycles with no workers.
 
     *single_cycle* is for a FLAT aimed at one position (a trade card's Exit):
     the scope can match several concurrent cycles of one strategy + symbol and
@@ -255,22 +277,23 @@ class SqlAlchemyBroadcastMessageRepository:
           query = query.where(BroadcastMessage.strategy == strategy)
         if symbol:
           query = query.where(BroadcastMessage.symbol == symbol)
-        if account_id:
-          own_worker = and_(
-            BroadcastMessageWorker.broadcast_message_id == BroadcastMessage.id,
-            _same_account(account_id, market, gateway),
-          )
+        if account_id is not None or market is not None or gateway is not None:
+          on_cycle = BroadcastMessageWorker.broadcast_message_id == BroadcastMessage.id
+          in_scope = _worker_in_scope(account_id, market, gateway)
+          # A missing market or gateway cannot prove that a holder received
+          # the FLAT. IS NOT TRUE includes SQL NULL as well as false.
           query = query.where(
             select(BroadcastMessageWorker.id)
             .where(
-              own_worker,
+              on_cycle,
+              in_scope,
               BroadcastMessageWorker.latest_status != TradeStatusEnum.REJECTED,
             )
             .exists(),
             ~select(BroadcastMessageWorker.id)
             .where(
-              BroadcastMessageWorker.broadcast_message_id == BroadcastMessage.id,
-              ~_same_account(account_id, market, gateway),
+              on_cycle,
+              in_scope.is_not(True),
               BroadcastMessageWorker.latest_status.in_(_HOLDING_STATUSES),
             )
             .exists(),
@@ -1560,16 +1583,16 @@ _OPEN_STATUSES = (BroadcastStatusEnum.RUNNING, BroadcastStatusEnum.TP1)
 _HOLDING_STATUSES = (TradeStatusEnum.OPENED, TradeStatusEnum.PARTIALLY_CLOSED)
 
 
-def _same_account(account_id: str, market: MarketTypeEnum | None, gateway: str | None):
-  """SQL predicate: a worker row belongs to this account.
-
-  Market and gateway narrow it when the caller knows them, because one account
-  id can exist on more than one gateway.
-  """
-  clauses = [BroadcastMessageWorker.account_id == account_id]
+def _worker_in_scope(
+  account_id: str | None, market: MarketTypeEnum | None, gateway: str | None
+):
+  """Match all supplied dimensions of a worker-scoped FLAT."""
+  clauses = []
+  if account_id is not None:
+    clauses.append(BroadcastMessageWorker.account_id == account_id)
   if market is not None:
     clauses.append(BroadcastMessageWorker.market == market)
-  if gateway:
+  if gateway is not None:
     clauses.append(BroadcastMessageWorker.gateway == gateway)
   return and_(*clauses)
 
