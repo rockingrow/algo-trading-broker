@@ -591,6 +591,31 @@ Returns the default `"7"` when the setting is unset or holds an unparseable valu
 
 ---
 
+## GET / POST `/admin/settings/public-reply-ttl`
+
+Reads or sets how long, in seconds, a reply notice stays in the **public** broadcast chats, counted from its own posting (see [Public replies are deleted after a day](telegram.md#public-replies-are-deleted-after-a-day)). Requires the `X-API-KEY` header.
+
+**Request Body** (`POST`):
+
+```json
+{
+  "seconds": 86400
+}
+```
+
+**Response** (both methods):
+
+```json
+{
+  "setting": "public_broadcast_reply_ttl_seconds",
+  "value": "86400"
+}
+```
+
+`seconds` must be between `3600` and `165600` (46 hours), or `0` to never delete the replies; `422` otherwise. `86400` (1 day) while unset. A new value also applies to the replies already posted and still waiting, from the next hourly sweep.
+
+---
+
 ## GET / POST `/admin/settings/closed-message-expiry`
 
 Reads or sets whether the broadcast message of a closed trade expires: cut down to three lines when the trade closes, then edited down to the single line `[CLOSED]Signal: <id>` by a nightly job (see [Closed messages collapse to one line](telegram.md#closed-messages-collapse-to-one-line)). Requires the `X-API-KEY` header.
@@ -727,7 +752,7 @@ the clean again for the remaining trades.
 | `422` | `scope` is missing or neither of the two, `created_before` is not a timestamp, or `limit` is outside 1–5000 |
 | `503` | The messages to collapse could not be listed |
 
-Cleanup edits messages in place without touching positions or publishing to NATS. The single line replaces all Rich Message blocks, including the chart. Legacy photo messages keep their picture and receive the line as a caption. Existing reply notices remain.
+Cleanup edits messages in place without touching positions or publishing to NATS. The single line replaces all Rich Message blocks, including the chart. Legacy photo messages keep their picture and receive the line as a caption. When the run ends, the public reply notices of the cleaned trades are deleted too, unless they are over 48 hours old or [`public-reply-ttl`](#get--post-adminsettingspublic-reply-ttl) is `0`.
 
 ---
 

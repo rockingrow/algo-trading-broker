@@ -1459,3 +1459,13 @@ async def test_a_run_over_the_real_dispatcher_collapses_only_its_scope(repo):
   assert telegram.edited == [("-100", "101", _LINE)]
   assert repo.chats[running.id]["-100"].telegram_state is State.ON_TELEGRAM
   assert (await service.counts())[ALL] == TelegramMessageCount(trades=1, messages=1)
+
+
+async def test_the_end_of_a_run_is_announced_to_the_notice_job():
+  calls = []
+  service = _service(on_cleaned=lambda: calls.append("cleaned"))
+  await service.start()
+  await service.start_clean(CLOSED)
+  await service._task
+
+  assert calls == ["cleaned"]

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
@@ -97,6 +98,7 @@ class BroadcastCleanService:
     repository: BroadcastMessageRepository,
     dispatcher: BroadcastDispatcher,
     notifier: Notifier,
+    on_cleaned: Callable[[], None] | None = None,
     pause_seconds: float = PAUSE_SECONDS,
     retry_wait_seconds: float = RETRY_WAIT_SECONDS,
     stop_timeout_seconds: float = STOP_TIMEOUT_SECONDS,
@@ -105,6 +107,8 @@ class BroadcastCleanService:
     self._repository = repository
     self._dispatcher = dispatcher
     self._notifier = notifier
+    # Told when a run ends: the reply notices of its trades are due for deletion.
+    self._on_cleaned = on_cleaned
     self._pause = pause_seconds
     self._retry_wait = retry_wait_seconds
     self._stop_timeout = stop_timeout_seconds
@@ -231,6 +235,8 @@ class BroadcastCleanService:
       # RUNNING would refuse every later one.
       run.state = final
       run.finished_at = datetime.now(timezone.utc)
+      if self._on_cleaned is not None:
+        self._on_cleaned()
     log.info(
       "Broadcast clean %s scope=%s trades=%d/%d collapsed=%d failed=%d",
       final.value.lower(),

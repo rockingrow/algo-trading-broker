@@ -34,6 +34,9 @@ def _service_class(recorder: Recorder, name: str):
     async def stop(self, *args, **kwargs):
       recorder.events.append(f"stop:{name}")
 
+    def wake(self):
+      pass
+
   FakeService.__name__ = name
   return FakeService
 
@@ -107,6 +110,7 @@ def recorder(monkeypatch) -> Recorder:
     "SignalWorker",
     "SignalRetryJob",
     "BroadcastExpiryJob",
+    "BroadcastNoticeExpiryJob",
     "WorkerKeyService",
     "WorkerTradeEventConsumer",
   ):
@@ -126,6 +130,7 @@ async def test_services_stop_in_reverse_start_order(recorder):
   assert starts.index("PositionChartConsumer") < starts.index("broadcast_dispatcher")
   assert stops.index("SignalWorker") < stops.index("broadcast_dispatcher")
   assert stops.index("BroadcastExpiryJob") < stops.index("broadcast_dispatcher")
+  assert stops.index("BroadcastNoticeExpiryJob") < stops.index("broadcast_dispatcher")
   assert stops.index("TradeEventConsumer") < stops.index("TradeCardService")
   assert stops.index("DeferredEnqueuer") < stops.index("nats")
   assert stops[-1] == "db"

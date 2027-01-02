@@ -51,7 +51,7 @@ class _Announced(NamedTuple):
   #: The chat's new ``notified_event_count``.
   count: int
   #: Ids of the replies posted, recorded on the chat row so an operator can
-  #: find them in the chat; the broker never edits or deletes them again.
+  #: find them in the chat and the public ones can be deleted a day later.
   message_ids: list[str]
 
 

@@ -4,7 +4,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Protocol, runtime_checkable
+from typing import NamedTuple, Protocol, runtime_checkable
 
 from broker.db.models import (
   Account,
@@ -43,6 +43,14 @@ class BroadcastCycleView:
   message: BroadcastMessage
   chats: list[BroadcastMessageChat] = field(default_factory=list)
   workers: list[BroadcastMessageWorker] = field(default_factory=list)
+
+
+class DueNotice(NamedTuple):
+  """A public reply notice to delete from Telegram."""
+
+  id: uuid.UUID
+  chat_id: str
+  message_id: str
 
 
 @dataclass(frozen=True)
@@ -358,6 +366,12 @@ class BroadcastMessageRepository(Protocol):
     last_error: str | None = None,
     notice_message_ids: list[str] | None = None,
   ) -> bool: ...
+
+  async def list_due_notices(self, *, posted_before: datetime) -> list[DueNotice]: ...
+
+  async def forget_notice(self, notice_id: uuid.UUID) -> None: ...
+
+  async def drop_lapsed_notices(self, *, posted_before: datetime) -> int: ...
 
   async def mark_broadcast(self, broadcast_message_id: uuid.UUID) -> bool: ...
 
