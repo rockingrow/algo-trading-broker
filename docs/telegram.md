@@ -436,7 +436,7 @@ Three sources move a cycle to closed:
 | FLAT scope | Cycles closed |
 | --- | --- |
 | no account, market or gateway filter | every open cycle, including signals with no workers, narrowed by `strategy` / `symbol` when given |
-| market or gateway filter, or both | a worker matching every filter took the cycle and no worker outside the scope still holds it. A holder missing a filtered field keeps the cycle open. Strategy and symbol filters still apply. |
+| market or gateway filter, or both | a worker matching every filter took the cycle and no worker outside the scope still holds it. A holder missing a filtered field keeps the cycle open. Strategy and symbol filters still apply. A signal no worker took stays open, because only a worker row names a market; the reply and the admin notice say how many did |
 | one account (admin with `account_id`, `/flat`) | open cycles that account took — a worker row on the same account id, market and gateway that is not `REJECTED` — and that no *other* account still holds (`OPENED` / `PARTIALLY_CLOSED`); narrowed by `strategy` / `symbol` |
 | one position (a trade card's Exit) | as for one account, scoped to the trade's strategy and symbol, but only when exactly one cycle matches: a trade row does not name its cycle, so with two concurrent cycles on that scope neither is closed |
 

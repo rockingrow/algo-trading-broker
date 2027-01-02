@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from aiogram.filters.command import CommandObject
 
 from app.handlers.admin import (
@@ -18,6 +19,7 @@ from app.handlers.admin import (
   cmd_aflat,
 )
 from app.keyboards import inline
+from app.presenters import messages
 
 
 ACCOUNT_A = {
@@ -231,3 +233,14 @@ async def test_cancel_never_calls_the_broker():
   broker = FakeAdminBroker()
   await cb_aflat(FakeCall("aflat:cancel"), state, broker)
   assert broker.flat_calls == []
+
+
+def test_result_names_the_signals_a_filter_left_open():
+  result = {"action": "FLAT", "scope": "market=FOREX", "signals_left_open": 3}
+  assert "no worker took: <b>3</b>" in messages.format_command_result(result)
+
+
+@pytest.mark.parametrize("left_open", [{}, {"signals_left_open": None}])
+def test_result_is_silent_without_a_count(left_open):
+  result = {"action": "FLAT", "scope": "ALL", **left_open}
+  assert "no worker took" not in messages.format_command_result(result)

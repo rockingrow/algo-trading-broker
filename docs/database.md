@@ -117,6 +117,24 @@ WHERE cycle.status IN ('RUNNING', 'TP1')
   AND legacy.latest_status IN ('OPENED', 'PARTIALLY_CLOSED');
 ```
 
+The migration cannot see whether a running worker still leaves `gateway` out of
+its `TRADE` reports. Workers send it since 2026-07-19 (worker commit `064b6fb`).
+An older one could no longer close a trade this migration moved to `MT5`: its
+report would open a second trade row, and the first would stay running. **Update
+every Forex worker first**, then wait for each to report a trade and list what
+arrived without a gateway since the update:
+
+```sql
+SELECT account_id, count(*) AS trades_without_gateway, max("createdAt") AS latest
+FROM trades
+WHERE market = 'FOREX' AND NULLIF(btrim(gateway), '') IS NULL
+  AND "createdAt" > '<time of the last worker update, with its zone>'
+GROUP BY account_id;
+```
+
+An account listed here has a worker that is still too old. No rows prove nothing
+for a worker that has not opened a trade since; check its version instead.
+
 If any count is nonzero, check the affected records before replacing the
 running broker. Migration `1a5a13884d8b` fills a missing or blank gateway
 in place only when a single Forex account exists for the ID, at least one

@@ -19,7 +19,7 @@ from broker.providers import (
   get_signal_broadcaster,
   get_trade_repository,
 )
-from broker.schemas.admin_schema import AdminResponse, FlatRequest
+from broker.schemas.admin_schema import FlatRequest, FlatResponse
 from broker.schemas.publisher_schema import AdminActionEnum
 
 log = get_logger(__name__)
@@ -58,7 +58,9 @@ async def list_strategies(
     "ADMIN.<market>.<gateway>.<account_id> that only that account's worker is subscribed "
     "to — no other worker sees the account_id, keeping each worker isolated to its own "
     "account. Unscoped FLATs are broadcast on the shared ADMIN subject to every worker, "
-    "which filters for itself client-side (worker code, outside this repo)."
+    "which filters for itself client-side (worker code, outside this repo).\n\n"
+    "A market or gateway filter leaves signals that no worker took open on Telegram; "
+    "signals_left_open counts them."
   ),
   responses={
     **AUTH_RESPONSES,
@@ -70,7 +72,7 @@ async def flat_positions(
   publisher: SignalPublisher = Depends(get_publisher),
   notifier: Notifier = Depends(get_admin_notifier),
   broadcaster: SignalBroadcaster = Depends(get_signal_broadcaster),
-) -> AdminResponse:
+) -> FlatResponse:
   flatted_at = datetime.now(timezone.utc)
   await publisher.publish_admin_signal(
     action=AdminActionEnum.FLAT,
@@ -100,8 +102,15 @@ async def flat_positions(
   scope = ", ".join(p for p in scope_parts if p) or "ALL"
   log.info("FLAT published scope=%s", scope)
 
-  await notifier.send_message(
-    f"{em.ADMIN_FLAT} <b>[ADMIN]FLAT</b>\nScope: <code>{scope}</code>\n"
-  )
+  signals_left_open = None
+  if body.account_id is None and (body.market or body.gateway):
+    signals_left_open = await broadcaster.count_signals_without_workers(
+      strategy=body.strategy, symbol=body.symbol
+    )
 
-  return AdminResponse(action="FLAT", scope=scope)
+  text = f"{em.ADMIN_FLAT} <b>[ADMIN]FLAT</b>\nScope: <code>{scope}</code>\n"
+  if signals_left_open:
+    text += f"Signals no worker took, left open: <b>{signals_left_open}</b>\n"
+  await notifier.send_message(text)
+
+  return FlatResponse(action="FLAT", scope=scope, signals_left_open=signals_left_open)

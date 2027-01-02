@@ -38,7 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Forex workers now require an exact gateway match to update an existing
   account or trade. [Check legacy rows](docs/database.md#before-enabling-ctrader)
-  before upgrading. Migration `1a5a13884d8b` backfills verified MT5 rows and
+  before upgrading, and first update any worker older than 2026-07-19: it sends no
+  gateway and could not close its open trades. Migration `1a5a13884d8b` backfills verified MT5 rows and
   stops the upgrade if any Forex account or open trade remains ambiguous
   or an open broadcast has conflicting legacy and MT5 holders.
 
@@ -46,6 +47,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A market or gateway filter on an admin FLAT also limits which Telegram
   cycles close. A worker outside the filter can still hold the position.
+  Signals no worker took stay open under such a filter; the bot, the admin
+  notice and `signals_left_open` in the API response now say how many.
+- `POST /admin/flat` reads a blank `gateway` as no filter. It sent the FLAT to
+  every worker but closed no Telegram cycle.
+- Text in the `/exporttrades` file can no longer start a formula after a `;` or
+  a line break, where a spreadsheet set to decimal commas begins a new cell.
 - The cTrader documentation and examples identify accounts by the
   Open API `ctidTraderAccountId`. The displayed login is a separate field.
 - Closed Telegram cards now accept late PnL and exit reason corrections without repeating unchanged edits.

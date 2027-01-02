@@ -206,6 +206,34 @@ class SqlAlchemyBroadcastMessageRepository:
         return None
     return None
 
+  async def count_open_cycles_without_workers(
+    self, *, strategy: str | None = None, symbol: str | None = None
+  ) -> int:
+    """Open cycles that no worker took, or that every worker rejected.
+
+    A market or gateway filter on a FLAT can never select these: the cycle does
+    not record a market, only its workers do.
+    """
+    query = (
+      select(func.count())
+      .select_from(BroadcastMessage)
+      .where(
+        BroadcastMessage.status.in_(_OPEN_STATUSES),
+        ~select(BroadcastMessageWorker.id)
+        .where(
+          BroadcastMessageWorker.broadcast_message_id == BroadcastMessage.id,
+          BroadcastMessageWorker.latest_status != TradeStatusEnum.REJECTED,
+        )
+        .exists(),
+      )
+    )
+    if strategy:
+      query = query.where(BroadcastMessage.strategy == strategy)
+    if symbol:
+      query = query.where(BroadcastMessage.symbol == symbol)
+    async with _session.get_session() as session:
+      return (await session.execute(query)).scalar_one()
+
   async def close_open_cycles(
     self,
     *,

@@ -34,6 +34,10 @@ class SignalBroadcaster(Protocol):
     signal_id: str | None = None,
   ) -> None: ...
 
+  async def count_signals_without_workers(
+    self, *, strategy: str | None = None, symbol: str | None = None
+  ) -> int | None: ...
+
   async def record_admin_flat(
     self,
     *,

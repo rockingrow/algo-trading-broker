@@ -83,8 +83,6 @@ def test_the_file_has_every_field_the_trades_endpoint_shows():
     "-1+1",
     "@SUM(A1)",
     "\t=1+1",
-    "\r=1+1",
-    "\n=1+1",
     "  =1+1",
     "\tharmless",
   ],
@@ -112,6 +110,23 @@ def test_text_never_starts_a_formula(field, text):
 def test_other_text_is_left_as_it_is(text):
   (row,) = _rows(render_trades_csv([_trade(comment=text)]))
   assert row["comment"] == text
+
+
+@pytest.mark.parametrize(
+  ("text", "stored"),
+  [
+    ("x;=1+1;y", "x;'=1+1;y"),
+    ("x; \t+1", "x; \t'+1"),
+    ("x\n@SUM(A1)", "x\n'@SUM(A1)"),
+    ('x;"=1+1"', 'x;"\'=1+1"'),
+    ("=1;-2", "'=1;'-2"),
+    ("\r=1+1", "'\r'=1+1"),
+    ("\n=1+1", "'\n'=1+1"),
+  ],
+)
+def test_text_that_can_start_a_new_cell_never_starts_a_formula(text, stored):
+  (row,) = _rows(render_trades_csv([_trade(comment=text)]))
+  assert row["comment"] == stored
 
 
 def test_a_negative_number_stays_a_number():

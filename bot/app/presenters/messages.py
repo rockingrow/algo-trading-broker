@@ -188,11 +188,17 @@ def format_command_result(result: dict[str, Any]) -> str:
   # Unknown actions fall through escaped, so a new broker enum still displays.
   action = _ACTION_LABEL.get(str(result.get("action")), _esc(result.get("action")))
   scope = _esc(result.get("scope"))
-  return (
+  text = (
     f"{emojis.CHECK} Command <b>{action}</b> done\n"
     f"Scope: <code>{scope}</code>\n\n"
     "<i>The command has been dispatched to the worker via the broker.</i>"
   )
+  if left_open := result.get("signals_left_open"):
+    text += (
+      f"\n\n{emojis.WARNING} Signals still open on Telegram that no worker took: "
+      f"<b>{_esc(left_open)}</b>. A market or gateway filter does not close them."
+    )
+  return text
 
 
 def _account_label(account: dict[str, Any]) -> str:

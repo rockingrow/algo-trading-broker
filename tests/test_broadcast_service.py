@@ -20,6 +20,7 @@ import asyncio
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -1907,6 +1908,32 @@ async def test_admin_flat_swallows_a_repository_failure():
   repo.fail_close = True
 
   assert await writer.record_admin_flat(timestamp=_FLATTED_AT) == 0
+
+
+async def test_signals_without_workers_are_counted_in_scope():
+  writer, repo = _writer()
+  repo.count_open_cycles_without_workers = AsyncMock(return_value=2)
+
+  assert await writer.count_signals_without_workers(strategy="s", symbol="X") == 2
+  repo.count_open_cycles_without_workers.assert_awaited_once_with(
+    strategy="s", symbol="X"
+  )
+
+
+async def test_a_failed_count_of_signals_is_unknown_not_an_error():
+  writer, repo = _writer()
+  repo.count_open_cycles_without_workers = AsyncMock(side_effect=RuntimeError("down"))
+
+  assert await writer.count_signals_without_workers() is None
+
+
+async def test_signals_are_not_counted_while_telegram_is_off(monkeypatch):
+  writer, repo = _writer()
+  repo.count_open_cycles_without_workers = AsyncMock(return_value=2)
+  monkeypatch.setattr(bs.settings.telegram, "ENABLED", False)
+
+  assert await writer.count_signals_without_workers() is None
+  repo.count_open_cycles_without_workers.assert_not_awaited()
 
 
 async def test_admin_flat_edits_the_header_and_announces_the_close():

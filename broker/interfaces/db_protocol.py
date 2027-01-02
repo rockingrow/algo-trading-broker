@@ -293,6 +293,10 @@ class BroadcastMessageRepository(Protocol):
     event: dict,
   ) -> BroadcastMessage | None: ...
 
+  async def count_open_cycles_without_workers(
+    self, *, strategy: str | None = None, symbol: str | None = None
+  ) -> int: ...
+
   async def close_open_cycles(
     self,
     *,

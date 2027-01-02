@@ -129,3 +129,18 @@ async def test_scoped_flat_closes_only_cycles_taken_and_held_in_scope(
       assert cycle.status == BroadcastStatusEnum.RUNNING
       assert cycle.events == []
   assert len(session.scalars(select(BroadcastMessageLog)).all()) == len(expected)
+
+
+async def test_counts_only_open_signals_that_no_worker_took(session):
+  _cycle(session, "signal-only")
+  _cycle(session, "rejected", (*CTRADER[:3], TradeStatusEnum.REJECTED))
+  _cycle(session, "mt5", MT5)
+  _cycle(session, "worker-out", (*MT5[:3], TradeStatusEnum.CLOSED))
+  _cycle(session, "closed").status = BroadcastStatusEnum.CLOSED
+  session.flush()
+
+  count = SqlAlchemyBroadcastMessageRepository().count_open_cycles_without_workers
+  assert await count() == 2
+  assert await count(symbol="signal-only") == 1
+  assert await count(strategy="book", symbol="mt5") == 0
+  assert await count(strategy="different") == 0

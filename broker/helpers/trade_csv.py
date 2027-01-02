@@ -31,6 +31,9 @@ from typing import Any
 from broker.db.models import Account, Trade
 
 _FORMULA_STARTS = ("=", "+", "-", "@")
+# A spreadsheet set to decimal commas splits the row at ";" and no longer sees the
+# quotes around a text, so what follows a ";" or a line break starts its own cell.
+_FORMULA_IN_NEW_CELL = re.compile(r"([;\r\n]\s*\"?\s*)(?=[=+\-@])")
 _TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 
@@ -40,8 +43,8 @@ def _text(value: Any) -> str:
   text = str(value.value if isinstance(value, Enum) else value)
   # Some programs drop leading blanks first, so what follows them counts as well.
   if text[:1] in ("\t", "\r", "\n") or text.lstrip().startswith(_FORMULA_STARTS):
-    return f"'{text}"
-  return text
+    text = f"'{text}"
+  return _FORMULA_IN_NEW_CELL.sub(r"\1'", text)
 
 
 def _number(value: Any) -> Decimal | str:
