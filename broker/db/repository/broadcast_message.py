@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import and_, any_, case, cast, distinct, func, or_, select
+from sqlalchemy import and_, any_, case, cast, delete, distinct, func, or_, select
 from sqlalchemy.dialects.postgresql import ARRAY, UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,6 +22,7 @@ from broker.db.models import (
   BroadcastMessageChat,
   BroadcastMessageLog,
   BroadcastMessageWorker,
+  BroadcastNotice,
   BrokerSetting,
 )
 from broker.domain.broadcast_expiry import (
@@ -43,7 +44,11 @@ from broker.domain.trade_status import TradeStatusPolicy
 from broker.db.repository import _session
 from broker.logger import get_logger
 from broker.schemas.account_schema import MarketTypeEnum
-from broker.interfaces.db_protocol import BroadcastCycleView, TelegramMessageCount
+from broker.interfaces.db_protocol import (
+  BroadcastCycleView,
+  DueNotice,
+  TelegramMessageCount,
+)
 from broker.schemas.core import (
   BroadcastAudienceEnum,
   BroadcastLogKindEnum,
@@ -913,7 +918,8 @@ class SqlAlchemyBroadcastMessageRepository:
     forward, which is what makes a late delivery harmless: it cannot pull the
     chat back to an older body, nor make it repeat a reply notice it has
     already posted. ``notice_message_ids`` are the replies just posted and are
-    added to the ones already recorded.
+    added to the ones already recorded; those of a public chat are also queued
+    for deletion (``BroadcastNotice``).
 
     ``telegram_state`` follows from the same two arguments: an id means the
     message is posted, and a delivered sequence without one is a send Telegram
@@ -928,6 +934,17 @@ class SqlAlchemyBroadcastMessageRepository:
           )
         )
         row: Optional[BroadcastMessageChat] = result.scalars().first()
+        if audience == BroadcastAudienceEnum.PUBLIC:
+          posted_at = datetime.now(timezone.utc)
+          for notice_message_id in notice_message_ids or []:
+            session.add(
+              BroadcastNotice(
+                broadcast_message_id=broadcast_message_id,
+                chat_id=chat_id,
+                message_id=notice_message_id,
+                posted_at=posted_at,
+              )
+            )
         if row is None:
           session.add(
             BroadcastMessageChat(
@@ -983,6 +1000,43 @@ class SqlAlchemyBroadcastMessageRepository:
         exc,
       )
       return False
+
+  async def list_due_notices(self, *, posted_before: datetime) -> list[DueNotice]:
+    """Public reply notices to delete: posted by then, or of a cleaned trade.
+
+    Oldest first, the ones closest to Telegram's limit. Errors are raised, so
+    the job can tell "nothing due" from "could not look".
+    """
+    async with _session.get_session() as session:
+      result = await session.execute(
+        select(BroadcastNotice.id, BroadcastNotice.chat_id, BroadcastNotice.message_id)
+        .join(
+          BroadcastMessage, BroadcastMessage.id == BroadcastNotice.broadcast_message_id
+        )
+        .where(
+          or_(
+            BroadcastNotice.posted_at <= posted_before,
+            BroadcastMessage.cleaned_at.is_not(None),
+          )
+        )
+        .order_by(BroadcastNotice.posted_at.asc())
+      )
+      return [DueNotice(*row) for row in result.all()]
+
+  async def forget_notice(self, notice_id: uuid.UUID) -> None:
+    """Take a deleted reply notice off the queue. Errors are raised."""
+    async with _session.get_session() as session:
+      await session.execute(
+        delete(BroadcastNotice).where(BroadcastNotice.id == notice_id)
+      )
+
+  async def drop_lapsed_notices(self, *, posted_before: datetime) -> int:
+    """Give up on the notices Telegram no longer deletes. Returns how many."""
+    async with _session.get_session() as session:
+      result = await session.execute(
+        delete(BroadcastNotice).where(BroadcastNotice.posted_at <= posted_before)
+      )
+      return result.rowcount
 
   async def mark_broadcast(self, broadcast_message_id: uuid.UUID) -> bool:
     """Stamp ``last_broadcast_at`` after a cycle has been pushed to Telegram."""

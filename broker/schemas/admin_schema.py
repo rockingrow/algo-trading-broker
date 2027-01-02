@@ -1,13 +1,16 @@
 import uuid
 from datetime import datetime
 from typing import Optional
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from broker.constants import (
   MAX_BROADCAST_CLEAN_TRADES,
   MAX_CLOSED_MESSAGE_TTL_SECONDS,
+  MAX_PUBLIC_REPLY_TTL_SECONDS,
   MIN_CLOSED_MESSAGE_TTL_SECONDS,
+  MIN_PUBLIC_REPLY_TTL_SECONDS,
 )
+from broker.domain.broadcast_expiry import is_valid_notice_ttl
 from broker.schemas.account_schema import MarketTypeEnum
 from broker.schemas.core import (
   BroadcastAudienceEnum,
@@ -342,6 +345,29 @@ class ClosedMessageExpiryRequest(BaseModel):
       "once its time to live has passed."
     ),
   )
+
+
+class PublicReplyTtlRequest(BaseModel):
+  """Request body for POST /settings/public-reply-ttl."""
+
+  seconds: int = Field(
+    ...,
+    description=(
+      "Seconds a reply notice stays in the public chats, counted from its own "
+      f"posting: {MIN_PUBLIC_REPLY_TTL_SECONDS} to {MAX_PUBLIC_REPLY_TTL_SECONDS}, "
+      "or 0 to never delete it."
+    ),
+  )
+
+  @field_validator("seconds")
+  @classmethod
+  def _within_bounds(cls, seconds: int) -> int:
+    if not is_valid_notice_ttl(seconds):
+      raise ValueError(
+        f"must be 0, or between {MIN_PUBLIC_REPLY_TTL_SECONDS} and "
+        f"{MAX_PUBLIC_REPLY_TTL_SECONDS}"
+      )
+    return seconds
 
 
 class ClosedMessageTtlRequest(BaseModel):

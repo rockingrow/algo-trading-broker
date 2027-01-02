@@ -470,6 +470,7 @@ class BrokerClientAdmin(BrokerClient):
     PUBLIC_BROADCAST_CHAT_IDS = "settings/public-broadcast-chat-ids"
     PRIVATE_REPLY_NOTIFY = "settings/private-reply-notify"
     PUBLIC_REPLY_NOTIFY = "settings/public-reply-notify"
+    PUBLIC_REPLY_TTL = "settings/public-reply-ttl"
     CLOSED_MESSAGE_EXPIRY = "settings/closed-message-expiry"
     CLOSED_MESSAGE_TTL = "settings/closed-message-ttl"
     BROADCAST_MESSAGES = "broadcast-messages"
@@ -771,6 +772,23 @@ class BrokerClientAdmin(BrokerClient):
         "POST",
         self._path(self.ENDPOINTS.CLOSED_MESSAGE_EXPIRY),
         json={"enabled": enabled},
+      )
+    )
+
+  async def get_public_reply_ttl(self) -> Optional[dict[str, Any]]:
+    """GET /admin/settings/public-reply-ttl — seconds a reply notice stays in
+    the public chats, 0 when it is never deleted."""
+    return self._json_or_none(
+      await self._request("GET", self._path(self.ENDPOINTS.PUBLIC_REPLY_TTL))
+    )
+
+  async def set_public_reply_ttl(self, seconds: int) -> Optional[dict[str, Any]]:
+    """POST /admin/settings/public-reply-ttl."""
+    return self._json_or_none(
+      await self._request(
+        "POST",
+        self._path(self.ENDPOINTS.PUBLIC_REPLY_TTL),
+        json={"seconds": seconds},
       )
     )
 

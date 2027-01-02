@@ -322,6 +322,17 @@ class EditOutcome(Enum):
   NOT_CAPTION = "NOT_CAPTION"
 
 
+class DeleteOutcome(Enum):
+  """Result of asking Telegram to delete a message."""
+
+  #: Deleted, or already gone.
+  OK = "OK"
+  #: Telegram answered no: too old, or the bot lost its rights in the chat.
+  REFUSED = "REFUSED"
+  #: A timeout, a rate limit or a server error: try again. Asking twice is safe.
+  FAILED = "FAILED"
+
+
 class SendOutcome(Enum):
   """Result of trying to post a *new* broadcast message.
 
@@ -682,6 +693,39 @@ class BroadcastNotifier:
         exc,
       )
       return EditOutcome.FAILED
+
+  async def delete_message(self, target: ChatTarget, message_id: str) -> DeleteOutcome:
+    """Delete a message this bot posted. Never raises."""
+    if not self._ready(target) or self._cooling_down("deleteMessage", target):
+      return DeleteOutcome.FAILED
+    try:
+      async with httpx.AsyncClient(timeout=_telegram_timeout()) as client:
+        response = await client.post(
+          self._api_url("deleteMessage"),
+          json={"chat_id": target.chat_id, "message_id": message_id},
+        )
+    except Exception as exc:
+      logger.warning(
+        "Telegram deleteMessage chat_id=%s message_id=%s did not answer: %s",
+        target.label,
+        message_id,
+        type(exc).__name__,
+      )
+      return DeleteOutcome.FAILED
+    if response.status_code == 200:
+      return DeleteOutcome.OK
+    if "message to delete not found" in (response.text or "").lower():
+      return DeleteOutcome.OK
+    self._note_rate_limit(response, target)
+    logger.warning(
+      "Telegram deleteMessage failed chat_id=%s message_id=%s: %s",
+      target.label,
+      message_id,
+      response.text,
+    )
+    if response.status_code == 429 or response.status_code >= 500:
+      return DeleteOutcome.FAILED
+    return DeleteOutcome.REFUSED
 
   # ── Rich broadcasts and legacy position photos ─────────────────────
 

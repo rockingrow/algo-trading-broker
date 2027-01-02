@@ -715,9 +715,8 @@ class BroadcastMessageChat(Base):
   # suddenly announce its whole history at once.
   notified_event_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
   # Ids of the reply notices posted under this chat's message, so an operator
-  # can find them in the chat. The broker never edits or deletes them again:
-  # deleting is what Telegram stops allowing 48 hours after a message was
-  # posted, which is exactly the age at which a closed trade is dealt with.
+  # can find them in the chat. A history: the public ones are deleted a day later
+  # (see ``BroadcastNotice``) and their ids stay here.
   notice_message_ids: Mapped[list] = mapped_column(
     JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
   )
@@ -751,6 +750,30 @@ class BroadcastMessageChat(Base):
       f"audience={self.audience} chat_id={self.chat_id} "
       f"message_id={self.message_id} delivered_seq={self.delivered_seq}>"
     )
+
+
+class BroadcastNotice(Base):
+  """
+  One reply notice in a public chat, waiting to be deleted.
+
+  A queue, not a history: the row goes once the reply is gone from Telegram, or
+  once it is too old for Telegram to delete. ``posted_at`` is what both are
+  counted from. See ``broker/services/broadcast_notice_expiry_job.py``.
+  """
+
+  __tablename__ = "broadcast_notices"
+
+  broadcast_message_id: Mapped[uuid.UUID] = mapped_column(
+    UUID(as_uuid=True),
+    ForeignKey("broadcast_messages.id", ondelete="CASCADE"),
+    nullable=False,
+    index=True,
+  )
+  chat_id: Mapped[str] = mapped_column(String(64), nullable=False)
+  message_id: Mapped[str] = mapped_column(String(64), nullable=False)
+  posted_at: Mapped[datetime] = mapped_column(
+    DateTime(timezone=True), nullable=False, index=True
+  )
 
 
 class BroadcastMessageWorker(Base):

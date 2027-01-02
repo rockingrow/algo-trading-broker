@@ -159,6 +159,25 @@ Notes:
   way still counts as delivered (`notified_event_count` advances), so
   re-enabling later does not replay the trade's backlog into the chat.
 
+### Public replies are deleted after a day
+
+An hourly job deletes each reply notice from the **public** chats once it is a day
+old. Private chats keep theirs.
+
+- The age counts from the reply's own posting, whether or not the trade is still
+  running. Telegram refuses to delete a message after 48 hours, so waiting for the
+  close or the [collapse](#closed-messages-collapse-to-one-line) would leave the
+  earlier replies of a long trade behind.
+- The lifetime is `86400` s by default. Set it from 1 to 46 hours, or `0`/`off` to
+  keep the replies, with `GET`/`POST /admin/settings/public-reply-ttl` or the bot's
+  `/admin_public_reply_ttl [seconds|off]`. A new value applies from the next sweep.
+- A [clean run](#collapsing-signal-messages-on-request) makes the replies of the
+  trades it cleaned due at once.
+- A delete Telegram refuses or does not answer is tried again until the reply is 48
+  hours old. The broker then gives up and logs an error.
+- Replies posted before the upgrade to this feature stay, and so does a reply
+  whose send Telegram never answered: the broker has no id for it.
+
 ## Closed messages collapse to one line
 
 A trade that is over does not keep its body in the channel. When a cycle moves
@@ -220,7 +239,8 @@ Notes:
   chart. Collapse replaces all blocks with the single line and preserves
   the message ID and link.
 - Older broadcasts sent as Telegram photos keep their picture. Only their
-  caption changes. Existing reply notices stay under either type of message.
+  caption changes. Reply notices have
+  [their own lifetime](#public-replies-are-deleted-after-a-day).
   The dispatcher identifies legacy photos even if the local chart index is lost.
 - Changing the time to live also moves the deadline of closed trades still
   waiting to be collapsed, counted again from when the broker recorded their
@@ -292,8 +312,9 @@ before the first message is edited.
   A restart ends it; running the clean again collapses the rest. The result is
   also posted to the management chat (`TELEGRAM_BROKER_LOG_CHAT_IDS`).
 - As for [expiry](#closed-messages-collapse-to-one-line), the broker needs a
-  message ID. Cleanup removes rich chart blocks. Legacy photos and existing
-  reply notices remain.
+  message ID. Cleanup removes rich chart blocks. Legacy photos remain. Once the run
+  ends, the trades' public [reply notices](#public-replies-are-deleted-after-a-day)
+  less than 48 hours old are deleted too, unless that is switched off.
 
 ## Getting a collapsed trade back: `/signal` and `/admin_signal`
 

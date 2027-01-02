@@ -1474,6 +1474,8 @@ async def cmd_public_reply_notify(
 #: The broker's own bounds (``broker/constants.py``), repeated here so a typo is
 #: answered with the range instead of a generic "failed to update".
 MIN_CLOSED_TTL_SECONDS = 60
+MIN_REPLY_TTL_SECONDS = 3600
+MAX_REPLY_TTL_SECONDS = 46 * 3600
 MAX_CLOSED_TTL_SECONDS = 10 * 365 * 86400
 
 
@@ -1522,6 +1524,56 @@ async def cmd_closed_expiry(
   state = str(result.get("state"))
   await message.answer(
     f"{emojis.CHECK} <b>Collapse closed broadcast messages</b>: <b>{state}</b>"
+  )
+
+
+@router.message(Command("admin_public_reply_ttl", "public_reply_ttl"))
+async def cmd_public_reply_ttl(
+  message: Message, command: CommandObject, broker_admin: BrokerClientAdmin
+) -> None:
+  arg = (command.args or "").strip().lower()
+  if not arg:
+    current = await broker_admin.get_public_reply_ttl()
+    value = str(current.get("value", "")) if current else ""
+    if value == "0":
+      shown = "never deleted"
+    elif value.isdecimal():
+      shown = f"{value}s ({_format_duration(int(value))})"
+    else:
+      shown = "UNKNOWN"
+    await message.answer(
+      f"{emojis.GEAR} <b>Public broadcast reply lifetime</b>\n\n"
+      f"Current: <b>{shown}</b>\n\n"
+      "Each reply under a signal message in the public chats is deleted this "
+      "long after it was posted. Private chats keep theirs.\n\n"
+      "Usage: <code>/admin_public_reply_ttl &lt;seconds&gt;</code>, "
+      "e.g. <code>/admin_public_reply_ttl 86400</code> for 1 day, or "
+      "<code>/admin_public_reply_ttl off</code> to keep the replies."
+    )
+    return
+
+  if arg == "off":
+    seconds = 0
+  else:
+    seconds = int(arg) if arg.isascii() and arg.isdecimal() else -1
+  if seconds != 0 and not (MIN_REPLY_TTL_SECONDS <= seconds <= MAX_REPLY_TTL_SECONDS):
+    await message.answer(
+      f"{emojis.WARNING} Send a whole number of seconds between "
+      f"<code>{MIN_REPLY_TTL_SECONDS}</code> and "
+      f"<code>{MAX_REPLY_TTL_SECONDS}</code>, or <code>off</code>. Telegram "
+      "does not delete messages older than 48 hours."
+    )
+    return
+
+  if await broker_admin.set_public_reply_ttl(seconds) is None:
+    await message.answer(
+      f"{emojis.CROSS} Failed to update the setting. "
+      "Run /admin_public_reply_ttl to retry."
+    )
+    return
+  shown = f"{seconds}s ({_format_duration(seconds)})" if seconds else "never deleted"
+  await message.answer(
+    f"{emojis.CHECK} <b>Public broadcast reply lifetime</b>: <b>{shown}</b>"
   )
 
 

@@ -21,8 +21,11 @@ from __future__ import annotations
 from datetime import datetime
 
 from broker.constants import (
+  DEFAULT_PUBLIC_REPLY_TTL_SECONDS,
   MAX_CLOSED_MESSAGE_TTL_SECONDS,
+  MAX_PUBLIC_REPLY_TTL_SECONDS,
   MIN_CLOSED_MESSAGE_TTL_SECONDS,
+  MIN_PUBLIC_REPLY_TTL_SECONDS,
 )
 from broker.schemas.core import (
   BroadcastAudienceEnum,
@@ -63,6 +66,25 @@ def resolve_ttl_seconds(raw: str | None) -> int:
   if not MIN_CLOSED_MESSAGE_TTL_SECONDS <= seconds <= MAX_CLOSED_MESSAGE_TTL_SECONDS:
     return default
   return seconds
+
+
+def is_valid_notice_ttl(seconds: int) -> bool:
+  """Whether *seconds* may be stored as the reply notices' lifetime; 0 is off."""
+  return seconds == 0 or (
+    MIN_PUBLIC_REPLY_TTL_SECONDS <= seconds <= MAX_PUBLIC_REPLY_TTL_SECONDS
+  )
+
+
+def resolve_notice_ttl_seconds(raw: str | None) -> int:
+  """Seconds a public reply notice stays in the chat; 0 when it is never deleted.
+
+  An unusable stored value reads as the default, like the closed-message one.
+  """
+  try:
+    seconds = int((raw or "").strip())
+  except ValueError:
+    return DEFAULT_PUBLIC_REPLY_TTL_SECONDS
+  return seconds if is_valid_notice_ttl(seconds) else DEFAULT_PUBLIC_REPLY_TTL_SECONDS
 
 
 def is_closed(cycle) -> bool:

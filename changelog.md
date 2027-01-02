@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Reply notices leave the public broadcast chats after a day.** An hourly job
+  deletes each one 24 hours after it was posted, and a clean run deletes those of
+  the trades it cleaned. Private chats keep theirs. Change the lifetime, or switch
+  the deletion off, with `/admin_public_reply_ttl` or `POST
+  /admin/settings/public-reply-ttl`. Replies posted before the upgrade stay. Apply
+  Alembic revision `b5d2f8a1c360` before starting the broker.
+
 ### Fixed
 
 - Closed Telegram cards now accept late PnL and exit reason corrections without repeating unchanged edits.

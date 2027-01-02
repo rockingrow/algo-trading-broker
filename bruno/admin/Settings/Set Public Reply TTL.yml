@@ -1,0 +1,21 @@
+info:
+  name: Set Public Reply TTL
+  type: http
+  seq: 18
+
+http:
+  method: POST
+  url: "{{url}}/admin/settings/public-reply-ttl"
+  body:
+    type: json
+    data: |-
+      {
+        "seconds": 86400
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5

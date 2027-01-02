@@ -99,6 +99,10 @@ ADMIN_EXTRA_COMMANDS = [
     description="[ADMIN] Public broadcast reply notify",
   ),
   BotCommand(
+    command="admin_public_reply_ttl",
+    description="[ADMIN] Public broadcast reply lifetime",
+  ),
+  BotCommand(
     command="admin_closed_expiry", description="[ADMIN] Collapse closed broadcasts"
   ),
   BotCommand(
