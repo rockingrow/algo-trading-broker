@@ -16,7 +16,8 @@ Collapsing, not deleting: Telegram only lets a bot delete a message for 48 hours
 after it was posted, and a closed trade's message is dealt with days later, so
 every delete of a message worth clearing was refused. An edit has no deadline.
 Collapsing removes a Rich Message's chart. A legacy photo keeps its picture
-and only its caption changes. Reply notices stay in both cases.
+and only its caption changes. Reply notices are not touched here: see
+``broadcast_notice_expiry_job``.
 
 **An operator can collapse a trade on request.** A clean run has the dispatcher
 cut a cycle's messages down to that line, running or closed
@@ -227,10 +228,9 @@ class CycleCollapser:
     broker.domain.broadcast_expiry.is_collapsible_chat`). *state* is what a chat
     whose message is down to its line is recorded as.
 
-    The reply notices under the message are left where they are. They are two
-    lines each and carry no levels, and deleting them is the one thing Telegram
-    stops allowing 48 hours after they were posted — which is exactly the age
-    this whole flow exists for.
+    The reply notices under the message are ``BroadcastNoticeExpiryJob``'s: it
+    deletes each a day after its posting, because Telegram stops allowing that
+    at 48 hours and this flow usually runs later. A clean makes them due at once.
     """
     outcome = CollapseOutcome.OK
     collapsed = 0

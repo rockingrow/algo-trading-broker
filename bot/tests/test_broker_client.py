@@ -707,6 +707,18 @@ async def test_admin_prefix_applied():
       {"enabled": False},
     ),
     (
+      lambda client: client.get_public_reply_ttl(),
+      "GET",
+      "/admin/settings/public-reply-ttl",
+      None,
+    ),
+    (
+      lambda client: client.set_public_reply_ttl(0),
+      "POST",
+      "/admin/settings/public-reply-ttl",
+      {"seconds": 0},
+    ),
+    (
       lambda client: client.get_closed_message_ttl(),
       "GET",
       "/admin/settings/closed-message-ttl",

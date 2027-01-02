@@ -24,6 +24,16 @@ PUBLIC_BROADCAST_CHAT_IDS_KEY = "public_broadcast_chat_ids"
 PRIVATE_REPLY_NOTIFY_KEY = "private_broadcast_reply_notify"
 PUBLIC_REPLY_NOTIFY_KEY = "public_broadcast_reply_notify"
 
+# broker_settings key: seconds a reply notice stays in the public chats before
+# broker/services/broadcast_notice_expiry_job.py deletes it, counted from its own
+# posting. Unset means the default, "0" keeps the replies. The ceiling leaves the
+# hourly job two hours before Telegram's 48-hour limit on deleting a message.
+# Editable from the admin API and the bot's /admin_public_reply_ttl.
+PUBLIC_REPLY_TTL_KEY = "public_broadcast_reply_ttl_seconds"
+DEFAULT_PUBLIC_REPLY_TTL_SECONDS = 86400
+MIN_PUBLIC_REPLY_TTL_SECONDS = 3600
+MAX_PUBLIC_REPLY_TTL_SECONDS = 46 * 3600
+
 # broker_settings keys for the expiry of closed broadcast messages. A cycle that
 # closes while the feature is on is stamped with ``expires_at``, its messages
 # are cut down to the compact closed body, and the nightly job edits them down

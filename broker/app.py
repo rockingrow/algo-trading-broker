@@ -35,6 +35,7 @@ from broker.router import get_core_router
 from broker.security.redaction import redact_secrets
 from broker.services.broadcast_clean_service import BroadcastCleanService
 from broker.services.broadcast_expiry_job import BroadcastExpiryJob
+from broker.services.broadcast_notice_expiry_job import BroadcastNoticeExpiryJob
 from broker.services.chart_service import ChartStore, PositionChartConsumer
 from broker.services.demo_signal_service import DemoSignalConsumer
 from broker.services.nats_service import (
@@ -44,6 +45,7 @@ from broker.services.nats_service import (
   WorkerTradeEventConsumer,
 )
 from broker.services.notification_service import (
+  BroadcastNotifier,
   QueuedNotifier,
   TelegramNotification,
 )
@@ -139,7 +141,12 @@ async def lifespan(app: FastAPI):
     # One chart folder, shared: the consumer writes QTE's pictures into it and
     # the dispatcher — the only writer of a broadcast message — attaches them.
     chart_store = ChartStore(settings.chart.DIR)
-    broadcast_dispatcher = make_broadcast_dispatcher(setting_repo, charts=chart_store)
+    # Shared with the notice job, which leaves a chat alone while this one waits
+    # out a 429 on it.
+    broadcast_notifier = BroadcastNotifier()
+    broadcast_dispatcher = make_broadcast_dispatcher(
+      setting_repo, charts=chart_store, notifier=broadcast_notifier
+    )
     # Signal notifications go out through a queue: the JetStream worker handles
     # envelopes one at a time, so awaiting a Telegram send that a throttled
     # network will hold for the full HTTP timeout would delay the *next*
@@ -183,12 +190,20 @@ async def lifespan(app: FastAPI):
         dispatcher=broadcast_dispatcher,
       ),
     )
+    notice_expiry_job = BroadcastNoticeExpiryJob(
+      repository=SqlAlchemyBroadcastMessageRepository(),
+      setting_repository=setting_repo,
+      notifier=BroadcastNotifier(),
+      live_notifier=broadcast_notifier,
+    )
+    await _start(stack, notice_expiry_job)
     # Same reason for the order: an operator's clean run edits through the
     # dispatcher.
     broadcast_cleaner = BroadcastCleanService(
       repository=SqlAlchemyBroadcastMessageRepository(),
       dispatcher=broadcast_dispatcher,
       notifier=get_admin_notifier(),
+      on_cleaned=notice_expiry_job.wake,
     )
     await _start(stack, broadcast_cleaner)
 

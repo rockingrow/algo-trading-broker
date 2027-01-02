@@ -8,8 +8,12 @@ from broker.constants import (
   PRIVATE_REPLY_NOTIFY_KEY,
   PUBLIC_BROADCAST_CHAT_IDS_KEY,
   PUBLIC_REPLY_NOTIFY_KEY,
+  PUBLIC_REPLY_TTL_KEY,
 )
-from broker.domain.broadcast_expiry import resolve_ttl_seconds
+from broker.domain.broadcast_expiry import (
+  resolve_notice_ttl_seconds,
+  resolve_ttl_seconds,
+)
 from broker.helpers import emoji_constants as em
 from broker.interfaces import BroadcastMessageRepository, Notifier, SettingRepository
 from broker.logger import get_logger
@@ -24,6 +28,7 @@ from broker.schemas.admin_schema import (
   ClosedMessageTtlRequest,
   ClosedMessageTtlResponse,
   PublicBroadcastChatIdsRequest,
+  PublicReplyTtlRequest,
   ReplyNotifyRequest,
   SettingToggleResponse,
   SettingValueResponse,
@@ -228,6 +233,55 @@ async def set_public_reply_notify(
     body.enabled,
     label="Reply notify",
   )
+
+
+@router.get(
+  "/settings/public-reply-ttl",
+  tags=["settings"],
+  summary="Get how long a reply notice stays in the public chats",
+  response_model=SettingValueResponse,
+  responses=AUTH_RESPONSES,
+)
+async def get_public_reply_ttl(
+  setting_repo: SettingRepository = Depends(get_setting_repository),
+) -> SettingValueResponse:
+  """Seconds in force: PUBLIC_REPLY_TTL_KEY, or one day while it is unset.
+  ``0`` means the replies are never deleted."""
+  seconds = resolve_notice_ttl_seconds(await setting_repo.get(PUBLIC_REPLY_TTL_KEY))
+  return SettingValueResponse(setting=PUBLIC_REPLY_TTL_KEY, value=str(seconds))
+
+
+@router.post(
+  "/settings/public-reply-ttl",
+  tags=["settings"],
+  summary="Set how long a reply notice stays in the public chats",
+  responses={
+    **AUTH_RESPONSES,
+    500: {"description": "Failed to persist the setting."},
+  },
+)
+async def set_public_reply_ttl(
+  body: PublicReplyTtlRequest,
+  setting_repo: SettingRepository = Depends(get_setting_repository),
+  notifier: Notifier = Depends(get_admin_notifier),
+) -> SettingValueResponse:
+  """Set PUBLIC_REPLY_TTL_KEY, in seconds; ``0`` keeps the replies.
+
+  Read by every hourly sweep, so it also applies to the replies already posted
+  and still waiting. Private chats always keep theirs."""
+  value = str(body.seconds)
+  if not await setting_repo.set(PUBLIC_REPLY_TTL_KEY, value):
+    raise HTTPException(
+      status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+      detail="Failed to update broker setting",
+    )
+  log.info("%s updated -> %s", PUBLIC_REPLY_TTL_KEY, value)
+  await notifier.send_message(
+    f"{em.GEAR} <b>Broker setting changed</b>\n"
+    f"Setting: <code>{PUBLIC_REPLY_TTL_KEY}</code>\n"
+    f"Public reply lifetime: <b>{f'{value}s' if body.seconds else 'kept'}</b>\n"
+  )
+  return SettingValueResponse(setting=PUBLIC_REPLY_TTL_KEY, value=value)
 
 
 @router.get(

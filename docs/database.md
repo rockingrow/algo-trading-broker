@@ -367,6 +367,7 @@ position on the same symbol.
 | `public_broadcast_chat_ids` | `""` | `POST` / `GET /admin/settings/public-broadcast-chat-ids` | Comma-separated chat ids (with the same topic suffix syntax as `TELEGRAM_PRIVATE_BROADCAST_CHAT_IDS`) that receive the **public** signal-cycle broadcast — the bare price/level/timeline copy, without strategy internals or the worker execution table. Editable at runtime from the admin API and the bot's `/admin_public_chats` command; empty turns the public broadcast off. |
 | `private_broadcast_reply_notify` | `"1"` (unset = enabled) | `POST` / `GET /admin/settings/private-reply-notify` | Whether the **private** broadcast posts a reply notice under the cycle's message on each new action (see "Broadcast update notices" above). `"0"` silences the reply only — the message itself keeps being edited in place. Bot: `/admin_private_reply_notify [enable\|disable]`. |
 | `public_broadcast_reply_notify` | `"1"` (unset = enabled) | `POST` / `GET /admin/settings/public-reply-notify` | Same as above, for the **public** broadcast. Bot: `/admin_public_reply_notify [enable\|disable]`. |
+| `public_broadcast_reply_ttl_seconds` | unset (= `86400`) | `POST` / `GET /admin/settings/public-reply-ttl` | Seconds a reply notice stays in the **public** chats, from its own posting, before it is deleted. `"0"` keeps the replies — see [Public replies are deleted after a day](telegram.md#public-replies-are-deleted-after-a-day). Bot: `/admin_public_reply_ttl [seconds\|off]`. |
 | `broadcast_closed_message_expiry` | `"1"` (unset = enabled) | `POST` / `GET /admin/settings/closed-message-expiry` | Whether a closed trade's broadcast message is cut down to the compact closed body, and then to a single line once its time to live has passed — see [Closed messages collapse to one line](telegram.md#closed-messages-collapse-to-one-line). Bot: `/admin_closed_expiry [enable\|disable]`. |
 | `broadcast_closed_message_ttl_seconds` | unset (= `BROADCAST_CLOSED_MESSAGE_TTL_SECONDS`, `259200`) | `POST` / `GET /admin/settings/closed-message-ttl` | Seconds between a trade closing and its broadcast message becoming due to be cut down to one line. Read when a trade closes; changing it also moves the deadline of closed trades still waiting. Bot: `/admin_closed_ttl [seconds]`. |
 | `max_retry_timeout` | `"60"` | — (edit directly) | Seconds of history included in the `retry_signals` replay sent to a freshly-connected worker |
@@ -423,13 +424,30 @@ public copy is the bare price/level/timeline body only).
 | `message` | Text (Nullable) | Last body actually delivered to this chat — kept so the dispatcher can skip a no-op edit |
 | `delivered_seq` | Integer | Highest `last_seq` this chat has been shown; a delivery whose seq is not greater is dropped so a slow edit cannot overwrite a newer body |
 | `notified_event_count` | Integer (Nullable) | Number of events already announced or settled silently. Collapsing a message advances this count through the current snapshot so a reopen cannot replay old notices. Older rows with `NULL` catch up silently on the next delivery |
-| `notice_message_ids` | JSONB | Telegram `message_id`s of the reply notices posted under this chat's message, so an admin can find them in the chat. The broker never edits or deletes them again — deleting is what Telegram stops allowing 48 hours after a message was posted. `[]` by default |
+| `notice_message_ids` | JSONB | Telegram `message_id`s of the reply notices posted under this chat's message, so an admin can find them in the chat. A history: the ids of public replies stay here after [`broadcast_notices`](#broadcast_notices-table) had them deleted. `[]` by default |
 | `telegram_state` | Enum | What the chat's message is, as of the last time the broker touched it: `NOT_SENT` (nothing posted), `ON_TELEGRAM` (posted in full, `message_id` is set), `UNCONFIRMED` (a send Telegram never answered: probably posted, no id), `GONE` (it was posted and Telegram has it no longer — somebody deleted it by hand, which a failed edit is the only way to learn), `EXPIRED` (still there, cut down to one line by the nightly job), `CLEANED` (cut down by an admin's [clean run](telegram.md#collapsing-signal-messages-on-request)). Only a `PUBLIC` row ever reaches the last two: a private chat keeps the whole trade. A message deleted by hand is not noticed until the broker next tries it |
 | `deleted_at` | DateTime (Nullable) | When the broker last took the chat's message out of the running: today the moment its body was cut down to one line, and on rows written before that flow the moment the message was deleted. Mapped as `collapsed_at` in the model; the column keeps its old name until a migration needs changing anyway. After an expiry the chat gets no new body unless the cycle is reopened; after a clean, not at all |
 | `last_error` | String(500) (Nullable) | Last transient error seen when editing/sending, or `NULL` on success. After a body landed: `notice rate limited` (a 429 held its reply notice back; the next pass retries it) or `notice refused` (any other refusal; retried with the cycle's next event) |
 | `createdAt` / `updatedAt` | DateTime | Record insertion / last-update times |
 
 **Unique constraint:** `(broadcast_message_id, chat_id)`.
+
+## `broadcast_notices` table
+
+Reply notices in the public chats waiting to be deleted from Telegram. A queue,
+not a history: a row goes once its reply is deleted, or 48 hours after the reply
+was posted, when Telegram no longer deletes it. Replies posted before the table
+existed are not in it. See
+[Public replies are deleted after a day](telegram.md#public-replies-are-deleted-after-a-day).
+
+| Column | Type | Description |
+| ------- | ------------ | --------------------------------------- |
+| `id` | UUID (PK) | Unique record identifier |
+| `broadcast_message_id` | UUID | FK → `broadcast_messages.id`, `ON DELETE CASCADE`. Indexed |
+| `chat_id` | String(64) | The chat, spelled as in `broadcast_message_chats.chat_id` |
+| `message_id` | String(64) | Telegram `message_id` of the reply |
+| `posted_at` | DateTime | When the reply was posted. Indexed |
+| `createdAt` / `updatedAt` | DateTime | Record insertion / last-update times |
 
 ## `broadcast_message_workers` table
 

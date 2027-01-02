@@ -814,6 +814,7 @@ class AdminMessages:
     "/admin_public_chats — Public broadcast chats\n"
     "/admin_private_reply_notify — Toggle private broadcast reply notify\n"
     "/admin_public_reply_notify — Toggle public broadcast reply notify\n"
+    "/admin_public_reply_ttl — Set how long a reply stays in the public chats\n"
     "/admin_closed_expiry — Toggle collapsing closed broadcast messages\n"
     "/admin_closed_ttl — Set how long a closed broadcast message keeps its body\n"
     "/admin_clean_signals — Collapse signal messages in the public chats\n"
@@ -876,7 +877,9 @@ class AdminMessages:
       "Each one keeps only <code>[CLOSED]Signal: &lt;id&gt;</code>. This can't be "
       "undone, and nothing more will be posted about these trades. "
       "Charts are removed from Rich Messages. Older photo messages keep their "
-      "pictures with a one-line caption. Reply notices and private copies stay. "
+      "pictures with a one-line caption. The replies under these messages are "
+      "deleted too, unless they are over 48 hours old or "
+      "/admin_public_reply_ttl is off. Private copies stay. "
       "This only edits messages, so no position is closed. New trades are "
       "broadcast as usual. Use /signal to read the trade history.",
     ]

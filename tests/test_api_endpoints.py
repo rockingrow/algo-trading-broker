@@ -19,6 +19,7 @@ from broker.app import install_webhook_connection_close
 from broker.constants import (
   CLOSED_MESSAGE_EXPIRY_KEY,
   CLOSED_MESSAGE_TTL_KEY,
+  PUBLIC_REPLY_TTL_KEY,
   CRYPTO_ALLOWED_SYMBOL_KEY,
   CRYPTO_MAX_LEVERAGE_KEY,
   DEFAULT_MAX_OPEN_ORDERS,
@@ -1079,6 +1080,39 @@ def test_set_closed_message_expiry_persist_failure_is_500(ctx):
     "/admin/settings/closed-message-expiry",
     headers={"X-API-KEY": API_KEY},
     json={"enabled": False},
+  )
+  assert resp.status_code == 500
+
+
+def test_get_public_reply_ttl_defaults_to_one_day(ctx):
+  resp = ctx["client"].get(
+    "/admin/settings/public-reply-ttl", headers={"X-API-KEY": API_KEY}
+  )
+  assert resp.status_code == 200
+  assert resp.json() == {"setting": PUBLIC_REPLY_TTL_KEY, "value": "86400"}
+
+
+@pytest.mark.parametrize(
+  ("seconds", "status_code"),
+  [(0, 200), (3600, 200), (165600, 200), (1, 422), (3599, 422), (165601, 422)],
+)
+def test_set_public_reply_ttl(ctx, seconds, status_code):
+  resp = ctx["client"].post(
+    "/admin/settings/public-reply-ttl",
+    headers={"X-API-KEY": API_KEY},
+    json={"seconds": seconds},
+  )
+  assert resp.status_code == status_code
+  saved = ctx["setting_repo"].values.get(PUBLIC_REPLY_TTL_KEY)
+  assert saved == (str(seconds) if status_code == 200 else None)
+
+
+def test_set_public_reply_ttl_persist_failure_is_500(ctx):
+  ctx["setting_repo"].fail_set = True
+  resp = ctx["client"].post(
+    "/admin/settings/public-reply-ttl",
+    headers={"X-API-KEY": API_KEY},
+    json={"seconds": 3600},
   )
   assert resp.status_code == 500
 

@@ -12,7 +12,7 @@ broadcast message and holds the per-cycle lock.
 The job edits the original message even after Telegram's 48-hour deletion
 window. A plain text edit removes all Rich Message blocks, including the
 chart. Legacy photos retain their picture and get a one-line caption.
-Existing reply notices stay in both cases.
+Reply notices are not this job's: see ``broadcast_notice_expiry_job``.
 
 The first run starts at the next midnight. Failed edits keep their message
 ids for retries that night and on later nights, including when a channel

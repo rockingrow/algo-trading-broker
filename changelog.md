@@ -27,6 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The broker rewrites the existing logins when it starts; no key has to be issued
   again. Deploy the broker and bot before the worker that answers. No database
   change is required.
+- **Reply notices leave the public broadcast chats after a day.** An hourly job
+  deletes each one 24 hours after it was posted, and a clean run deletes those of
+  the trades it cleaned. Private chats keep theirs. Change the lifetime, or switch
+  the deletion off, with `/admin_public_reply_ttl` or `POST
+  /admin/settings/public-reply-ttl`. Replies posted before the upgrade stay. Apply
+  Alembic revision `b5d2f8a1c360` before starting the broker.
 
 ### Changed
 
@@ -47,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Migration `1a5a13884d8b` also runs on an empty database. It used the `TP1`
   broadcast status in the transaction that adds it, so a new broker restarted
   in a loop.
+- Migration `d9a3c6e1f472` joins `c41d7e09b2a5` and `b5d2f8a1c360`.
 - Migration `c41d7e09b2a5` joins `1a5a13884d8b` and `8df12aeb6051`. A database
   that has only one of them gets the other on the next start. To roll back, name
   the target: `make db-downgrade rev=f3b7c1d8e492`. Back up the database first: this
